@@ -567,7 +567,7 @@ STATIC VOID NetCloneServerDashboardRender(
     if (Stop > Count)
       Stop = (UINT32)Count;
 
-    Print(L"FLEET WRITE PROGRESS: %u stations, page %u/%u | expanded image %lu MiB\\n",
+    Print(L"FLEET WRITE PROGRESS: %u stations, page %u/%u | expanded image %lu MiB\n",
           (UINT32)Count, (UINT32)(Page + 1u), Pages == 0u ? 1u : Pages,
           S->FleetImageBytes / (1024ull * 1024ull));
     for (Row = Begin; Row < Stop; Row++)
@@ -601,12 +601,12 @@ STATIC VOID NetCloneServerDashboardRender(
       for (p = 0; p < 16u; p++)
         Bar[p] = p < Percent / 6u ? L'#' : L'.';
       Bar[16] = 0;
-      Print(L"%u.%u.%u.%u [%s] %3u%% %-8s %u KiB/s\\n",
+      Print(L"%u.%u.%u.%u [%s] %3u%% %-8s %u KiB/s\n",
             (Key >> 24) & 255u, (Key >> 16) & 255u,
             (Key >> 8) & 255u, Key & 255u, Bar,
             Percent, Stage, Rate);
     }
-    Print(L"Percent = receiver-confirmed disk writes, not sender bytes; FLUSHED* is NOT SHA-verified.\\n");
+    Print(L"Percent = receiver-confirmed disk writes, not sender bytes; FLUSHED* is NOT SHA-verified.\n");
   }
 
   Print(L"\nKeys: N=Required receivers  R=Ready status  S/Enter=Send  C=Calibrate  D=Dashboard  Q=Quit\n");
