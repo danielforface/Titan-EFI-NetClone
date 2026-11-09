@@ -176,6 +176,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_READY_TTL_MS 15000u
 #define NETCLONE_MAX_CLIENTS 128u
 #define NETCLONE_MAX_CONCURRENT_TFTP 64u
+#include "NetCloneGovernor.h"
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -340,11 +341,15 @@ typedef struct
   UINT64 NackCacheMiss;
   UINT64 NackRetxTx;
   UINT64 NackRetxFail;
+  UINT64 NackSuppressed;
+  UINT64 FlowFeedbackReports;
+  UINT32 FlowKbps;
   EFI_STATUS NackLastRetxStatus;
   UINT64 NackLastSeq;
   EFI_IPv4_ADDRESS NackLastClient;
 
   NETCLONE_SERVER_CLIENT Clients[NETCLONE_MAX_CLIENTS];
+  NC_GOV_STATE Governor;
 } NETCLONE_SERVER_STATS;
 
 STATIC NETCLONE_SERVER_STATS *gServerStats = NULL;
@@ -1061,7 +1066,27 @@ STATIC VOID NetCloneServerServeNacks(
         CopyMem(&MagicBe, MsgBuf, sizeof(MagicBe));
         Magic = SwapBytes32(MagicBe);
 
-        if ((Magic == NETCLONE_NACK_MAGIC) && (CopyLen >= sizeof(NETCLONE_NACK_MSG)))
+        if ((Magic == NC_GOV_FEEDBACK_MAGIC) &&
+            (CopyLen == NC_GOV_FEEDBACK_BYTES) &&
+            (Stats != NULL) && Stats->McastSending)
+        {
+          UINT32 VerBe, UsedBe, NacksBe;
+          UINT64 SeqBe;
+          UINT32 IpKey = ((UINT32)ClientIp.Addr[0] << 24) |
+                         ((UINT32)ClientIp.Addr[1] << 16) |
+                         ((UINT32)ClientIp.Addr[2] << 8) |
+                          (UINT32)ClientIp.Addr[3];
+          CopyMem(&VerBe, MsgBuf + 4, 4);
+          CopyMem(&SeqBe, MsgBuf + 8, 8);
+          CopyMem(&UsedBe, MsgBuf + 16, 4);
+          CopyMem(&NacksBe, MsgBuf + 20, 4);
+          if (SwapBytes32(VerBe) == NC_GOV_FEEDBACK_VERSION &&
+              NcGovReport(&Stats->Governor, IpKey, gServerTickMs,
+                          SwapBytes64(SeqBe), SwapBytes32(UsedBe),
+                          SwapBytes32(NacksBe)))
+            Stats->FlowFeedbackReports++;
+        }
+        else if ((Magic == NETCLONE_NACK_MAGIC) && (CopyLen >= sizeof(NETCLONE_NACK_MSG)))
         {
           NETCLONE_NACK_MSG *M = (NETCLONE_NACK_MSG *)MsgBuf;
           UINT64 Want = SwapBytes64(M->SeqBe);
@@ -1082,7 +1107,20 @@ STATIC VOID NetCloneServerServeNacks(
 
           NetCloneServerStatsTouchClient(ClientIp, gServerTickMs, FALSE, FALSE, FALSE, TRUE);
 
-          if (Cache->Valid[Slot] && (Cache->Seq[Slot] == Want) && (Cache->Lens[Slot] >= NETCLONE_HEADER_SIZE) && (Cache->Lens[Slot] <= NETCLONE_PACKET_MAX))
+          // Suppress repeated repairs to the same receiver/sequence for
+          // 250ms. For 50+ receivers this prevents a NACK implosion without
+          // delaying genuinely new losses or masking retransmit failures.
+          if (Stats != NULL && Stats->McastSending &&
+              !NcGovShouldRepair(&Stats->Governor,
+                                 ((UINT32)ClientIp.Addr[0] << 24) |
+                                 ((UINT32)ClientIp.Addr[1] << 16) |
+                                 ((UINT32)ClientIp.Addr[2] << 8) |
+                                  (UINT32)ClientIp.Addr[3],
+                                 Want, NowMs))
+          {
+            Stats->NackSuppressed++;
+          }
+          else if (Cache->Valid[Slot] && (Cache->Seq[Slot] == Want) && (Cache->Lens[Slot] >= NETCLONE_HEADER_SIZE) && (Cache->Lens[Slot] <= NETCLONE_PACKET_MAX))
           {
             EFI_STATUS RetxStatus;
             EFI_UDP4_PROTOCOL *RetxUdp4;
