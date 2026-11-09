@@ -38,7 +38,10 @@ class TestFleetProgress(unittest.TestCase):
 
     def test_fail_closed_sizes_and_reordered_feedback(self):
         self.assertIn("NetCloneRawImageSize(", C)
-        self.assertIn("TotalBytes = Hdr.DiskBytes;", C)
+        self.assertIn("ExpandedImageBytes = Hdr.DiskBytes;", C)
+        self.assertIn("NC_STREAM_LENGTH_MARKER", C)
+        self.assertIn("NcStreamEofHasExactLength(", C)
+        self.assertIn("NcStreamDiskHasExactLength(", C)
         self.assertIn("EFI_COMPROMISED_DATA;", C)
         self.assertIn("Bytes < P->CommittedBytes", GOV)
         self.assertIn("NC_PROGRESS_FLUSHED", C)
