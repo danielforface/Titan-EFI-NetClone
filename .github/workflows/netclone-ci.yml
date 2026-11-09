@@ -62,3 +62,38 @@ jobs:
           path: NetCloneApp-CI.efi
           if-no-files-found: error
           retention-days: 14
+
+  qemu-uefi-e2e:
+    name: QEMU OVMF two-client byte-exact restore
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: .
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+      - name: Prepare disposable test disks
+        run: |
+          cp NetCloneApp-CI.efi NetCloneApp.efi
+          python setup_env.py --source-mb 8 --dest-mb 8
+      - name: Two-client multicast restore and source/destination SHA-256 comparison
+        run: python test_runner.py --no-build --clients 2 --timeout 180
+      - name: Upload diagnostic logs even when QEMU fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetClone-QEMU-Diagnostics
+          path: |
+            virtual_lab/report.json
+            virtual_lab/logs/
+          if-no-files-found: ignore
+          retention-days: 14
