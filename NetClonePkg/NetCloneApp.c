@@ -201,7 +201,16 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_BENCH_MAGIC_SIZE 0xFFFFFFFEu
 
 // Multicast group used for the image stream (and multicast repair fallback).
-STATIC CONST EFI_IPv4_ADDRESS mMulticastIp = {239, 0, 0, 1};
+STATIC CONST EFI_IPv4_ADDRESS mMulticastIp = {{239, 0, 0, 1}};
+
+// Experimental / legacy helpers retained for future platform compatibility.
+// Suppress only their intentional unused-function warning under GCC; keep
+// -Werror enabled for the rest of the UEFI source.
+#if defined(__GNUC__)
+#define NC_MAYBE_UNUSED __attribute__((unused))
+#else
+#define NC_MAYBE_UNUSED
+#endif
 
 // =============================================================
 //  STRUCT DEFINITIONS & FORWARD DECLARATIONS (MOVE TO TOP)
@@ -579,7 +588,7 @@ STATIC EFI_STATUS NetCloneOpenUdp4(OUT EFI_HANDLE *OutChildHandle, OUT EFI_UDP4_
 STATIC EFI_STATUS NetCloneSendImageFileMulticast(IN EFI_UDP4_PROTOCOL *Udp4, IN OUT NETCLONE_CTRL_SOCKET *CtrlSock, IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *ImgPath, IN UINTN StallMicros, IN UINTN BurstSize, IN OUT NETCLONE_SERVER_STATS *Stats);
 STATIC EFI_STATUS NetCloneFileClearReadOnlyAndTruncate(IN EFI_FILE_PROTOCOL *File);
 
-STATIC EFI_STATUS NetCloneUdp4SendBlocking(
+STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneUdp4SendBlocking(
     IN EFI_UDP4_PROTOCOL *Udp4,
     IN EFI_IPv4_ADDRESS DstIp,
     IN UINT16 DstPort,
@@ -1578,19 +1587,19 @@ typedef struct
 } NETCLONE_NTFS_ATTR_NONRES;
 #pragma pack(pop)
 
-STATIC UINT16 NetCloneReadU16Le(IN CONST VOID *p)
+STATIC NC_MAYBE_UNUSED UINT16 NetCloneReadU16Le(IN CONST VOID *p)
 {
   CONST UINT8 *b = (CONST UINT8 *)p;
   return (UINT16)(b[0] | ((UINT16)b[1] << 8));
 }
 
-STATIC UINT32 NetCloneReadU32Le(IN CONST VOID *p)
+STATIC NC_MAYBE_UNUSED UINT32 NetCloneReadU32Le(IN CONST VOID *p)
 {
   CONST UINT8 *b = (CONST UINT8 *)p;
   return (UINT32)(b[0] | ((UINT32)b[1] << 8) | ((UINT32)b[2] << 16) | ((UINT32)b[3] << 24));
 }
 
-STATIC UINT64 NetCloneReadU64Le(IN CONST VOID *p)
+STATIC NC_MAYBE_UNUSED UINT64 NetCloneReadU64Le(IN CONST VOID *p)
 {
   CONST UINT8 *b = (CONST UINT8 *)p;
   return (UINT64)b[0] |
@@ -2227,7 +2236,7 @@ STATIC UINT64 NetCloneAlignUp64(IN UINT64 Value, IN UINT64 Align)
   return (Value + (Align - 1ull)) & ~(Align - 1ull);
 }
 
-STATIC UINT64 NetCloneTankUsedBytes(IN CONST NETCLONE_TANK *T)
+STATIC NC_MAYBE_UNUSED UINT64 NetCloneTankUsedBytes(IN CONST NETCLONE_TANK *T)
 {
   UINT64 Head = T->Head;
   UINT64 Tail = T->Tail;
@@ -4605,7 +4614,7 @@ STATIC VOID NetCloneFreeBuffer(IN OUT NETCLONE_BUFFER *Buf)
   }
 }
 
-STATIC EFI_STATUS NetCloneFindTargetDisk(OUT EFI_HANDLE *OutHandle, OUT EFI_BLOCK_IO_PROTOCOL **OutBlockIo)
+STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneFindTargetDisk(OUT EFI_HANDLE *OutHandle, OUT EFI_BLOCK_IO_PROTOCOL **OutBlockIo)
 {
   EFI_STATUS Status;
   EFI_HANDLE *Handles;
@@ -4917,7 +4926,7 @@ STATIC BOOLEAN NetCloneParseIpv4(IN CONST CHAR16 *Str, OUT EFI_IPv4_ADDRESS *Out
   return TRUE;
 }
 
-STATIC EFI_STATUS NetClonePromptIpv4(
+STATIC NC_MAYBE_UNUSED EFI_STATUS NetClonePromptIpv4(
     IN CONST CHAR16 *Prompt,
     IN EFI_IPv4_ADDRESS DefaultIp,
     OUT EFI_IPv4_ADDRESS *OutIp)
@@ -5141,7 +5150,7 @@ STATIC VOID EFIAPI NetCloneOnEventNoop(IN EFI_EVENT Event, IN VOID *Context)
   (VOID) Context;
 }
 
-STATIC EFI_STATUS NetCloneUdp4SendBlocking(
+STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneUdp4SendBlocking(
     IN EFI_UDP4_PROTOCOL *Udp4,
     IN EFI_IPv4_ADDRESS DstIp,
     IN UINT16 DstPort,
@@ -5510,7 +5519,7 @@ typedef struct
 #define NETCLONE_TFTP_RETX_MS 800u
 #define NETCLONE_TFTP_MAX_RETRIES 25u
 
-STATIC VOID NetCloneTftpCloseSession(IN OUT NETCLONE_TFTP_SESSION *S)
+STATIC NC_MAYBE_UNUSED VOID NetCloneTftpCloseSession(IN OUT NETCLONE_TFTP_SESSION *S)
 {
   if (S == NULL)
   {
@@ -7437,7 +7446,7 @@ STATIC BOOLEAN NetCloneImageVolumeIsSeparateDisk(IN EFI_HANDLE DiskHandle, IN EF
   return TRUE;
 }
 
-STATIC EFI_STATUS NetCloneGetFileSize(IN EFI_FILE_PROTOCOL *File, OUT UINT64 *OutSize)
+STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneGetFileSize(IN EFI_FILE_PROTOCOL *File, OUT UINT64 *OutSize)
 {
   EFI_STATUS Status;
   EFI_FILE_INFO *Info;
@@ -8394,7 +8403,7 @@ STATIC EFI_STATUS NetCloneGetPxeStationIp(OUT EFI_IPv4_ADDRESS *OutIp, OUT EFI_I
   return EFI_NOT_FOUND;
 }
 
-STATIC EFI_STATUS NetCloneGetIp4Config2InterfaceInfo(
+STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneGetIp4Config2InterfaceInfo(
     IN EFI_IP4_CONFIG2_PROTOCOL *Ip4Cfg2,
     OUT EFI_IP4_CONFIG2_INTERFACE_INFO **OutInfo,
     OUT UINTN *OutInfoSize)
@@ -9637,7 +9646,7 @@ STATIC EFI_STATUS FastNvmeInitFromPciIo(
   return EFI_SUCCESS;
 }
 
-STATIC EFI_STATUS FastNvmeInit(OUT FAST_NVME_CONTEXT *Out)
+STATIC NC_MAYBE_UNUSED EFI_STATUS FastNvmeInit(OUT FAST_NVME_CONTEXT *Out)
 {
   EFI_STATUS Status;
   EFI_HANDLE *Handles;
