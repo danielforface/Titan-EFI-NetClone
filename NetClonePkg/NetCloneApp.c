@@ -10759,24 +10759,27 @@ STATIC EFI_STATUS NetCloneClientSendReady(IN EFI_UDP4_PROTOCOL *Udp4)
                                       Msg, sizeof(Msg));
 }
 
-// Fixed 24-byte wire format: NCFB, version, in-order next sequence,
-// receiver buffer occupancy percent, cumulative attempted NACK requests.
-// Explicit network order prevents EFI ABI struct padding problems.
+// Backward-compatible v2 NCFB: v1's 24 bytes followed by
+// u64 committed disk bytes and u32 durability flags. This is not a
+// cryptographic image verification or a reboot authorization.
 STATIC EFI_STATUS NetCloneClientSendFeedback(IN EFI_UDP4_PROTOCOL *Udp4,
-    IN UINT64 ExpectedSeq, IN UINT32 UsedPct, IN UINT32 Nacks)
+    IN UINT64 ExpectedSeq, IN UINT32 UsedPct, IN UINT32 Nacks,
+    IN UINT64 CommittedBytes, IN UINT32 ProgressFlags)
 {
   EFI_IPv4_ADDRESS ServerIp;
-  UINT8 Msg[NC_GOV_FEEDBACK_BYTES];
+  UINT8 Msg[NC_PROGRESS_V2_BYTES];
   ZeroMem(&ServerIp, sizeof(ServerIp));
   ServerIp.Addr[0] = 192;
   ServerIp.Addr[1] = 168;
   ServerIp.Addr[2] = 10;
   ServerIp.Addr[3] = 1;
   NetCloneStoreU32Be(Msg, NC_GOV_FEEDBACK_MAGIC);
-  NetCloneStoreU32Be(Msg + 4, NC_GOV_FEEDBACK_VERSION);
+  NetCloneStoreU32Be(Msg + 4, NC_PROGRESS_V2_VERSION);
   NetCloneStoreU64Be(Msg + 8, ExpectedSeq);
   NetCloneStoreU32Be(Msg + 16, UsedPct);
   NetCloneStoreU32Be(Msg + 20, Nacks);
+  NetCloneStoreU64Be(Msg + 24, CommittedBytes);
+  NetCloneStoreU32Be(Msg + 32, ProgressFlags);
   return NetCloneUdp4SendBlockingFrom(
       Udp4, (UINT16)NETCLONE_UDP_PORT, ServerIp,
       (UINT16)NETCLONE_CTRL_PORT, Msg, sizeof(Msg));
@@ -11167,7 +11170,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       LastFeedbackSentUs = NetCloneGetTimeUs();
       (VOID) NetCloneClientSendFeedback(
           Udp4, ExpectedSeq, NcGovMin(UsedPct, 100u),
-          gNetCloneClientNackRequests);
+          gNetCloneClientNackRequests, BytesWritten, 0u);
     }
 
     // Deliver pending IP/MNP network callbacks at application TPL.
@@ -11747,8 +11750,12 @@ ExitRun:
       Print(L"FINAL DISK FLUSH FAILED: %r; restore incomplete, no reboot.\n", Status);
     }
     else
+    {
+      (VOID) NetCloneClientSendFeedback(Udp4, ExpectedSeq, 0u,
+             gNetCloneClientNackRequests, BytesWritten, NC_PROGRESS_FLUSHED);
       Print(L"\nCLONING COMPLETE. Total written: %lu MiB\n",
             BytesWritten / (1024ull * 1024ull));
+    }
   }
 
   NetCloneFreeBuffer(&BufA);
