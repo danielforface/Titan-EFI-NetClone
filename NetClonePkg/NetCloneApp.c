@@ -6368,7 +6368,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   PoolEnd.Addr[0] = 192;
   PoolEnd.Addr[1] = 168;
   PoolEnd.Addr[2] = 10;
-  PoolEnd.Addr[3] = 200;
+  PoolEnd.Addr[3] = 240; // 141 usable addresses in 192.168.10.100-.240 for <=128 active clients
 
   // Open DHCP and TFTP listeners.
   Dhcp.Child = NULL;
