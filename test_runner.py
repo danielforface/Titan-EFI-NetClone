@@ -667,6 +667,9 @@ def qemu_cmd(
         netdev,
         "-device",
         f"virtio-net-pci,netdev=net0,mac={mac}",
+        # Capture this virtual NIC's traffic for transport fault localization.
+        "-object",
+        f"filter-dump,id=netdump,netdev=net0,file={LOGS_DIR / (name + '_net.pcap')}",
         "-drive",
         f"if=virtio,format=raw,file={disk_img}",
         "-drive",
