@@ -2225,6 +2225,14 @@ typedef struct
   // Lightweight gap hinting (best-effort only; real gap handling is done in worker).
   volatile BOOLEAN GapHint;
   volatile UINT64 HighestSeqSeen;
+
+  // Observable transport truth for diagnosing firmware/driver differences.
+  volatile UINT64 PollCalls;
+  volatile UINT64 PollErrors;
+  volatile EFI_STATUS LastPollStatus;
+  volatile UINT64 CompletedTokens;
+  volatile UINT64 ValidDatagrams;
+  volatile UINT64 ReceiveRearmErrors;
 } NETCLONE_PUMP_CONTEXT;
 
 STATIC UINT64 NetCloneAlignUp64(IN UINT64 Value, IN UINT64 Align)
@@ -2457,7 +2465,13 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
   }
 
   // Priority rule: keep the NIC drained.
-  (VOID) P->Udp4->Poll(P->Udp4);
+  {
+    EFI_STATUS PollStatus = P->Udp4->Poll(P->Udp4);
+    P->PollCalls++;
+    P->LastPollStatus = PollStatus;
+    if (EFI_ERROR(PollStatus) && PollStatus != EFI_NOT_READY)
+      P->PollErrors++;
+  }
 
   // RxRing element type is local in NetCloneRun; treat as opaque and only access common layout.
   // We rely on the exact layout used by NetCloneRun's NETCLONE_RX_SLOT.
@@ -2489,6 +2503,7 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
         continue;
       }
       Slot->Ctx.Done = FALSE;
+      P->CompletedTokens++;
 
       if (EFI_ERROR(Slot->Token.Status))
       {
@@ -2591,6 +2606,7 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
         P->HighestSeqSeen = Seq;
       }
 
+      P->ValidDatagrams++;
       PushOk = NetCloneTankTryPush(P->Tank, Seq, DataSize, RxData, NETCLONE_HEADER_SIZE, PayloadLen);
 
       // Always recycle immediately to keep the NIC drained.
@@ -10327,6 +10343,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   BOOLEAN StreamActive;
   BOOLEAN RealStreamStarted;
   UINT64 LastRealProgressUs;
+  UINT64 LastRxDiagUs;
 
   // משתנים למצב כיול (Calibration Mode)
   UINT64 CalibTotal = 0;
@@ -10381,6 +10398,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   StreamActive = FALSE;
   RealStreamStarted = FALSE;
   LastRealProgressUs = 0;
+  LastRxDiagUs = 0;
 
   ZeroMem(&Tank, sizeof(Tank));
   ZeroMem(&Pump, sizeof(Pump));
@@ -10592,12 +10610,24 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   }
 
   Print(L"Waiting for stream (Calibration Mode or Real Stream)...\n");
+  LastRxDiagUs = NetCloneGetTimeUs();
 
   for (;;)
   {
     BOOLEAN DidWork = FALSE;
     NETCLONE_TANK_REC_HDR TankHdr;
     UINT8 *TankPayload;
+
+    // Every ten seconds without a stream, publish whether firmware Poll()
+    // is processing UDP4 completions. This distinguishes NIC/IGMP problems
+    // from receive-token or disk-writer failures without dumping packet data.
+    if (!RealStreamStarted && NetCloneGetTimeUs() - LastRxDiagUs >= 10000000ull)
+    {
+      LastRxDiagUs = NetCloneGetTimeUs();
+      Print(L"RX_DIAG polls=%lu pollErr=%lu lastPoll=%r completed=%lu framed=%lu worker=%lu overflow=%lu\n",
+            Pump.PollCalls, Pump.PollErrors, (EFI_STATUS)Pump.LastPollStatus,
+            Pump.CompletedTokens, Pump.ValidDatagrams, RxPacketCount, Tank.CriticalOverflow);
+    }
 
     // Firmware must never wait forever for a missing EOF or missing data.
     if (RealStreamStarted &&
