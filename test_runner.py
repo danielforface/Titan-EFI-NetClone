@@ -571,6 +571,28 @@ def _wait_tail_any(stats: dict, needles: list[str], timeout_s: float) -> str:
     raise TimeoutError(f"Timed out waiting for any serial marker: {needles!r}")
 
 
+def _match_unique_virtual_disk(stats: dict, expected_bytes: int) -> str:
+    """Select the disposable data disk by expected size, never by arbitrary index.
+
+    Unlike the old hard-coded index '1', this fails closed when the FAT
+    staging volume is indistinguishable from the virtual data disk.
+    """
+    tail = stats.get("tail", b"").decode("utf-8", errors="ignore").replace("\r", "\n")
+    candidates = re.findall(
+        r"(?m)^\\s*\\[(\\d)\\]\\s+(\\d+)\\s+MiB\\s+BlockSize=",
+        tail,
+    )
+    expected_mib = expected_bytes // (1024 * 1024)
+    matches = [index for index, mib in candidates if int(mib) == expected_mib]
+    matches = sorted(set(matches))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Cannot uniquely identify disposable disk of {expected_mib} MiB "
+            f"(observed={candidates}, matched={matches}); refusing writes"
+        )
+    return matches[0]
+
+
 def _send_keys(sock: socket.socket, text: str) -> None:
     sock.sendall(text.encode("utf-8", errors="ignore"))
 
@@ -861,10 +883,10 @@ def main() -> int:
 
             # Client(s): choose target disk.
             _wait_tail(client1_stats, "Choice (press 0-", timeout_s=45)
-            _send_keys(client1_sock, "1")
+            _send_keys(client1_sock, _match_unique_virtual_disk(client1_stats, dest1_img.stat().st_size))
             if client2_sock is not None:
                 _wait_tail(client2_stats, "Choice (press 0-", timeout_s=45)
-                _send_keys(client2_sock, "1")
+                _send_keys(client2_sock, _match_unique_virtual_disk(client2_stats, dest2_img.stat().st_size))
 
             # Destructive target confirmation is intentionally separate from
             # selecting the disk number; never bypass this in firmware.
