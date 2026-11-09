@@ -32,6 +32,11 @@ jobs:
         run: python -m compileall -q server tests setup_env.py test_runner.py
       - name: Deterministic transport and safety tests
         run: python -m unittest discover -s tests -v
+      - name: Native 128-client adaptive flow governor tests
+        if: runner.os == 'Linux'
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/governor_native.c -o /tmp/netclone-governor
+          /tmp/netclone-governor
 
   uefi-edk2-build:
     name: EDK II X64 RELEASE GCC5
