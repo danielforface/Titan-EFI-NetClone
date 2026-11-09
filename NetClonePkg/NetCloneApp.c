@@ -301,6 +301,8 @@ typedef struct
   CONST CHAR16 *DashImgPath;
   UINTN DashLeaseUsed;
   UINTN DashActiveTftp;
+  UINTN DashReadyActive;
+  UINTN DashReadyRequired;
 
   // DHCP / ProxyDHCP
   UINT64 DhcpRx;
@@ -464,7 +466,9 @@ STATIC VOID NetCloneServerDashboardRender(
         (UINT32)PoolEnd.Addr[0], (UINT32)PoolEnd.Addr[1], (UINT32)PoolEnd.Addr[2], (UINT32)PoolEnd.Addr[3],
         (UINT32)LeaseUsed);
 
-  Print(L"Services: DHCP67  Proxy4011  TFTP69  NACK9001\n");
+  Print(L"Services: DHCP67  Proxy4011  TFTP69  NACK9001  READY9002\n");
+  Print(L"Receivers ready: %u / %u required (N=configure, R=status)\n",
+        (UINT32)S->DashReadyActive, (UINT32)S->DashReadyRequired);
   Print(L"DHCP: rx=%lu offerTx=%lu ackTx=%lu\n", S->DhcpRx, S->DhcpOfferTx, S->DhcpAckTx);
   Print(L"Proxy: rx=%lu offerTx=%lu ackTx=%lu\n", S->ProxyRx, S->ProxyOfferTx, S->ProxyAckTx);
   Print(L"TFTP: rrq=%lu active=%u started=%lu oackTx=%lu dataTx=%lu ackRx=%lu done=%lu err=%lu timeout=%lu\n",
@@ -520,7 +524,7 @@ STATIC VOID NetCloneServerDashboardRender(
         C->NackSeen);
   }
 
-  Print(L"\nKeys: S/Enter=Send once  C=Calibrate NACK  D=Toggle dashboard  Q=Quit\n");
+  Print(L"\nKeys: N=Required receivers  R=Ready status  S/Enter=Send  C=Calibrate  D=Dashboard  Q=Quit\n");
 }
 
 // Used for server-side dashboard timing.
@@ -7307,6 +7311,9 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
         gServerStats->DashImgPath = ImgPath;
         gServerStats->DashLeaseUsed = LeaseUsed;
         gServerStats->DashActiveTftp = ActiveTftp;
+        gServerStats->DashReadyActive = NetCloneReadyActiveCount(
+            ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
+        gServerStats->DashReadyRequired = RequiredReadyClients;
 
         NetCloneServerDashboardRender(gServerStats, LeaseUsed, ActiveTftp, ServerIp, Mask, PoolStart, PoolEnd, ImgPath, TickMs);
       }
