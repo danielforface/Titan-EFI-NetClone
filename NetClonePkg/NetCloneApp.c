@@ -3310,6 +3310,47 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
   }
   return Status;
 }
+// All parts of a raw image are counted without loading them into RAM.
+// An unknown or incomplete multipart image is not assigned a fabricated
+// percent; it is rejected before destructive multicast begins.
+STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneGetFileSize(IN EFI_FILE_PROTOCOL *File, OUT UINT64 *OutSize);
+STATIC EFI_STATUS NetCloneRawImageSize(IN EFI_FILE_PROTOCOL *Root,
+                                      IN CONST CHAR16 *Path, OUT UINT64 *Total)
+{
+  UINTN Part;
+  UINT64 Sum = 0;
+  if (Root == NULL || Path == NULL || Total == NULL)
+    return EFI_INVALID_PARAMETER;
+  for (Part = 0; Part < 1000u; Part++)
+  {
+    EFI_FILE_PROTOCOL *File = NULL;
+    CHAR16 *PartPath = NULL;
+    EFI_STATUS Status = NetCloneMpBuildPartPath(Path, Part, &PartPath);
+    if (EFI_ERROR(Status))
+      return Status;
+    Status = Root->Open(Root, &File, PartPath, EFI_FILE_MODE_READ, 0);
+    FreePool(PartPath);
+    if (Status == EFI_NOT_FOUND && Part != 0)
+      break;
+    if (EFI_ERROR(Status))
+      return Status;
+    {
+      UINT64 Size = 0;
+      Status = NetCloneGetFileSize(File, &Size);
+      (VOID) File->Close(File);
+      if (EFI_ERROR(Status))
+        return Status;
+      if (Size > (~(UINT64)0) - Sum)
+        return EFI_BAD_BUFFER_SIZE;
+      Sum += Size;
+    }
+  }
+  if (Sum == 0 || Part >= 1000u)
+    return EFI_COMPROMISED_DATA;
+  *Total = Sum;
+  return EFI_SUCCESS;
+}
+
 // החלף את הפונקציה הקיימת בקוד המשודרג הזה:
 STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     IN EFI_UDP4_PROTOCOL *Udp4,
@@ -3376,6 +3417,27 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
       return Status;
     }
     IsSparse = (BOOLEAN)((ReadSize == sizeof(Hdr)) && NetCloneIsSparseMagic(Hdr.Magic));
+  }
+  if (Stats != NULL)
+  {
+    UINT64 TotalBytes = 0;
+    if (IsSparse)
+    {
+      if (Hdr.DiskBytes == 0 || Hdr.BlockSize == 0)
+        Status = EFI_COMPROMISED_DATA;
+      else
+        TotalBytes = Hdr.DiskBytes;
+    }
+    else
+      Status = NetCloneRawImageSize(Root, Path, &TotalBytes);
+    if (EFI_ERROR(Status))
+    {
+      NetCloneMpReaderClose(&Mp);
+      NetCloneRetxCacheFree(&Retx);
+      return Status;
+    }
+    Stats->FleetImageBytes = TotalBytes;
+    Stats->ProgressRevision++;
   }
   if (!IsSparse)
   {
