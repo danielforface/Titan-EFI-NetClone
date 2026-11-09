@@ -579,7 +579,7 @@ def _match_unique_virtual_disk(stats: dict, expected_bytes: int) -> str:
     """
     tail = stats.get("tail", b"").decode("utf-8", errors="ignore").replace("\r", "\n")
     candidates = re.findall(
-        r"(?m)^\\s*\\[(\\d)\\]\\s+(\\d+)\\s+MiB\\s+BlockSize=",
+        r"(?m)^\s*\[(\d)\]\s+(\d+)\s+MiB\s+BlockSize=",
         tail,
     )
     expected_mib = expected_bytes // (1024 * 1024)
