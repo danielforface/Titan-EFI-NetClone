@@ -899,6 +899,18 @@ def main() -> int:
                 _wait_tail(client2_stats, "Press uppercase W to authorize", timeout_s=45)
                 _send_keys(client2_sock, "W")
 
+            # Real readiness barrier: client disk confirmation is NOT network readiness.
+            # The UEFI client prints this only after DHCP/PXE, UDP4 Groups() (IGMP)
+            # and the RX Pump + outstanding Receive tokens have been initialized.
+            # Previous tests started the server 11 seconds before IGMP join and
+            # mistakenly interpreted the resulting zero RX completions as
+            # an intrinsic multicast receiver failure.
+            ready_marker = "Waiting for stream (Calibration Mode or Real Stream)..."
+            _wait_tail(client1_stats, ready_marker, timeout_s=75)
+            if args.clients == 2:
+                _wait_tail(client2_stats, ready_marker, timeout_s=75)
+            print("[qemu] All UEFI clients armed UDP4 receive; multicast may now start", flush=True)
+
             # If UDP4 is missing, clients will error out immediately.
             for stats in [client1_stats, client2_stats] if args.clients == 2 else [client1_stats]:
                 if _tail_has(stats, "UDP4 init failed") or _tail_has(stats, "Hint: enable UEFI Network Stack"):
