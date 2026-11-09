@@ -6188,6 +6188,10 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   NETCLONE_UDP_RX_SOCKET Dhcp;
   NETCLONE_UDP_RX_SOCKET Proxy;
   NETCLONE_UDP_RX_SOCKET TftpListen;
+  NETCLONE_UDP_RX_SOCKET ReadyListen;
+  NETCLONE_READY_CLIENT ReadyClients[32];
+  UINTN RequiredReadyClients;
+  BOOLEAN SelectingReadyCount;
   NETCLONE_DHCP_LEASE Leases[32];
   NETCLONE_TFTP_SESSION Sessions[16];
 
@@ -6210,6 +6214,10 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   ZeroMem(&Dhcp, sizeof(Dhcp));
   ZeroMem(&Proxy, sizeof(Proxy));
   ZeroMem(&TftpListen, sizeof(TftpListen));
+  ZeroMem(&ReadyListen, sizeof(ReadyListen));
+  ZeroMem(ReadyClients, sizeof(ReadyClients));
+  RequiredReadyClients = 1;
+  SelectingReadyCount = FALSE;
   ZeroMem(Leases, sizeof(Leases));
   ZeroMem(Sessions, sizeof(Sessions));
 
@@ -6345,6 +6353,25 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   }
   (VOID) NetCloneUdpArmReceive(&TftpListen);
 
+  // Start the READY listener BEFORE a user can command any multicast.
+  // A receiver announces only after its UDP4 RX ring and disk buffers exist.
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK,
+                            NetCloneOnUdpRxComplete, &ReadyListen, &ReadyListen.RxEvent);
+  if (EFI_ERROR(Status))
+    return Status;
+  Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask,
+                                       (UINT16)NETCLONE_READY_PORT, FALSE,
+                                       &ReadyListen.Child, &ReadyListen.Udp4);
+  if (!EFI_ERROR(Status))
+    Status = NetCloneUdpArmReceive(&ReadyListen);
+  if (EFI_ERROR(Status))
+  {
+    Print(L"READY listener failed: %r\\n", Status);
+    NetCloneCloseUdp4ChildOnController(Controller, &ReadyListen.Child, &ReadyListen.Udp4);
+    gBS->CloseEvent(ReadyListen.RxEvent);
+    return Status;
+  }
+
   Print(L"PXE server running on %d.%d.%d.%d (DHCP 67, ProxyDHCP 4011, TFTP 69).\n",
         ServerIp.Addr[0], ServerIp.Addr[1], ServerIp.Addr[2], ServerIp.Addr[3]);
   Print(L"Auto config: %d.%d.%d.%d/%d.%d.%d.%d  Pool %d.%d.%d.%d-%d.%d.%d.%d\n",
@@ -6352,7 +6379,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
         Mask.Addr[0], Mask.Addr[1], Mask.Addr[2], Mask.Addr[3],
         PoolStart.Addr[0], PoolStart.Addr[1], PoolStart.Addr[2], PoolStart.Addr[3],
         PoolEnd.Addr[0], PoolEnd.Addr[1], PoolEnd.Addr[2], PoolEnd.Addr[3]);
-  Print(L"Press 'S'/Enter to multicast-send image once. Press 'C' to calibrate NACK (trash). Press 'D' to toggle dashboard. Press 'Q' to quit.\n");
+  Print(L"Keys: N=set required ready clients (1-9), R=ready status, S=send, C=calibrate, D=dashboard, Q=quit.\n");
   if (ImgPath != NULL)
   {
     Print(L"Selected image to send: %s\n", ImgPath);
