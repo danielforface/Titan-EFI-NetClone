@@ -4055,6 +4055,14 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     }
   }
 
+  // Before emitting EOF, prove the whole expanded source image was read.
+  if (!EFI_ERROR(Status) && SentBytes != ExpandedImageBytes)
+  {
+    Print(L"STREAM_SOURCE_LENGTH_MISMATCH sent=%lu expected=%lu\n",
+          SentBytes, ExpandedImageBytes);
+    Status = EFI_COMPROMISED_DATA;
+  }
+
   // Do not claim success or send EOF for failed/truncated input.
   if (!EFI_ERROR(Status))
   {
@@ -4100,13 +4108,6 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         gBS->Stall(1000);
       }
     }
-  }
-
-  if (!EFI_ERROR(Status) && SentBytes != ExpandedImageBytes)
-  {
-    Print(L"STREAM_SOURCE_LENGTH_MISMATCH sent=%lu expected=%lu\n",
-          SentBytes, ExpandedImageBytes);
-    Status = EFI_COMPROMISED_DATA;
   }
 
 EndStreamSend:
