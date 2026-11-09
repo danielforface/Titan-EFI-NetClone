@@ -21,6 +21,16 @@ class TestScaleContract(unittest.TestCase):
         self.assertIn("ReadyCountEntry <= NETCLONE_MAX_CLIENTS", C)
         self.assertIn("RequiredReadyClients = ReadyCountEntry;", C)
 
+    def test_cohort_is_frozen_before_unsafe_data_transfer(self):
+        # The server takes an immutable IP snapshot at admission; hosts
+        # joining later cannot inject rate feedback or NACK repairs mid-job.
+        self.assertIn("STATIC VOID NetCloneFreezeCohort(", C)
+        self.assertIn("NetCloneCohortContains(Stats, ClientIp)", C)
+        self.assertIn("Stats->AuthorizedClientKeys[", C)
+        self.assertIn("Stats->TransferCohortSize = Stats->AuthorizedCount;", C)
+        self.assertIn("NcGovMax(Stats->TransferCohortSize, 1u)", C)
+        self.assertEqual(C.count("NetCloneFreezeCohort(gServerStats, ReadyClients,"), 2)
+
     def test_gap_grace_and_only_missing_repair(self):
         self.assertNotIn("NetCloneClientSendNackBurst(", C)
         self.assertEqual(C.count("NetCloneClientSendSelectiveNacks(Udp4, ExpectedSeq,"), 5)
