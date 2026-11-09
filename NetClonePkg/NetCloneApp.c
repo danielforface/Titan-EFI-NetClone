@@ -6482,6 +6482,34 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
 
     if (HasKey)
     {
+      if (SelectingReadyCount)
+      {
+        SelectingReadyCount = FALSE;
+        if (K.UnicodeChar >= L'1' && K.UnicodeChar <= L'9')
+        {
+          RequiredReadyClients = (UINTN)(K.UnicodeChar - L'0');
+          Print(L"REQUIRED_READY=%u\n", (UINT32)RequiredReadyClients);
+        }
+        else
+        {
+          Print(L"READY count unchanged (1-9 only).\n");
+        }
+        continue;
+      }
+      if (K.UnicodeChar == L'n' || K.UnicodeChar == L'N')
+      {
+        SelectingReadyCount = TRUE;
+        Print(L"Required ready client count (1-9): ");
+        continue;
+      }
+      if (K.UnicodeChar == L'r' || K.UnicodeChar == L'R')
+      {
+        Print(L"READY_ACTIVE=%u REQUIRED=%u\n",
+              (UINT32)NetCloneReadyActiveCount(
+                  ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs),
+              (UINT32)RequiredReadyClients);
+        continue;
+      }
       if (K.UnicodeChar == L'q' || K.UnicodeChar == L'Q')
       {
         break;
@@ -6608,6 +6636,16 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
       }
       if (((K.UnicodeChar == L's' || K.UnicodeChar == L'S') || (K.UnicodeChar == L'\r') || (K.UnicodeChar == L'\n')) && (ImgPath != NULL))
       {
+        UINTN ActiveReady = NetCloneReadyActiveCount(
+            ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
+        if (ActiveReady < RequiredReadyClients)
+        {
+          Print(L"WAITING_FOR_READY active=%u required=%u; no multicast sent\n",
+                (UINT32)ActiveReady, (UINT32)RequiredReadyClients);
+          continue;
+        }
+        ZeroMem(ReadyClients, sizeof(ReadyClients));
+        Print(L"READY_QUORUM_OK=%u; multicast authorized\n", (UINT32)ActiveReady);
         EFI_HANDLE UdpChild;
         EFI_UDP4_PROTOCOL *Udp4;
         NETCLONE_CTRL_SOCKET CtrlSock;
