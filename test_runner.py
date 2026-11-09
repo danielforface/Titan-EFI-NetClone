@@ -975,12 +975,12 @@ def main() -> int:
                 if c1_done and c2_done:
                     server_log_text = server_log.read_text(encoding="utf-8", errors="ignore")
                     enrolled = list(dict.fromkeys(re.findall(
-                        r"READY_REGISTERED (\\d+\\.\\d+\\.\\d+\\.\\d+)", server_log_text
+                        r"READY_REGISTERED (\d+\.\d+\.\d+\.\d+)", server_log_text
                     )))
                     flushed = [
                         ip for ip in enrolled[: args.clients]
                         if re.search(
-                            re.escape(ip) + r"\\s+\\[[#.]+\\]\\s+100% FLUSHED\\*",
+                            re.escape(ip) + r"\s+\[[#.]+\]\s+100% FLUSHED\*",
                             server_log_text,
                         )
                     ]
@@ -1079,7 +1079,7 @@ def main() -> int:
     fleet_ui["has_flushed_receipts"] = (
         len(fleet_ui["clients"]) == args.clients
         and all(re.search(
-            re.escape(ip) + r"\\s+\\[[#.]+\\]\\s+100% FLUSHED\\*",
+            re.escape(ip) + r"\s+\[[#.]+\]\s+100% FLUSHED\*",
             server_text,
         ) for ip in fleet_ui["clients"])
     )
