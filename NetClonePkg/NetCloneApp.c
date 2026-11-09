@@ -10614,7 +10614,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
                 ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
                 ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
             {
-              NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+              NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
+                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
+                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
               LastNackSeq = ExpectedSeq;
               LastNackAtRx = RxPacketCount;
               LastNackAtGap = GapNoProgressCount;
@@ -10646,7 +10648,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
                     ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
                     ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
                 {
-                  NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+                  NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
+                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
+                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
                   LastNackSeq = ExpectedSeq;
                   LastNackAtRx = RxPacketCount;
                   LastNackAtGap = GapNoProgressCount;
@@ -10748,7 +10752,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
             ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
             ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
         {
-          NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+          NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
+                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
+                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
           LastNackSeq = ExpectedSeq;
           LastNackAtRx = RxPacketCount;
           LastNackAtGap = GapNoProgressCount;
@@ -10788,7 +10794,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
                 ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
                 ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
             {
-              NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+              NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
+                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
+                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
               LastNackSeq = ExpectedSeq;
               LastNackAtRx = RxPacketCount;
               LastNackAtGap = GapNoProgressCount;
@@ -10993,7 +11001,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         if ((LastNackSeq != ExpectedSeq) ||
             ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
         {
-          NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+          NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
+                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
+                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
           LastNackSeq = ExpectedSeq;
           LastNackAtGap = GapNoProgressCount;
         }
