@@ -7154,7 +7154,7 @@ STATIC BOOLEAN NetCloneEndsWithInsensitive(IN CONST CHAR16 *Str, IN CONST CHAR16
   return TRUE;
 }
 
-STATIC EFI_STATUS NetCloneSelectTargetDisk(OUT EFI_HANDLE *OutHandle, OUT EFI_BLOCK_IO_PROTOCOL **OutBlockIo)
+STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDLE *OutHandle, OUT EFI_BLOCK_IO_PROTOCOL **OutBlockIo)
 {
   EFI_STATUS Status;
   EFI_HANDLE *Handles;
@@ -7211,10 +7211,8 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(OUT EFI_HANDLE *OutHandle, OUT EFI_BL
     return EFI_NOT_FOUND;
   }
 
-  Print(L"\nSelect target disk (0-%u). Default is the largest.\n", (UINT32)(CandidateCount - 1));
+  Print(L"\nSelect physical disk (0-%u). No automatic default.\n", (UINT32)(CandidateCount - 1));
   {
-    UINTN Best = 0;
-    UINT64 BestLast = 0;
     for (Index = 0; Index < CandidateCount; Index++)
     {
       UINT64 Blocks = CandidateBios[Index]->Media->LastBlock + 1;
@@ -7224,21 +7222,30 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(OUT EFI_HANDLE *OutHandle, OUT EFI_BL
             Bytes / (1024ull * 1024ull),
             CandidateBios[Index]->Media->BlockSize,
             CandidateBios[Index]->Media->IoAlign);
-      if (CandidateBios[Index]->Media->LastBlock > BestLast)
-      {
-        BestLast = CandidateBios[Index]->Media->LastBlock;
-        Best = Index;
-      }
-    }
+     }
 
-    Print(L"Choice (press 0-%u, or Enter for default): ", (UINT32)(CandidateCount - 1));
+    Print(L"Choice (press 0-%u, Enter is not accepted): ", (UINT32)(CandidateCount - 1));
     EFI_INPUT_KEY Key = NetCloneReadKey();
-    UINTN Chosen = Best;
-    if (Key.UnicodeChar >= L'0' && Key.UnicodeChar <= (CHAR16)(L'0' + (CandidateCount - 1)))
+    UINTN Chosen;
+    if (Key.UnicodeChar < L'0' || Key.UnicodeChar > (CHAR16)(L'0' + (CandidateCount - 1)))
     {
-      Chosen = (UINTN)(Key.UnicodeChar - L'0');
+      Print(L"Disk selection cancelled; explicit selection required.\n");
+      return EFI_ABORTED;
     }
-    Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
+    Chosen = (UINTN)(Key.UnicodeChar - L'0');
+    Print(L"%c\n", Key.UnicodeChar);
+    if (Destructive)
+    {
+      EFI_INPUT_KEY Confirm;
+      Print(L"WARNING: Disk [%u] will be OVERWRITTEN. Press uppercase W to authorize: ", (UINT32)Chosen);
+      Confirm = NetCloneReadKey();
+      if (Confirm.UnicodeChar != L'W')
+      {
+        Print(L"Cancelled: destructive write was not authorized.\n");
+        return EFI_ABORTED;
+      }
+      Print(L"Write target confirmed.\n");
+    }
 
     *OutHandle = Candidates[Chosen];
     *OutBlockIo = CandidateBios[Chosen];
@@ -11186,7 +11193,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     EFI_BLOCK_IO_PROTOCOL *BlockIo;
     DiskHandle = NULL;
     BlockIo = NULL;
-    Status = NetCloneSelectTargetDisk(&DiskHandle, &BlockIo);
+    Status = NetCloneSelectTargetDisk(FALSE, &DiskHandle, &BlockIo);
     if (EFI_ERROR(Status))
     {
       NC_LOG_ERR(NC_E_DISK_SELECT_FAILED, Status, L"Disk selection failed");
@@ -11215,7 +11222,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     EFI_BLOCK_IO_PROTOCOL *BlockIo;
     DiskHandle = NULL;
     BlockIo = NULL;
-    Status = NetCloneSelectTargetDisk(&DiskHandle, &BlockIo);
+    Status = NetCloneSelectTargetDisk(TRUE, &DiskHandle, &BlockIo);
     if (EFI_ERROR(Status))
     {
       NC_LOG_ERR(NC_E_DISK_SELECT_FAILED, Status, L"Disk selection failed");
@@ -11256,7 +11263,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     EFI_BLOCK_IO_PROTOCOL *BlockIo;
     DiskHandle = NULL;
     BlockIo = NULL;
-    Status = NetCloneSelectTargetDisk(&DiskHandle, &BlockIo);
+    Status = NetCloneSelectTargetDisk(TRUE, &DiskHandle, &BlockIo);
     if (EFI_ERROR(Status))
     {
       NC_LOG_ERR(NC_E_DISK_SELECT_FAILED, Status, L"Disk selection failed");
