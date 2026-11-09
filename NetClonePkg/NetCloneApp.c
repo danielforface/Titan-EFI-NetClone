@@ -827,6 +827,37 @@ STATIC VOID EFIAPI NetCloneOnCtrlRxComplete(IN EFI_EVENT Event, IN VOID *Context
   }
 }
 
+STATIC UINTN NetCloneReadyActiveCount(IN CONST NETCLONE_READY_CLIENT *Clients, IN UINTN Count, IN UINT32 NowMs)
+{
+  UINTN i, Active = 0;
+  for (i = 0; i < Count; i++)
+    if (Clients[i].InUse && (UINT32)(NowMs - Clients[i].LastSeenMs) <= NETCLONE_READY_TTL_MS)
+      Active++;
+  return Active;
+}
+
+STATIC BOOLEAN NetCloneReadyTouch(IN OUT NETCLONE_READY_CLIENT *Clients, IN UINTN Count,
+                                   IN EFI_IPv4_ADDRESS Ip, IN UINT32 NowMs)
+{
+  UINTN i, FreeSlot = Count;
+  for (i = 0; i < Count; i++)
+  {
+    if (Clients[i].InUse && CompareMem(&Clients[i].Ip, &Ip, sizeof(Ip)) == 0)
+    {
+      Clients[i].LastSeenMs = NowMs;
+      return FALSE;
+    }
+    if (!Clients[i].InUse || (UINT32)(NowMs - Clients[i].LastSeenMs) > NETCLONE_READY_TTL_MS)
+      FreeSlot = i;
+  }
+  if (FreeSlot == Count)
+    return FALSE;
+  Clients[FreeSlot].Ip = Ip;
+  Clients[FreeSlot].InUse = TRUE;
+  Clients[FreeSlot].LastSeenMs = NowMs;
+  return TRUE;
+}
+
 STATIC EFI_STATUS NetCloneCtrlArmReceive(IN OUT NETCLONE_CTRL_SOCKET *S)
 {
   if ((S == NULL) || (S->Udp4 == NULL) || (S->RxEvent == NULL))
@@ -10313,6 +10344,22 @@ STATIC VOID NetCloneClientSendNackBurst(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 Fi
   }
 }
 
+STATIC EFI_STATUS NetCloneClientSendReady(IN EFI_UDP4_PROTOCOL *Udp4)
+{
+  EFI_IPv4_ADDRESS ServerIp;
+  UINT8 Msg[8];
+  ZeroMem(&ServerIp, sizeof(ServerIp));
+  ServerIp.Addr[0] = 192;
+  ServerIp.Addr[1] = 168;
+  ServerIp.Addr[2] = 10;
+  ServerIp.Addr[3] = 1;
+  NetCloneStoreU32Be(Msg, NETCLONE_READY_MAGIC);
+  NetCloneStoreU32Be(Msg + 4, NETCLONE_READY_VERSION);
+  return NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT,
+                                      ServerIp, (UINT16)NETCLONE_READY_PORT,
+                                      Msg, sizeof(Msg));
+}
+
 STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL *BlockIo, IN EFI_UDP4_PROTOCOL *Udp4)
 {
   EFI_STATUS Status;
@@ -10352,6 +10399,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   BOOLEAN RealStreamStarted;
   UINT64 LastRealProgressUs;
   UINT64 LastRxDiagUs;
+  UINT64 LastReadySentUs;
   UINT64 WorkerPollCalls;
   UINT64 WorkerPollErrors;
   EFI_STATUS WorkerLastPoll;
@@ -10410,6 +10458,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   RealStreamStarted = FALSE;
   LastRealProgressUs = 0;
   LastRxDiagUs = 0;
+  LastReadySentUs = 0;
   WorkerPollCalls = 0;
   WorkerPollErrors = 0;
   WorkerLastPoll = EFI_NOT_READY;
@@ -10659,6 +10708,15 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       Status = EFI_BUFFER_TOO_SMALL;
       NC_LOG_ERRF(NC_E_TANK_OVERFLOW_ABORT, Status, L"RX Tank overflow drops=%lu (abort to prevent corruption)", (UINT64)Tank.CriticalOverflow);
       goto ExitRun;
+    }
+
+    // Retransmit receiver READY every second until real data arrives.
+    // Never advertise before disk buffers and UDP4 receives are armed.
+    if (!RealStreamStarted &&
+        (LastReadySentUs == 0 || NetCloneGetTimeUs() - LastReadySentUs >= 1000000ull))
+    {
+      LastReadySentUs = NetCloneGetTimeUs();
+      (VOID) NetCloneClientSendReady(Udp4);
     }
 
     // Deliver pending IP/MNP network callbacks at application TPL.
