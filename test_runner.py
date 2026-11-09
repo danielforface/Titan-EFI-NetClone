@@ -925,16 +925,34 @@ def main() -> int:
             if marker != "Press 'S'":
                 raise RuntimeError("Server could not start UDP4 (UEFI Network Stack likely disabled)")
 
-            # The server MUST be running DHCP/ProxyDHCP before waiting here:
-            # clients need its DHCP replies to reach UDP4 Groups() and RX Pump.
-            # Never send S until every selected client has joined multicast
-            # and armed Receive; the old harness sent all 8 MiB before IGMP join.
+            # PXE/DHCP are active now; configure the receiver quorum without
+            # blocking server networking, then await both RX pumps and registered
+            # READY heartbeats before granting a destructive multicast send.
+            _send_keys(server_sock, "n")
+            _wait_tail(server_stats, "Required ready client count (1-9):", timeout_s=15)
+            _send_keys(server_sock, str(args.clients))
+            _wait_tail(server_stats, f"REQUIRED_READY={args.clients}", timeout_s=15)
+
             ready_marker = "Waiting for stream (Calibration Mode or Real Stream)..."
             _wait_tail(client1_stats, ready_marker, timeout_s=75)
             if args.clients == 2:
                 _wait_tail(client2_stats, ready_marker, timeout_s=75)
-            print("[qemu] DHCP server running, all UEFI clients RX-ready; sending", flush=True)
+
+            ready_count_marker = f"READY_ACTIVE={args.clients} REQUIRED={args.clients}"
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                _send_keys(server_sock, "r")
+                try:
+                    _wait_tail(server_stats, ready_count_marker, timeout_s=1.0)
+                    break
+                except TimeoutError:
+                    continue
+            else:
+                raise TimeoutError(f"Server never registered {args.clients} READY clients")
+
+            print("[qemu] DHCP active and all UEFI READY clients registered; sending", flush=True)
             _send_keys(server_sock, "s")
+            _wait_tail(server_stats, "READY_QUORUM_OK=", timeout_s=15)
 
             # Wait for completion or timeout.
             while time.time() - start_ts < args.timeout:
