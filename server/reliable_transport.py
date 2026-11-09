@@ -19,6 +19,7 @@ from typing import Iterable
 
 HEADER = struct.Struct(">QI")
 NACK = struct.Struct(">4sQ")
+LEGACY_PADDED_NACK = struct.Struct(">4s4xQ")  # 64-bit C ABI struct padding
 NACK_MAGIC = b"NCNK"
 MAX_PAYLOAD_IPV4 = 1460  # 1500-byte IPv4 MTU - 20 IP - 8 UDP - 12 NetClone
 DEFAULT_CHUNK = 1024  # sector-aligned and never fragmented at MTU 1500
@@ -105,10 +106,16 @@ class ReliableSender:
             except (BlockingIOError, socket.timeout):
                 break
             processed += 1
-            if len(data) != NACK.size:
+            # Existing NetCloneApp.c sends a naturally aligned C struct:
+            # [magic32][4 bytes of ABI padding][seq64], total 16 bytes.
+            # Also accept the canonical packed 12-byte form for future clients.
+            if len(data) == NACK.size:
+                magic, seq = NACK.unpack(data)
+            elif len(data) == LEGACY_PADDED_NACK.size:
+                magic, seq = LEGACY_PADDED_NACK.unpack(data)
+            else:
                 self.stats.malformed_nacks += 1
                 continue
-            magic, seq = NACK.unpack(data)
             if magic != NACK_MAGIC:
                 self.stats.malformed_nacks += 1
                 continue
