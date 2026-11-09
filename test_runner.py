@@ -1026,7 +1026,32 @@ def main() -> int:
 
     integrity_ok = (src_hash == dst1_hash) and (True if args.clients == 1 else src_hash == dst2_hash)
     logs_ok = not server_scan["errors"] and not client1_scan["errors"] and (True if args.clients == 1 else not client2_scan["errors"])
-    success = (run_error is None) and integrity_ok and logs_ok
+
+    # Verify native UEFI visual evidence from the actual server serial log,
+    # not from a synthetic HTML mock or the server's own TX byte counter.
+    server_text = server_log.read_text(encoding="utf-8", errors="ignore")
+    ready_ips = list(dict.fromkeys(re.findall(
+        r"READY_REGISTERED (\\d+\\.\\d+\\.\\d+\\.\\d+)", server_text
+    )))
+    fleet_ui: dict[str, object] = {"clients": {}, "has_progress": False}
+    for ip in ready_ips[: args.clients]:
+        matches = re.findall(
+            re.escape(ip) + r"\\s+\\[[#.]+\\]\\s+(\\d{1,3})%",
+            server_text,
+        )
+        values = [int(v) for v in matches if int(v) <= 100]
+        fleet_ui["clients"][ip] = {
+            "samples": len(values),
+            "max_percent": max(values) if values else 0,
+            "monotonic": values == sorted(values),
+        }
+    fleet_ui["has_progress"] = (
+        "FLEET WRITE PROGRESS:" in server_text
+        and len(fleet_ui["clients"]) == args.clients
+        and all(c["samples"] > 0 and c["max_percent"] > 0 and c["monotonic"]
+                for c in fleet_ui["clients"].values())
+    )
+    success = (run_error is None) and integrity_ok and logs_ok and fleet_ui["has_progress"]
 
     report = {
         "success": success,
@@ -1053,6 +1078,7 @@ def main() -> int:
             "client2_qemu_stdout": str(client2_qemu_stdout) if args.clients == 2 else "",
             "client2_qemu_stderr": str(client2_qemu_stderr) if args.clients == 2 else "",
         },
+        "fleet_ui": fleet_ui,
         "integrity": {
             "source_sha256": src_hash,
             "client1_dest_sha256": dst1_hash,
@@ -1077,6 +1103,7 @@ def main() -> int:
     if args.clients == 2:
         print(f"Client2 log: {client2_log}")
     print(f"Integrity match all: {integrity_ok}")
+    print(f"UEFI per-client fleet progress: {fleet_ui}")
 
     return 0 if success else 1
 
