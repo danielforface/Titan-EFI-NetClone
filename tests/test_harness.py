@@ -37,9 +37,15 @@ class TestHarness(unittest.TestCase):
         )
         self.assertLess(
             source.index("_wait_tail(client1_stats, ready_marker, timeout_s=75)"),
-            source.index('_send_keys(server_sock, "s")'),
+            source.rindex('_send_keys(server_sock, "s")'),
         )
         self.assertIn("_wait_tail(client2_stats, ready_marker, timeout_s=75)", source)
+        self.assertIn('REQUIRED_READY=9', source)
+        self.assertIn('WAITING_FOR_READY active=', source)
+        self.assertLess(source.index('REQUIRED_READY=9'),
+                        source.index('WAITING_FOR_READY active='))
+        self.assertLess(source.index('WAITING_FOR_READY active='),
+                        source.rindex('_send_keys(server_sock, "s")'))
 
 
 if __name__ == "__main__":
