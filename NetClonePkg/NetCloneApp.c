@@ -10346,6 +10346,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   BOOLEAN RealStreamStarted;
   UINT64 LastRealProgressUs;
   UINT64 LastRxDiagUs;
+  UINT64 WorkerPollCalls;
+  UINT64 WorkerPollErrors;
+  EFI_STATUS WorkerLastPoll;
 
   // משתנים למצב כיול (Calibration Mode)
   UINT64 CalibTotal = 0;
@@ -10401,6 +10404,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   RealStreamStarted = FALSE;
   LastRealProgressUs = 0;
   LastRxDiagUs = 0;
+  WorkerPollCalls = 0;
+  WorkerPollErrors = 0;
+  WorkerLastPoll = EFI_NOT_READY;
 
   ZeroMem(&Tank, sizeof(Tank));
   ZeroMem(&Pump, sizeof(Pump));
@@ -10626,8 +10632,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     if (!RealStreamStarted && NetCloneGetTimeUs() - LastRxDiagUs >= 10000000ull)
     {
       LastRxDiagUs = NetCloneGetTimeUs();
-      Print(L"RX_DIAG polls=%lu pollErr=%lu lastPoll=%r completed=%lu framed=%lu worker=%lu overflow=%lu\n",
+      Print(L"RX_DIAG polls=%lu pollErr=%lu lastPoll=%r workerPolls=%lu workerErr=%lu workerLast=%r completed=%lu framed=%lu worker=%lu overflow=%lu\n",
             Pump.PollCalls, Pump.PollErrors, (EFI_STATUS)Pump.LastPollStatus,
+            WorkerPollCalls, WorkerPollErrors, WorkerLastPoll,
             Pump.CompletedTokens, Pump.ValidDatagrams, RxPacketCount, Tank.CriticalOverflow);
     }
 
@@ -10649,7 +10656,15 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       goto ExitRun;
     }
 
-    // The Pump owns network polling at high priority; the Worker focuses on disk I/O.
+    // Deliver pending IP/MNP network callbacks at application TPL.
+    // The timer pump executes at TPL_NOTIFY, where lower-TPL RX completion
+    // callbacks can be deferred; firmware-only Poll() there may starve them.
+    // Poll here as well so callbacks become runnable before checking the Tank.
+    WorkerLastPoll = Udp4->Poll(Udp4);
+    WorkerPollCalls++;
+    if (EFI_ERROR(WorkerLastPoll) && WorkerLastPoll != EFI_NOT_READY)
+      WorkerPollErrors++;
+
 
     // If an async write completed, commit its bytes and free the write buffer.
     if (AsyncDisk.InFlight)
