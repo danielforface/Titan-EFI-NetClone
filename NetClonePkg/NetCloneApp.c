@@ -7411,6 +7411,32 @@ STATIC EFI_STATUS NetCloneSelectFileSystem(OUT EFI_HANDLE *OutFsHandle, OUT EFI_
   }
 }
 
+// Fail closed when a source image is on the physical disk being imaged or
+// overwritten. A partition's device path extends the parent disk path.
+STATIC BOOLEAN NetCloneImageVolumeIsSeparateDisk(IN EFI_HANDLE DiskHandle, IN EFI_HANDLE FsHandle)
+{
+  EFI_DEVICE_PATH_PROTOCOL *DiskPath;
+  EFI_DEVICE_PATH_PROTOCOL *FsPath;
+  UINTN DiskSize;
+  UINTN FsSize;
+  UINTN PrefixLength;
+
+  DiskPath = DevicePathFromHandle(DiskHandle);
+  FsPath = DevicePathFromHandle(FsHandle);
+  if (DiskPath == NULL || FsPath == NULL)
+    return FALSE;
+  DiskSize = GetDevicePathSize(DiskPath);
+  FsSize = GetDevicePathSize(FsPath);
+  if (DiskSize <= END_DEVICE_PATH_LENGTH || FsSize <= END_DEVICE_PATH_LENGTH)
+    return FALSE;
+
+  PrefixLength = DiskSize - END_DEVICE_PATH_LENGTH;
+  if ((FsSize - END_DEVICE_PATH_LENGTH) >= PrefixLength &&
+      CompareMem(DiskPath, FsPath, PrefixLength) == 0)
+    return FALSE;
+  return TRUE;
+}
+
 STATIC EFI_STATUS NetCloneGetFileSize(IN EFI_FILE_PROTOCOL *File, OUT UINT64 *OutSize)
 {
   EFI_STATUS Status;
@@ -11213,6 +11239,12 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       NetClonePause();
       return Status;
     }
+    if (!NetCloneImageVolumeIsSeparateDisk(DiskHandle, FsHandle))
+    {
+      Print(L"REFUSED: backup destination is on the source disk (or topology is unknown).\n");
+      (VOID) Root->Close(Root);
+      return EFI_SECURITY_VIOLATION;
+    }
     Status = NetCloneCreateImageToFile(BlockIo, Root, NETCLONE_DEFAULT_IMG_PATH);
     (VOID) Root->Close(Root);
   }
@@ -11246,6 +11278,12 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       return Status;
     }
 
+    if (!NetCloneImageVolumeIsSeparateDisk(DiskHandle, FsHandle))
+    {
+      Print(L"REFUSED: image file is on the disk to be overwritten (or topology is unknown).\n");
+      (VOID) Root->Close(Root);
+      return EFI_SECURITY_VIOLATION;
+    }
     Status = NetClonePickImageFileFromRoot(Root, &ImgPath);
     if (!EFI_ERROR(Status) && ImgPath != NULL)
     {
