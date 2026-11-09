@@ -42,6 +42,11 @@ typedef struct {
   UINT32 RecentNacks;
   UINT32 RepairCursor;
   UINT64 ExpectedSeq;
+  UINT64 CommittedBytes;
+  UINT32 WriteRateKiBps;
+  UINT32 LastWriteMs;
+  UINT32 ProgressFlags;
+  BOOLEAN HasWriteProgress;
   UINT64 RecentRepairSeq[NC_GOV_RECENT_REPAIRS];
   UINT32 RecentRepairMs[NC_GOV_RECENT_REPAIRS];
   BOOLEAN InUse;
@@ -81,6 +86,9 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
     P->Key = P->LastReportMs = P->LastActivityMs = P->BufferUsedPct = 0u;
     P->CumulativeNacks = P->RecentNacks = P->RepairCursor = 0u;
     P->ExpectedSeq = 0u;
+    P->CommittedBytes = 0u;
+    P->WriteRateKiBps = P->LastWriteMs = P->ProgressFlags = 0u;
+    P->HasWriteProgress = FALSE;
     P->InUse = P->HasReport = FALSE;
     for (j = 0; j < NC_GOV_RECENT_REPAIRS; j++) {
       P->RecentRepairSeq[j] = 0u;
@@ -120,6 +128,9 @@ static inline NC_GOV_PEER *NcGovGetPeer(NC_GOV_STATE *S, UINT32 Key, UINT32 NowM
   Vacant->BufferUsedPct = 0u;
   Vacant->CumulativeNacks = Vacant->RecentNacks = 0u;
   Vacant->ExpectedSeq = 0u;
+  Vacant->CommittedBytes = 0u;
+  Vacant->WriteRateKiBps = Vacant->LastWriteMs = Vacant->ProgressFlags = 0u;
+  Vacant->HasWriteProgress = FALSE;
   Vacant->RepairCursor = 0u;
   for (i = 0; i < NC_GOV_RECENT_REPAIRS; i++)
     Vacant->RepairValid[i] = FALSE;
@@ -143,6 +154,33 @@ static inline BOOLEAN NcGovReport(NC_GOV_STATE *S, UINT32 Key, UINT32 NowMs,
   P->BufferUsedPct = UsedPct;
   P->LastActivityMs = P->LastReportMs = NowMs;
   P->HasReport = TRUE;
+  return TRUE;
+}
+
+/* Never let a late/reordered report roll an individual station backwards.
+ * Bytes are committed BlockIo writes, not merely received UDP payload. */
+static inline BOOLEAN NcGovWriteProgress(NC_GOV_STATE *S, UINT32 Key,
+                                          UINT32 NowMs, UINT64 Bytes,
+                                          UINT32 Flags)
+{
+  NC_GOV_PEER *P = NcGovGetPeer(S, Key, NowMs);
+  UINT64 Delta;
+  UINT32 Elapsed;
+  if (P == 0 || (Flags & ~1u) != 0u)
+    return FALSE;
+  if (P->HasWriteProgress && Bytes < P->CommittedBytes)
+    return FALSE;
+  Delta = P->HasWriteProgress ? Bytes - P->CommittedBytes : 0ull;
+  Elapsed = (UINT32)(NowMs - P->LastWriteMs);
+  if (P->HasWriteProgress && Elapsed >= 1u) {
+    UINT64 Rate = (Delta / 1024ull) * 1000ull / (UINT64)Elapsed;
+    P->WriteRateKiBps = Rate > 0xFFFFFFFFull ? 0xFFFFFFFFu : (UINT32)Rate;
+  }
+  P->CommittedBytes = Bytes;
+  P->ProgressFlags = Flags;
+  P->LastWriteMs = NowMs;
+  P->HasWriteProgress = TRUE;
+  P->LastActivityMs = NowMs;
   return TRUE;
 }
 
