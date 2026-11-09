@@ -34,7 +34,8 @@ an independent outcome; a missing/stale station remains INCOMPLETE.
 | Receiver readiness control (NCRD/UDP9002) | Implemented | READY cohort gate |
 | Receiver-adaptive pacing and NCFB/UDP9001 | Implemented; CI qualification in progress | NetCloneGovernor.h + firmware |
 | Per-receiver duplicate NACK suppression | Implemented; CI qualification in progress | 250 ms server cooldown |
-| Receiver selective NACK / reorder grace | Implemented; CI qualification in progress | 10 ms grace; 200 ms burst cooldown |
+| Receiver selective NACK / reorder grace | Implemented; QEMU qualified | 10 ms grace; 200 ms burst cooldown |
+| Fleet progress dashboard (1% resolution) | Implemented; CI qualification in progress | Per-IP receiver write bytes; 8 rows/page, rotates 5s, up to 128 clients |
 | 128 receiver slots, 64 TFTP session slots | Implemented; physical scalability unproven | Static server resources; firmware limits vary |
 | 64 / 128 receiver synthetic loss fanout | Automated test | tests/test_fanout.py |
 | 128 receiver native C governor correctness | Automated test | tests/governor_native.c |
@@ -53,9 +54,15 @@ an independent outcome; a missing/stale station remains INCOMPLETE.
   15 s freshness; explicit cohort quorum before send.
 - NACK repair: UDP 9001, `NCNK` + X64 ABI padding + BE u64 sequence
   (16 bytes); unicast retransmit to the requesting client on UDP 9000.
-- Receiver pressure report: UDP 9001, `NCFB` + BE u32 version=1 +
+- Receiver pressure report v1: UDP 9001, `NCFB` + BE u32 version=1 +
   BE u64 next-in-order sequence + BE u32 RAM pressure percentage +
   BE u32 cumulative NACK attempts (24 bytes).
+- Receiver progress report v2 (backward-compatible receiver): same first
+  24 bytes with version=2, followed by BE u64 **disk bytes committed** and
+  BE u32 flags (bit 0: successful final FlushBlocks), total 36 bytes.
+  The server validates the frozen receiver cohort, monotonic progress,
+  image byte limits and allowed flags before displaying any percentage.
+  Old v1 reports still control pacing; they cannot establish write progress.
 - Recipient cohort is frozen at send authorization; replies from unknown
   addresses are ignored. IP matching is **not authentication**.
 - Bounded table: 128 clients. Multicast pacing begins at a conservative
@@ -72,6 +79,26 @@ IETF RFC 4654, but does **not** claim RFC 4654 compatibility or transport
 fairness. `NetCloneGovernor.h` is a simpler application-specific governor.
 NACK aggregation and duplicate suppression are aligned with scalability
 concerns documented in IETF RFC 3208, without implementing PGM.
+
+## Fleet progress display
+
+The server's native UEFI text console renders individual IP addresses,
+a 16-cell visual bar, exact whole percentage, write rate in KiB/s, and
+WAITING / WRITING / STALE / FLUSHED* state for every selected receiver.
+For consoles without 50 visible text rows, the view pages through up to
+128 clients automatically, eight stations per page, every five seconds.
+Incoming telemetry uses one-percent display resolution and can trigger
+a refresh as soon as its integer percentage changes (subject to a
+180 ms console-render safety throttle); feedback normally arrives once
+per second, so some intermediate percentages may be skipped in fast
+transfers. No rate or progress is inferred from the transmitter alone.
+
+The denominator is the exact expanded image byte size: the sparse image
+header's `DiskBytes`, or the sum of raw multipart sizes measured before
+transmission. `100% WRITING` is not verified; `100% FLUSHED*` confirms only
+a receiver-reported successful disk flush. **No automatic reboot or
+cryptographic integrity certification follows from this display.**
+Production requires session-bound hash-verified completion ACKs.
 
 ## Required v2 protocol
 
