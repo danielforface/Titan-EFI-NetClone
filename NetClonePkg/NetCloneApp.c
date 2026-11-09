@@ -170,6 +170,10 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 // Unicast control channel (client -> server) for requesting missing packets.
 // Server listens on NETCLONE_CTRL_PORT; clients send NACKs there.
 #define NETCLONE_CTRL_PORT 9001u
+#define NETCLONE_READY_PORT 9002u
+#define NETCLONE_READY_MAGIC 0x4E435244u // NCRD
+#define NETCLONE_READY_VERSION 1u
+#define NETCLONE_READY_TTL_MS 15000u
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -259,6 +263,13 @@ typedef struct
   UINT32 MagicBe;
   UINT64 SeqBe;
 } NETCLONE_NACK_MSG;
+
+typedef struct
+{
+  BOOLEAN InUse;
+  EFI_IPv4_ADDRESS Ip;
+  UINT32 LastSeenMs;
+} NETCLONE_READY_CLIENT;
 
 typedef struct
 {
@@ -5394,8 +5405,10 @@ STATIC EFI_STATUS NetCloneOpenUdp4OnController(
   ZeroMem(&Cfg, sizeof(Cfg));
   Cfg.AcceptBroadcast = AcceptBroadcast;
   Cfg.AcceptPromiscuous = FALSE;
-  Cfg.AcceptAnyPort = TRUE;
-  Cfg.AllowDuplicatePort = TRUE;
+  // Explicit port binding prevents DHCP, TFTP, NACK and READY from
+  // receiving each other's datagrams on different UDP ports.
+  Cfg.AcceptAnyPort = FALSE;
+  Cfg.AllowDuplicatePort = FALSE;
   Cfg.TimeToLive = 64;
   Cfg.DoNotFragment = FALSE;
   Cfg.ReceiveTimeout = 0;
@@ -8712,8 +8725,8 @@ STATIC EFI_STATUS NetCloneOpenUdp4(OUT EFI_HANDLE *OutChildHandle, OUT EFI_UDP4_
   ZeroMem(&Cfg, sizeof(Cfg));
   Cfg.AcceptBroadcast = FALSE;
   Cfg.AcceptPromiscuous = FALSE;
-  Cfg.AcceptAnyPort = TRUE;
-  Cfg.AllowDuplicatePort = TRUE;
+  Cfg.AcceptAnyPort = FALSE;
+  Cfg.AllowDuplicatePort = FALSE;
   Cfg.TimeToLive = 16;
   Cfg.DoNotFragment = FALSE;
   Cfg.StationPort = NETCLONE_UDP_PORT;
