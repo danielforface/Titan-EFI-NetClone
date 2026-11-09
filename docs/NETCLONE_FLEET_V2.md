@@ -41,7 +41,8 @@ an independent outcome; a missing/stale station remains INCOMPLETE.
 | 128 receiver native C governor correctness | Automated test | tests/governor_native.c |
 | Client-selectable server image catalog | **NOT IMPLEMENTED** | Requires versioned discover/catalog handshake |
 | Session ID, replay protection and authentication | **NOT IMPLEMENTED** | Current control relies on subnet/cohort IP checks |
-| End-to-end image digest + commit ACK | **NOT IMPLEMENTED** | GitHub's external SHA-256 comparison is not an on-device certificate |
+| Server-announced exact expanded-image byte count | Implemented; CI qualification pending | Three header-only marker repeats before data; premature EOF and short disk commits fail closed |
+| End-to-end image digest + commit ACK | **NOT IMPLEMENTED** | The exact byte-count contract is **not** SHA-256 and is not a trusted catalog |
 | Resume after loss of power/disconnect | **NOT IMPLEMENTED** | Requires durable sparse progress ledger and identity |
 | Auto reboot after verified image | **DISABLED** | MUST NOT reboot on EOF alone |
 | 50+ physical NIC/disk hardware certification | **NOT DONE** | Requires isolated LAN and disposable target disks |
@@ -50,6 +51,13 @@ an independent outcome; a missing/stale station remains INCOMPLETE.
 
 - Multicast data: UDP 9000; each packet = big-endian u64 sequence,
   big-endian u32 payload bytes, then a maximum 1460-byte payload.
+- Before data sequence zero, the sender repeats three times a 12-byte
+  length marker: **BE u64 expanded image bytes + BE u32 0xFFFFFFFD**.
+  The client rejects absent/invalid/conflicting announced lengths,
+  undersized target disks, premature EOF and disk writes with byte counts
+  different from the announced expanded length. This is a *length guard*,
+  not an authenticated manifest or a content hash. An adversarial sender
+  could still announce a wrong length or transmit wrong content of that length.
 - Receiver registration: UDP 9002, `NCRD` + BE u32 version=1 (8 bytes);
   15 s freshness; explicit cohort quorum before send.
 - NACK repair: UDP 9001, `NCNK` + X64 ABI padding + BE u64 sequence
@@ -71,8 +79,9 @@ an independent outcome; a missing/stale station remains INCOMPLETE.
 - Receiver NACK generation tolerates brief reordering and requests only
   missing sequence numbers in its bounded reorder window.
 - The legacy EFI application sends and interprets EOF as end of stream.
-  The code must not claim physical success until disk flush and manifest
-  verification are successful.
+  The length guard and a successful disk flush prevent short-image success,
+  but an authenticated SHA-256 manifest, physical disk read-back and per-client
+  completion ACK are still prerequisites for verified success or reboot.
 
 The implementation borrows the **limiting-receiver principle** from
 IETF RFC 4654, but does **not** claim RFC 4654 compatibility or transport
