@@ -7317,7 +7317,9 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   }
 
   // Cleanup: release the persistent READY/9002 service binding child.
-  NetCloneCtrlSockCloseOnController(Controller, (NETCLONE_CTRL_SOCKET *)&ReadyListen);
+  if (ReadyListen.RxEvent != NULL)
+    gBS->CloseEvent(ReadyListen.RxEvent);
+  NetCloneCloseUdp4ChildOnController(Controller, &ReadyListen.Child, &ReadyListen.Udp4);
   for (i = 0; i < (sizeof(Sessions) / sizeof(Sessions[0])); i++)
   {
     if (Sessions[i].Active)
