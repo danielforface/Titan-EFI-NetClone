@@ -85,6 +85,16 @@ class TestTransport(unittest.TestCase):
         self.assertEqual(sender.stats.repair_sent, 1)
         self.assertLess(sender.rate_mbps, 100)
 
+    def test_uefi_abi_padded_nack_is_accepted(self):
+        # On x64, C's struct { uint32 magic; uint64 seq; } normally has
+        # 4 bytes of padding, so firmware sends 16 bytes, not 12.
+        sender, _, control = self.create()
+        packet = sender._send(5, b"UEFI")
+        control.queue.append((struct.pack(">4s4xQ", b"NCNK", 5),
+                              ("192.168.10.123", 54321)))
+        sender.service_repairs()
+        self.assertEqual(control.sent, [(packet, ("192.168.10.123", 9000))])
+
     def test_does_not_resend_wrong_or_evicted_sequence(self):
         sender, _, control = self.create(cache_packets=1)
         sender._send(1, b"a")
