@@ -6379,7 +6379,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
         Mask.Addr[0], Mask.Addr[1], Mask.Addr[2], Mask.Addr[3],
         PoolStart.Addr[0], PoolStart.Addr[1], PoolStart.Addr[2], PoolStart.Addr[3],
         PoolEnd.Addr[0], PoolEnd.Addr[1], PoolEnd.Addr[2], PoolEnd.Addr[3]);
-  Print(L"Keys: N=set required ready clients (1-9), R=ready status, S=send, C=calibrate, D=dashboard, Q=quit.\n");
+  Print(L"Press 'S' to send after READY quorum. N=set expected clients (1-9), R=ready status, C=calibrate, D=dashboard, Q=quit.\n");
   if (ImgPath != NULL)
   {
     Print(L"Selected image to send: %s\n", ImgPath);
@@ -6408,6 +6408,65 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     if (TftpListen.Udp4 != NULL)
     {
       (VOID) TftpListen.Udp4->Poll(TftpListen.Udp4);
+    }
+    if (ReadyListen.Udp4 != NULL)
+    {
+      (VOID) ReadyListen.Udp4->Poll(ReadyListen.Udp4);
+    }
+
+    if (ReadyListen.RxDone)
+    {
+      EFI_UDP4_RECEIVE_DATA *Rx = ReadyListen.RxToken.Packet.RxData;
+      ReadyListen.RxDone = FALSE;
+      if (!EFI_ERROR(ReadyListen.RxToken.Status) && Rx != NULL && Rx->DataLength == 8u)
+      {
+        UINT8 Msg[8];
+        UINTN Copied = 0;
+        UINT32 Frag;
+        for (Frag = 0; Frag < Rx->FragmentCount && Copied < sizeof(Msg); Frag++)
+        {
+          UINTN Size = (UINTN)Rx->FragmentTable[Frag].FragmentLength;
+          VOID *Ptr = Rx->FragmentTable[Frag].FragmentBuffer;
+          if (Ptr == NULL || Size > sizeof(Msg) - Copied)
+            break;
+          CopyMem(Msg + Copied, Ptr, Size);
+          Copied += Size;
+        }
+        if (Copied == sizeof(Msg))
+        {
+          UINT32 MagicBe, VersionBe;
+          UINT32 ClientAddr = NetCloneIpv4ToU32(Rx->UdpSession.SourceAddress);
+          UINT32 Subnet = NetCloneIpv4ToU32(Mask);
+          CopyMem(&MagicBe, Msg, 4);
+          CopyMem(&VersionBe, Msg + 4, 4);
+          if (SwapBytes32(MagicBe) == NETCLONE_READY_MAGIC &&
+              SwapBytes32(VersionBe) == NETCLONE_READY_VERSION &&
+              (ClientAddr & Subnet) == (NetCloneIpv4ToU32(ServerIp) & Subnet) &&
+              ClientAddr != NetCloneIpv4ToU32(ServerIp))
+          {
+            if (NetCloneReadyTouch(ReadyClients,
+                                  sizeof(ReadyClients) / sizeof(ReadyClients[0]),
+                                  Rx->UdpSession.SourceAddress, TickMs))
+            {
+              Print(L"READY_REGISTERED %u.%u.%u.%u count=%u\n",
+                    Rx->UdpSession.SourceAddress.Addr[0],
+                    Rx->UdpSession.SourceAddress.Addr[1],
+                    Rx->UdpSession.SourceAddress.Addr[2],
+                    Rx->UdpSession.SourceAddress.Addr[3],
+                    (UINT32)NetCloneReadyActiveCount(
+                        ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs));
+            }
+          }
+        }
+      }
+      if (Rx != NULL)
+        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+      Status = NetCloneUdpArmReceive(&ReadyListen);
+      if (EFI_ERROR(Status))
+      {
+        Print(L"READY receive rearm failed: %r\n", Status);
+        break;
+      }
     }
 
     // Poll active TFTP sessions (ephemeral ports).
