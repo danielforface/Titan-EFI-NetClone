@@ -11580,8 +11580,18 @@ ExitRun:
 
   if (!EFI_ERROR(Status))
   {
-    (VOID) NetCloneDiskFlush(BlockIo);
-    Print(L"\nCLONING COMPLETE. Total written: %lu MiB\n", BytesWritten / (1024ull * 1024ull));
+    // Flush failure is an incomplete clone, never a successful deployment.
+    // Automatic reboot must remain disabled until a future manifest/sha256
+    // verification and per-client completion acknowledgement is certified.
+    EFI_STATUS FlushStatus = NetCloneDiskFlush(BlockIo);
+    if (EFI_ERROR(FlushStatus))
+    {
+      Status = FlushStatus;
+      Print(L"FINAL DISK FLUSH FAILED: %r; restore incomplete, no reboot.\n", Status);
+    }
+    else
+      Print(L"\nCLONING COMPLETE. Total written: %lu MiB\n",
+            BytesWritten / (1024ull * 1024ull));
   }
 
   NetCloneFreeBuffer(&BufA);
