@@ -98,6 +98,7 @@ class ReliableSender:
     def service_repairs(self, limit: int = 64) -> int:
         """Drain no more than 'limit' requests; never starve image sending."""
         processed = 0
+        valid_requests = 0
         for _ in range(limit):
             try:
                 data, source = self.control_socket.recvfrom(64)
@@ -112,6 +113,7 @@ class ReliableSender:
                 self.stats.malformed_nacks += 1
                 continue
             self.stats.repair_requests += 1
+            valid_requests += 1
             packet = self.cache.get(seq)
             if packet is None:
                 self.stats.repair_misses += 1
@@ -121,7 +123,7 @@ class ReliableSender:
             self.stats.repair_sent += 1
 
         now = time.monotonic()
-        if self.stats.repair_requests and processed:
+        if valid_requests:
             # Multiplicative decrease on observed receiver loss/backpressure.
             self.rate_mbps = max(self.min_mbps, self.rate_mbps * 0.8)
             self._last_congestion = now
