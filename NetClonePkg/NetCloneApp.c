@@ -449,8 +449,6 @@ STATIC VOID NetCloneServerDashboardRender(
 {
   EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *Out;
   UINTN i;
-  UINTN Listed = 0;
-  UINTN Hidden = 0;
 
   if (S == NULL || !S->DashboardEnabled)
   {
@@ -590,11 +588,11 @@ STATIC VOID NetCloneServerDashboardRender(
       {
         Percent = NcProgressPercent(Peer->CommittedBytes, S->FleetImageBytes);
         Rate = Peer->WriteRateKiBps;
-        if ((UINT32)(TickMs - Peer->LastWriteMs) > 5000u)
-          Stage = L"STALE";
-        else if (NcProgressIsFlushed(Peer->CommittedBytes, S->FleetImageBytes,
-                                      Peer->ProgressFlags))
+        if (NcProgressIsFlushed(Peer->CommittedBytes, S->FleetImageBytes,
+                                Peer->ProgressFlags))
           Stage = L"FLUSHED*";
+        else if ((UINT32)(TickMs - Peer->LastWriteMs) > 5000u)
+          Stage = L"STALE";
         else
           Stage = L"WRITING";
       }
