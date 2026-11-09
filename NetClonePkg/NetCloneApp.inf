@@ -1,0 +1,43 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = NetCloneApp
+  FILE_GUID                      = abcd1234-ab12-cd34-ef56-1234567890ab
+  MODULE_TYPE                    = UEFI_APPLICATION
+  ENTRY_POINT                    = UefiMain
+  SUPPORTED_ARCHITECTURES        = X64
+
+[Sources]
+  NetCloneApp.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CompilerIntrinsicsLib
+  UefiApplicationEntryPoint
+  UefiLib
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  DevicePathLib
+  MemoryAllocationLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiBlockIo2ProtocolGuid
+  gEfiDhcp4ProtocolGuid
+  gEfiDhcp4ServiceBindingProtocolGuid
+  gEfiLoadedImageProtocolGuid
+  gEfiPciIoProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gEfiIp4Config2ProtocolGuid
+  gEfiPxeBaseCodeProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiSimpleNetworkProtocolGuid
+  gEfiUdp4ServiceBindingProtocolGuid
+  gEfiUdp4ProtocolGuid
+
+[Guids]
+  gEfiFileInfoGuid
+  gEfiPartTypeUnusedGuid

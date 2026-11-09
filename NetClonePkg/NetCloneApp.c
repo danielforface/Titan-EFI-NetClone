@@ -1,0 +1,11213 @@
+// NetClonePkg: UEFI UDP Multicast Disk Cloner (Client)
+// Target: x64 UEFI / EDK II
+//
+// Notes:
+// - No C standard library usage.
+// - Uses standard UEFI protocols only.
+// - Uses UDP4 multicast stream packets: [Seq64BE][Size32BE][Payload...]
+// - Writes payload sector-aligned to the selected physical disk.
+
+#include <Uefi.h>
+
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/DevicePathLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/PrintLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
+
+#include <Protocol/BlockIo.h>
+#include <Protocol/SimpleFileSystem.h>
+#include <Protocol/GraphicsOutput.h>
+#include <Protocol/Ip4Config2.h>
+#include <Protocol/Dhcp4.h>
+#include <Protocol/PxeBaseCode.h>
+#include <Protocol/SimpleNetwork.h>
+#include <Protocol/ServiceBinding.h>
+#include <Protocol/Udp4.h>
+#include <Protocol/BlockIo2.h>
+
+#include <Protocol/PciIo.h>
+
+#include <Protocol/LoadedImage.h>
+
+#include <Guid/FileInfo.h>
+#include <Guid/Gpt.h>
+
+// =============================================================
+//  DIAGNOSTIC ERROR CODES (E####)
+//
+// Goal: when a real test fails, we want a stable numeric code that identifies
+// *where* and *why* without relying on fragile text output.
+//
+// Format: 0xMMRR (printed as EMMRR)
+// - MM: module/subsystem (high byte)
+// - RR: reason within module (low byte)
+// =============================================================
+
+STATIC volatile UINT32 gNcLastErrorCode = 0;
+STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
+
+#define NC_MAKE_CODE(Mod, Reason) ((UINT32)((((UINT32)(Mod) & 0xFFu) << 8) | ((UINT32)(Reason) & 0xFFu)))
+
+// Modules
+#define NC_MOD_MAIN 0x01u
+#define NC_MOD_DISK 0x02u
+#define NC_MOD_NET 0x03u
+#define NC_MOD_TANK 0x04u
+#define NC_MOD_NVME 0x05u
+#define NC_MOD_SERVER 0x06u
+#define NC_MOD_CLIENT 0x07u
+
+// Common codes used across the app
+#define NC_E_MAIN_INVALID_CHOICE NC_MAKE_CODE(NC_MOD_MAIN, 0x01u)
+
+#define NC_E_DISK_SELECT_FAILED NC_MAKE_CODE(NC_MOD_DISK, 0x01u)
+#define NC_E_FS_SELECT_FAILED NC_MAKE_CODE(NC_MOD_DISK, 0x02u)
+#define NC_E_ASYNC_DISK_WRITE_FAIL NC_MAKE_CODE(NC_MOD_DISK, 0x03u)
+
+#define NC_E_UDP_CREATE_EVENT_FAIL NC_MAKE_CODE(NC_MOD_NET, 0x01u)
+#define NC_E_UDP_TX_SUBMIT_FAIL NC_MAKE_CODE(NC_MOD_NET, 0x02u)
+#define NC_E_UDP_TX_WAIT_FAIL NC_MAKE_CODE(NC_MOD_NET, 0x03u)
+#define NC_E_UDP_TX_TOKEN_FAIL NC_MAKE_CODE(NC_MOD_NET, 0x04u)
+#define NC_E_UDP_TX_TIMEOUT NC_MAKE_CODE(NC_MOD_NET, 0x05u)
+#define NC_E_UDP_TX_POLL_FAIL NC_MAKE_CODE(NC_MOD_NET, 0x06u)
+#define NC_E_UDP_OPEN_SB_FAIL NC_MAKE_CODE(NC_MOD_NET, 0x10u)
+#define NC_E_PUMP_INIT_FAIL NC_MAKE_CODE(NC_MOD_NET, 0x20u)
+#define NC_E_UDP_OPEN_FAIL NC_MAKE_CODE(NC_MOD_NET, 0x30u)
+
+#define NC_E_TANK_OVERFLOW_ABORT NC_MAKE_CODE(NC_MOD_TANK, 0x01u)
+
+#define NC_E_RUN_BAD_PARAMS NC_MAKE_CODE(NC_MOD_CLIENT, 0x01u)
+#define NC_E_RUN_FAILED NC_MAKE_CODE(NC_MOD_CLIENT, 0x02u)
+
+#define NC_E_NVME_BAD_PARAM NC_MAKE_CODE(NC_MOD_NVME, 0x01u)
+#define NC_E_NVME_NOT_FOUND NC_MAKE_CODE(NC_MOD_NVME, 0x02u)
+#define NC_E_NVME_INIT_FAIL NC_MAKE_CODE(NC_MOD_NVME, 0x03u)
+#define NC_E_NVME_CLASS_MISMATCH NC_MAKE_CODE(NC_MOD_NVME, 0x04u)
+#define NC_E_NVME_BAR_ATTR_FAIL NC_MAKE_CODE(NC_MOD_NVME, 0x05u)
+#define NC_E_NVME_BAR0_MISSING NC_MAKE_CODE(NC_MOD_NVME, 0x06u)
+#define NC_E_NVME_READY_TIMEOUT NC_MAKE_CODE(NC_MOD_NVME, 0x07u)
+#define NC_E_NVME_NS_OUT_OF_RANGE NC_MAKE_CODE(NC_MOD_NVME, 0x08u)
+#define NC_E_NVME_ID_CTRL_FAIL NC_MAKE_CODE(NC_MOD_NVME, 0x09u)
+#define NC_E_NVME_ID_NS_FAIL NC_MAKE_CODE(NC_MOD_NVME, 0x0Au)
+#define NC_E_NVME_WRITE_FAIL NC_MAKE_CODE(NC_MOD_NVME, 0x10u)
+#define NC_E_NVME_FLUSH_FAIL NC_MAKE_CODE(NC_MOD_NVME, 0x11u)
+#define NC_E_NVME_BIND_FAIL NC_MAKE_CODE(NC_MOD_NVME, 0x20u)
+#define NC_E_NVME_LBA_MISMATCH NC_MAKE_CODE(NC_MOD_NVME, 0x21u)
+
+#define NC_SET_LAST_ERR(Code, Status)  \
+  do                                   \
+  {                                    \
+    gNcLastErrorCode = (UINT32)(Code); \
+    gNcLastErrorStatus = (Status);     \
+  } while (0)
+
+// %a prints ASCII strings; we use __func__ for location breadcrumbs.
+#define NC_LOG_ERR(Code, Status, Msg)                                                            \
+  do                                                                                             \
+  {                                                                                              \
+    NC_SET_LAST_ERR((Code), (Status));                                                           \
+    Print(L"[E%04x] %a:%d Status=%r %s\n", (UINT32)(Code), __func__, __LINE__, (Status), (Msg)); \
+  } while (0)
+
+#define NC_LOG_ERRF(Code, Status, Fmt, ...)                                                                  \
+  do                                                                                                         \
+  {                                                                                                          \
+    NC_SET_LAST_ERR((Code), (Status));                                                                       \
+    Print(L"[E%04x] %a:%d Status=%r " Fmt L"\n", (UINT32)(Code), __func__, __LINE__, (Status), __VA_ARGS__); \
+  } while (0)
+
+// Some MSVC toolchain configurations used with EDK II may emit references to these.
+// Provide minimal implementations without inline asm (MSVC x64 doesn't support it).
+#if defined(_MSC_VER)
+#endif
+
+// Larger buffers reduce per-write overhead and allow the client to absorb bursts.
+// We still fall back automatically if firmware memory is tight.
+#define NETCLONE_BUF_MB 16u
+#define NETCLONE_PACKET_MAX 2048u
+#define NETCLONE_HEADER_SIZE 12u
+
+#define NETCLONE_MAX_PAYLOAD (NETCLONE_PACKET_MAX - NETCLONE_HEADER_SIZE)
+
+// UDP is allowed to reorder packets (especially multicast). The old logic assumed strict in-order
+// delivery and would “resync” on a single out-of-order packet, causing a flood of false loss logs
+// and corrupt disk writes. We keep a small reordering window and only commit data to disk in-order.
+// If a packet is truly lost (gap never filled) we abort safely rather than writing a corrupted image.
+#define NETCLONE_RX_REORDER_WINDOW 8192u // must be power-of-2
+// Timeout policy without TimerLib: measured in received packets / poll loops.
+// These are conservative defaults intended to prevent endless hangs on a true loss.
+#define NETCLONE_RX_GAP_TIMEOUT_PKTS 5000u
+// While a gap exists, resend NACK at this interval (measured in packets processed).
+#define NETCLONE_NACK_RESEND_INTERVAL_PKTS 256u
+// While stalled with *no incoming packets*, resend NACK at this interval (measured in loop stalls).
+// With the default Stall(100) below, 500 ~= 50ms.
+#define NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS 500u
+
+// Optional pause before starting the real multicast stream so clients can reset buffers
+// without dropping the first real packets.
+#define NETCLONE_PRE_STREAM_DELAY_US 500000u
+// Absolute upper bound on how long we wait for a missing packet.
+// Increased to tolerate real hardware loss + retransmit delay without aborting.
+#define NETCLONE_RX_GAP_ABORT_PKTS 2000000u
+
+// Number of concurrently posted UDP4 Receive tokens. Higher values reduce loss during long disk writes,
+// but consume more firmware resources. 32 is a good practical starting point.
+#define NETCLONE_RX_RING 64u
+
+// Slice disk writes to avoid long stalls that starve network polling.
+// Too small slices (e.g. 64KiB) cause excessive WriteBlocks calls and severely cap throughput.
+// Must be a multiple of typical block sizes; we will align down to BlockSize.
+#define NETCLONE_DISK_WRITE_SLICE_BYTES (1024u * 1024u)
+
+#define NETCLONE_UDP_PORT 9000u
+
+// Unicast control channel (client -> server) for requesting missing packets.
+// Server listens on NETCLONE_CTRL_PORT; clients send NACKs there.
+#define NETCLONE_CTRL_PORT 9001u
+
+// NACK message: [Magic32BE][Seq64BE]
+#define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
+
+// Rolling retransmit cache on server (power-of-2). Stores last N full packets.
+// NOTE: actual allocation is adaptive in NetCloneRetxCacheInit(); this is a minimum fallback.
+#define NETCLONE_RETX_CACHE_SLOTS 8192u
+
+#define NETCLONE_DEFAULT_IMG_PATH L"\\netclone.img"
+
+// Optional filesystem driver load path (from the boot device).
+// If you provide an NTFS filesystem driver EFI here, NetClone will try to load it so NTFS volumes
+// may appear via EFI_SIMPLE_FILE_SYSTEM_PROTOCOL.
+#define NETCLONE_FS_DRIVER_PATH L"\\EFI\\NETCLONE\\NTFS.EFI"
+
+// Default send chunk.
+// MTU safety (typical IPv4 MTU=1500): max UDP payload is 1472 bytes.
+// Our app header is 12 bytes (Seq64BE + Size32BE), so data must be <= 1460 to avoid IP fragmentation.
+#define NETCLONE_SEND_CHUNK_BYTES (1460u)
+
+// FAT32 has a hard 4GiB-1 max file size. To support imaging large disks on FAT32 volumes,
+// we automatically split images into multiple parts.
+// Part naming: <base> for part0, then <base>.p001, .p002, ...
+#define NETCLONE_MP_MAX_PART_BYTES (0xFFF00000ull) // ~4GiB - 1MiB safety margin
+
+// Special payload size that marks a header-only calibration packet:
+// client must ignore it ("test", do not write to disk).
+#define NETCLONE_CALIB_MAGIC_SIZE 0xFFFFFFFFu
+#define NETCLONE_BENCH_MAGIC_SIZE 0xFFFFFFFEu
+
+// Multicast group used for the image stream (and multicast repair fallback).
+STATIC CONST EFI_IPv4_ADDRESS mMulticastIp = {239, 0, 0, 1};
+
+// =============================================================
+//  STRUCT DEFINITIONS & FORWARD DECLARATIONS (MOVE TO TOP)
+// =============================================================
+
+typedef struct
+{
+  VOID *Base;
+  UINTN Pages;
+  VOID *Aligned;
+  UINTN Size;
+} NETCLONE_BUFFER;
+
+typedef struct
+{
+  volatile BOOLEAN Done;
+  EFI_UDP4_COMPLETION_TOKEN *Token;
+} NETCLONE_RX_CONTEXT;
+
+typedef struct
+{
+  volatile BOOLEAN Done;
+  EFI_UDP4_COMPLETION_TOKEN *Token;
+} NETCLONE_TX_CONTEXT;
+
+typedef struct
+{
+  volatile BOOLEAN Done;
+  EFI_BLOCK_IO2_TOKEN *Token;
+} NETCLONE_DISKIO2_CONTEXT;
+
+// Lightweight UDP4 receive socket for the unicast control channel (NACK requests).
+// We keep a separate type here because the multicast sender is defined before the
+// main server-mode UDP socket helpers.
+typedef struct
+{
+  EFI_HANDLE Child;
+  EFI_UDP4_PROTOCOL *Udp4;
+  EFI_EVENT RxEvent;
+  EFI_UDP4_COMPLETION_TOKEN RxToken;
+  volatile BOOLEAN RxDone;
+} NETCLONE_CTRL_SOCKET;
+
+typedef struct
+{
+  UINT32 MagicBe;
+  UINT64 SeqBe;
+} NETCLONE_NACK_MSG;
+
+typedef struct
+{
+  BOOLEAN Active;
+  EFI_IPv4_ADDRESS Ip;
+  UINT32 LastSeenTickMs;
+  UINT64 DhcpSeen;
+  UINT64 ProxySeen;
+  UINT64 TftpRrqSeen;
+  UINT64 NackSeen;
+} NETCLONE_SERVER_CLIENT;
+
+typedef struct
+{
+  BOOLEAN DashboardEnabled;
+
+  // When TRUE, keep verbose Print() output enabled.
+  // When FALSE, prefer the dashboard to reduce console spam.
+  BOOLEAN Verbose;
+
+  UINT32 LastRenderTickMs;
+  UINT32 DashLastClearTickMs;
+
+  // Cached dashboard context so we can render even while inside long send loops.
+  EFI_IPv4_ADDRESS DashServerIp;
+  EFI_IPv4_ADDRESS DashMask;
+  EFI_IPv4_ADDRESS DashPoolStart;
+  EFI_IPv4_ADDRESS DashPoolEnd;
+  CONST CHAR16 *DashImgPath;
+  UINTN DashLeaseUsed;
+  UINTN DashActiveTftp;
+
+  // DHCP / ProxyDHCP
+  UINT64 DhcpRx;
+  UINT64 DhcpOfferTx;
+  UINT64 DhcpAckTx;
+  UINT64 ProxyRx;
+  UINT64 ProxyOfferTx;
+  UINT64 ProxyAckTx;
+
+  // TFTP
+  UINT64 TftpRrqRx;
+  UINT64 TftpSessionsStarted;
+  UINT64 TftpSessionsClosed;
+  UINT64 TftpOackTx;
+  UINT64 TftpDataTx;
+  UINT64 TftpAckRx;
+  UINT64 TftpDone;
+  UINT64 TftpErrors;
+  UINT64 TftpTimeouts;
+
+  // Multicast send
+  BOOLEAN McastSending;
+  UINT64 McastSends;
+  UINT64 McastPacketsSent;
+  UINT64 McastBytesSent;
+  UINT32 McastLastDelayUs;
+  UINT32 McastLastBurst;
+  EFI_STATUS McastLastStatus;
+
+  // NACK control channel
+  UINT64 NackRx;
+  UINT64 NackCacheHit;
+  UINT64 NackCacheMiss;
+  UINT64 NackRetxTx;
+  UINT64 NackRetxFail;
+  EFI_STATUS NackLastRetxStatus;
+  UINT64 NackLastSeq;
+  EFI_IPv4_ADDRESS NackLastClient;
+
+  NETCLONE_SERVER_CLIENT Clients[8];
+} NETCLONE_SERVER_STATS;
+
+STATIC NETCLONE_SERVER_STATS *gServerStats = NULL;
+STATIC volatile UINT32 gServerTickMs = 0;
+
+STATIC VOID NetCloneServerStatsTouchClient(
+    IN EFI_IPv4_ADDRESS Ip,
+    IN UINT32 TickMs,
+    IN BOOLEAN SeenDhcp,
+    IN BOOLEAN SeenProxy,
+    IN BOOLEAN SeenTftpRrq,
+    IN BOOLEAN SeenNack)
+{
+  UINTN i;
+  UINTN FreeIdx;
+  UINT32 OldestTick;
+  UINTN OldestIdx;
+
+  if (gServerStats == NULL)
+  {
+    return;
+  }
+
+  FreeIdx = (UINTN)-1;
+  OldestTick = 0;
+  OldestIdx = 0;
+
+  for (i = 0; i < (sizeof(gServerStats->Clients) / sizeof(gServerStats->Clients[0])); i++)
+  {
+    NETCLONE_SERVER_CLIENT *C = &gServerStats->Clients[i];
+    if (C->Active)
+    {
+      if (CompareMem(&C->Ip, &Ip, sizeof(Ip)) == 0)
+      {
+        C->LastSeenTickMs = TickMs;
+        if (SeenDhcp)
+          C->DhcpSeen++;
+        if (SeenProxy)
+          C->ProxySeen++;
+        if (SeenTftpRrq)
+          C->TftpRrqSeen++;
+        if (SeenNack)
+          C->NackSeen++;
+        return;
+      }
+      if (i == 0 || C->LastSeenTickMs < OldestTick)
+      {
+        OldestTick = C->LastSeenTickMs;
+        OldestIdx = i;
+      }
+    }
+    else if (FreeIdx == (UINTN)-1)
+    {
+      FreeIdx = i;
+    }
+  }
+
+  if (FreeIdx == (UINTN)-1)
+  {
+    FreeIdx = OldestIdx;
+  }
+
+  {
+    NETCLONE_SERVER_CLIENT *C = &gServerStats->Clients[FreeIdx];
+    ZeroMem(C, sizeof(*C));
+    C->Active = TRUE;
+    C->Ip = Ip;
+    C->LastSeenTickMs = TickMs;
+    if (SeenDhcp)
+      C->DhcpSeen = 1;
+    if (SeenProxy)
+      C->ProxySeen = 1;
+    if (SeenTftpRrq)
+      C->TftpRrqSeen = 1;
+    if (SeenNack)
+      C->NackSeen = 1;
+  }
+}
+
+STATIC VOID NetCloneServerDashboardRender(
+    IN OUT NETCLONE_SERVER_STATS *S,
+    IN UINTN LeaseUsed,
+    IN UINTN ActiveTftp,
+    IN EFI_IPv4_ADDRESS ServerIp,
+    IN EFI_IPv4_ADDRESS Mask,
+    IN EFI_IPv4_ADDRESS PoolStart,
+    IN EFI_IPv4_ADDRESS PoolEnd,
+    IN CONST CHAR16 *ImgPath,
+    IN UINT32 TickMs)
+{
+  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *Out;
+  UINTN i;
+
+  if (S == NULL || !S->DashboardEnabled)
+  {
+    return;
+  }
+
+  Out = gST->ConOut;
+  if (Out == NULL)
+  {
+    return;
+  }
+
+  // Many firmwares visibly flicker if we ClearScreen too often.
+  // Only do a full clear occasionally; otherwise just rewrite from (0,0).
+  if (S->DashLastClearTickMs == 0 || (TickMs - S->DashLastClearTickMs) >= 2000u)
+  {
+    (VOID) Out->ClearScreen(Out);
+    S->DashLastClearTickMs = TickMs;
+  }
+  (VOID) Out->SetCursorPosition(Out, 0, 0);
+
+  Print(L"NetClone Live Server Management Console\n");
+  Print(L"Uptime: %u ms\n", (UINT32)TickMs);
+  Print(L"IP: %u.%u.%u.%u  Mask: %u.%u.%u.%u\n",
+        (UINT32)ServerIp.Addr[0], (UINT32)ServerIp.Addr[1], (UINT32)ServerIp.Addr[2], (UINT32)ServerIp.Addr[3],
+        (UINT32)Mask.Addr[0], (UINT32)Mask.Addr[1], (UINT32)Mask.Addr[2], (UINT32)Mask.Addr[3]);
+  Print(L"DHCP pool: %u.%u.%u.%u - %u.%u.%u.%u  Leases: %u\n",
+        (UINT32)PoolStart.Addr[0], (UINT32)PoolStart.Addr[1], (UINT32)PoolStart.Addr[2], (UINT32)PoolStart.Addr[3],
+        (UINT32)PoolEnd.Addr[0], (UINT32)PoolEnd.Addr[1], (UINT32)PoolEnd.Addr[2], (UINT32)PoolEnd.Addr[3],
+        (UINT32)LeaseUsed);
+
+  Print(L"Services: DHCP67  Proxy4011  TFTP69  NACK9001\n");
+  Print(L"DHCP: rx=%lu offerTx=%lu ackTx=%lu\n", S->DhcpRx, S->DhcpOfferTx, S->DhcpAckTx);
+  Print(L"Proxy: rx=%lu offerTx=%lu ackTx=%lu\n", S->ProxyRx, S->ProxyOfferTx, S->ProxyAckTx);
+  Print(L"TFTP: rrq=%lu active=%u started=%lu oackTx=%lu dataTx=%lu ackRx=%lu done=%lu err=%lu timeout=%lu\n",
+        S->TftpRrqRx,
+        (UINT32)ActiveTftp,
+        S->TftpSessionsStarted,
+        S->TftpOackTx,
+        S->TftpDataTx,
+        S->TftpAckRx,
+        S->TftpDone,
+        S->TftpErrors,
+        S->TftpTimeouts);
+
+  Print(L"Multicast: state=%s sends=%lu pkts=%lu bytes=%lu lastDelay=%u us lastBurst=%u lastStatus=%r\n",
+        S->McastSending ? L"SENDING" : L"IDLE",
+        S->McastSends,
+        S->McastPacketsSent,
+        S->McastBytesSent,
+        (UINT32)S->McastLastDelayUs,
+        (UINT32)S->McastLastBurst,
+        S->McastLastStatus);
+
+    Print(L"NACK: rx=%lu hit=%lu miss=%lu retxTx=%lu retxFail=%lu lastRetx=%r lastSeq=%lu from %u.%u.%u.%u\n",
+        S->NackRx,
+        S->NackCacheHit,
+        S->NackCacheMiss,
+      S->NackRetxTx,
+      S->NackRetxFail,
+      S->NackLastRetxStatus,
+        S->NackLastSeq,
+        (UINT32)S->NackLastClient.Addr[0], (UINT32)S->NackLastClient.Addr[1], (UINT32)S->NackLastClient.Addr[2], (UINT32)S->NackLastClient.Addr[3]);
+
+  if (ImgPath != NULL)
+  {
+    Print(L"Image: %s\n", ImgPath);
+  }
+
+  Print(L"Recent clients:\n");
+  for (i = 0; i < (sizeof(S->Clients) / sizeof(S->Clients[0])); i++)
+  {
+    CONST NETCLONE_SERVER_CLIENT *C = &S->Clients[i];
+    if (!C->Active)
+    {
+      continue;
+    }
+    Print(
+        L"  %u.%u.%u.%u  last=%u ms  dhcp=%lu proxy=%lu tftp=%lu nack=%lu\n",
+        (UINT32)C->Ip.Addr[0], (UINT32)C->Ip.Addr[1], (UINT32)C->Ip.Addr[2], (UINT32)C->Ip.Addr[3],
+        (UINT32)C->LastSeenTickMs,
+        C->DhcpSeen,
+        C->ProxySeen,
+        C->TftpRrqSeen,
+        C->NackSeen);
+  }
+
+  Print(L"\nKeys: S/Enter=Send once  C=Calibrate NACK  D=Toggle dashboard  Q=Quit\n");
+}
+
+// Used for server-side dashboard timing.
+STATIC UINT64 NetCloneGetTimeUs(VOID);
+
+STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Stats)
+{
+  UINT32 NowMs;
+
+  if (Stats == NULL || !Stats->DashboardEnabled)
+  {
+    return;
+  }
+
+  NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+  gServerTickMs = NowMs;
+
+  if (Stats->LastRenderTickMs == 0 || (NowMs - Stats->LastRenderTickMs) >= 1000u)
+  {
+    Stats->LastRenderTickMs = NowMs;
+    NetCloneServerDashboardRender(
+        Stats,
+        Stats->DashLeaseUsed,
+        Stats->DashActiveTftp,
+        Stats->DashServerIp,
+        Stats->DashMask,
+        Stats->DashPoolStart,
+        Stats->DashPoolEnd,
+        Stats->DashImgPath,
+        NowMs);
+  }
+}
+
+// הצהרות על פונקציות (כדי שהמהדר יכיר אותן גם אם הן כתובות למטה)
+STATIC VOID EFIAPI NetCloneOnTxComplete(IN EFI_EVENT Event, IN VOID *Context);
+STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context);
+STATIC BOOLEAN NetCloneTryReadKey(OUT EFI_INPUT_KEY *OutKey);
+
+STATIC EFI_STATUS NetCloneUdp4SendPacket(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN EFI_EVENT TxEvent,
+    IN OUT NETCLONE_TX_CONTEXT *TxCtx,
+    IN OUT UINT64 *InOutSeq,
+    IN CONST VOID *Payload,
+    IN UINT32 PayloadSize);
+
+STATIC EFI_STATUS NetCloneAllocAlignedPages(IN UINTN Size, IN UINTN Align, OUT NETCLONE_BUFFER *Out);
+STATIC VOID NetCloneFreeBuffer(IN OUT NETCLONE_BUFFER *Buf);
+STATIC EFI_STATUS NetCloneWriteBlocks(IN EFI_BLOCK_IO_PROTOCOL *BlockIo, IN UINT64 *InOutBytesWritten, IN VOID *Buffer, IN UINTN BufferSize);
+
+// =============================================================
+
+typedef struct
+{
+  EFI_FILE_PROTOCOL *Root;
+  CHAR16 *BasePath;
+  EFI_FILE_PROTOCOL *File;
+  UINTN PartIndex;
+  UINT64 Offset;
+  UINT64 MaxPartBytes;
+} NETCLONE_MP_WRITER;
+
+typedef struct
+{
+  EFI_FILE_PROTOCOL *Root;
+  CHAR16 *BasePath;
+  EFI_FILE_PROTOCOL *File;
+  UINTN PartIndex;
+} NETCLONE_MP_READER;
+
+// Forward declarations (MSVC C mode does not allow implicit function declarations with /WX).
+STATIC VOID NetCloneConnectAllNics(VOID);
+STATIC VOID NetCloneCloseUdp4ChildOnController(IN EFI_HANDLE Controller, IN OUT EFI_HANDLE *InOutChild, IN OUT EFI_UDP4_PROTOCOL **InOutUdp4);
+STATIC VOID NetCloneCtrlSockCloseOnController(IN EFI_HANDLE Controller, IN OUT NETCLONE_CTRL_SOCKET *S);
+STATIC EFI_STATUS NetCloneOpenUdp4(OUT EFI_HANDLE *OutChildHandle, OUT EFI_UDP4_PROTOCOL **OutUdp4);
+STATIC EFI_STATUS NetCloneSendImageFileMulticast(IN EFI_UDP4_PROTOCOL *Udp4, IN OUT NETCLONE_CTRL_SOCKET *CtrlSock, IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *ImgPath, IN UINTN StallMicros, IN UINTN BurstSize, IN OUT NETCLONE_SERVER_STATS *Stats);
+STATIC EFI_STATUS NetCloneFileClearReadOnlyAndTruncate(IN EFI_FILE_PROTOCOL *File);
+
+STATIC EFI_STATUS NetCloneUdp4SendBlocking(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN EFI_IPv4_ADDRESS DstIp,
+    IN UINT16 DstPort,
+    IN VOID *Buf,
+    IN UINTN Len);
+
+STATIC EFI_STATUS NetCloneUdp4SendBlockingFrom(
+  IN EFI_UDP4_PROTOCOL *Udp4,
+  IN UINT16 SrcPort,
+  IN EFI_IPv4_ADDRESS DstIp,
+  IN UINT16 DstPort,
+  IN VOID *Buf,
+  IN UINTN Len);
+STATIC EFI_STATUS NetCloneServerAutoNegotiate(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
+    IN OUT NETCLONE_SERVER_STATS *Stats,
+    OUT UINTN *OutSuggestedDelayUs,
+    OUT UINTN *OutSuggestedBurst);
+
+STATIC EFI_STATUS NetCloneServerRunNackCalibration(
+  IN EFI_UDP4_PROTOCOL *Udp4,
+  IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
+  IN OUT NETCLONE_SERVER_STATS *Stats,
+  IN OUT UINTN *InOutDelayUs,
+  IN OUT UINTN *InOutBurst,
+  OUT BOOLEAN *OutStartRealSend);
+
+STATIC VOID EFIAPI NetCloneOnCtrlRxComplete(IN EFI_EVENT Event, IN VOID *Context);
+STATIC EFI_STATUS NetCloneCtrlArmReceive(IN OUT NETCLONE_CTRL_SOCKET *S);
+
+STATIC EFI_STATUS NetCloneMpBuildPartPath(IN CONST CHAR16 *BasePath, IN UINTN PartIndex, OUT CHAR16 **OutPath)
+{
+  CHAR16 *Path;
+  UINTN BaseLen;
+
+  if ((BasePath == NULL) || (OutPath == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  *OutPath = NULL;
+
+  BaseLen = StrLen(BasePath);
+  if (PartIndex == 0)
+  {
+    Path = AllocateZeroPool((BaseLen + 1) * sizeof(CHAR16));
+    if (Path == NULL)
+    {
+      return EFI_OUT_OF_RESOURCES;
+    }
+    CopyMem(Path, BasePath, (BaseLen + 1) * sizeof(CHAR16));
+    *OutPath = Path;
+    return EFI_SUCCESS;
+  }
+
+  // Base + ".p" + 3 digits + NUL
+  Path = AllocateZeroPool((BaseLen + 1 + 2 + 3 + 1) * sizeof(CHAR16));
+  if (Path == NULL)
+  {
+    return EFI_OUT_OF_RESOURCES;
+  }
+  CopyMem(Path, BasePath, BaseLen * sizeof(CHAR16));
+  UnicodeSPrint(Path + BaseLen, (1 + 2 + 3 + 1) * sizeof(CHAR16), L".p%03u", (UINT32)PartIndex);
+  *OutPath = Path;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneMpWriterOpenPart(IN OUT NETCLONE_MP_WRITER *W)
+{
+  EFI_STATUS Status;
+  CHAR16 *Path;
+
+  if ((W == NULL) || (W->Root == NULL) || (W->BasePath == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (W->File != NULL)
+  {
+    (VOID) W->File->Close(W->File);
+    W->File = NULL;
+  }
+
+  Path = NULL;
+  Status = NetCloneMpBuildPartPath(W->BasePath, W->PartIndex, &Path);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  Status = W->Root->Open(
+      W->Root,
+      &W->File,
+      Path,
+      EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+      0);
+  if (EFI_ERROR(Status))
+  {
+    FreePool(Path);
+    return Status;
+  }
+
+  // Ensure the destination image part is writable and truncated.
+  // This handles cases where the volume itself is writable but an existing image file is read-only.
+  {
+    EFI_STATUS Prep;
+    Prep = NetCloneFileClearReadOnlyAndTruncate(W->File);
+    if (EFI_ERROR(Prep))
+    {
+      (VOID) W->File->Close(W->File);
+      W->File = NULL;
+      FreePool(Path);
+      return Prep;
+    }
+  }
+
+  if (W->PartIndex == 0)
+  {
+    Print(L"Writing image: %s\n", Path);
+  }
+  else
+  {
+    Print(L"Continuing in part: %s\n", Path);
+  }
+  FreePool(Path);
+  W->Offset = 0;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneFileClearReadOnlyAndTruncate(IN EFI_FILE_PROTOCOL *File)
+{
+  EFI_STATUS Status;
+  EFI_FILE_INFO *Info;
+  UINTN InfoSize;
+
+  if (File == NULL)
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Info = NULL;
+  InfoSize = 0;
+  Status = File->GetInfo(File, &gEfiFileInfoGuid, &InfoSize, NULL);
+  if (Status != EFI_BUFFER_TOO_SMALL || InfoSize == 0)
+  {
+    return Status;
+  }
+
+  Info = AllocateZeroPool(InfoSize);
+  if (Info == NULL)
+  {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = File->GetInfo(File, &gEfiFileInfoGuid, &InfoSize, Info);
+  if (EFI_ERROR(Status))
+  {
+    FreePool(Info);
+    return Status;
+  }
+
+  if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0)
+  {
+    FreePool(Info);
+    return EFI_INVALID_PARAMETER;
+  }
+
+  // Clear read-only, then truncate.
+  Info->Attribute &= (UINT64)~EFI_FILE_READ_ONLY;
+  Info->FileSize = 0;
+  Status = File->SetInfo(File, &gEfiFileInfoGuid, InfoSize, Info);
+  FreePool(Info);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  return File->SetPosition(File, 0);
+}
+
+STATIC EFI_STATUS NetCloneMpWriterInit(
+    OUT NETCLONE_MP_WRITER *W,
+    IN EFI_FILE_PROTOCOL *Root,
+    IN CONST CHAR16 *BasePath)
+{
+  EFI_STATUS Status;
+  UINTN BaseLen;
+
+  if ((W == NULL) || (Root == NULL) || (BasePath == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem(W, sizeof(*W));
+  W->Root = Root;
+  W->MaxPartBytes = NETCLONE_MP_MAX_PART_BYTES;
+  W->PartIndex = 0;
+  W->Offset = 0;
+  W->File = NULL;
+
+  BaseLen = StrLen(BasePath);
+  W->BasePath = AllocateZeroPool((BaseLen + 1) * sizeof(CHAR16));
+  if (W->BasePath == NULL)
+  {
+    return EFI_OUT_OF_RESOURCES;
+  }
+  CopyMem(W->BasePath, BasePath, (BaseLen + 1) * sizeof(CHAR16));
+
+  Status = NetCloneMpWriterOpenPart(W);
+  if (EFI_ERROR(Status))
+  {
+    FreePool(W->BasePath);
+    ZeroMem(W, sizeof(*W));
+  }
+  return Status;
+}
+
+STATIC VOID EFIAPI NetCloneOnCtrlRxComplete(IN EFI_EVENT Event, IN VOID *Context)
+{
+  NETCLONE_CTRL_SOCKET *S = (NETCLONE_CTRL_SOCKET *)Context;
+  (VOID) Event;
+  if (S != NULL)
+  {
+    S->RxDone = TRUE;
+  }
+}
+
+STATIC EFI_STATUS NetCloneCtrlArmReceive(IN OUT NETCLONE_CTRL_SOCKET *S)
+{
+  if ((S == NULL) || (S->Udp4 == NULL) || (S->RxEvent == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  S->RxDone = FALSE;
+  ZeroMem(&S->RxToken, sizeof(S->RxToken));
+  S->RxToken.Event = S->RxEvent;
+  S->RxToken.Packet.RxData = NULL;
+  return S->Udp4->Receive(S->Udp4, &S->RxToken);
+}
+
+typedef struct
+{
+  UINT8 *Packets; // NETCLONE_PACKET_MAX bytes per slot (full packet)
+  UINT32 *Lens;   // actual packet length per slot
+  UINT64 *Seq;    // sequence number per slot
+  BOOLEAN *Valid;
+  UINTN Slots;
+} NETCLONE_RETX_CACHE;
+
+STATIC EFI_STATUS NetCloneRetxCacheInit(OUT NETCLONE_RETX_CACHE *C)
+{
+  STATIC CONST UINTN Candidates[] = {32768u, 16384u, 8192u, 4096u};
+  UINTN i;
+
+  if (C == NULL)
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem(C, sizeof(*C));
+
+  for (i = 0; i < (sizeof(Candidates) / sizeof(Candidates[0])); i++)
+  {
+    UINTN Slots = Candidates[i];
+    if (Slots < (UINTN)NETCLONE_RETX_CACHE_SLOTS)
+    {
+      continue;
+    }
+
+    C->Slots = Slots;
+    C->Packets = AllocateZeroPool(C->Slots * (UINTN)NETCLONE_PACKET_MAX);
+    C->Lens = AllocateZeroPool(C->Slots * sizeof(UINT32));
+    C->Seq = AllocateZeroPool(C->Slots * sizeof(UINT64));
+    C->Valid = AllocateZeroPool(C->Slots * sizeof(BOOLEAN));
+    if ((C->Packets != NULL) && (C->Lens != NULL) && (C->Seq != NULL) && (C->Valid != NULL))
+    {
+      return EFI_SUCCESS;
+    }
+
+    if (C->Packets != NULL)
+      FreePool(C->Packets);
+    if (C->Lens != NULL)
+      FreePool(C->Lens);
+    if (C->Seq != NULL)
+      FreePool(C->Seq);
+    if (C->Valid != NULL)
+      FreePool(C->Valid);
+    ZeroMem(C, sizeof(*C));
+  }
+
+  return EFI_OUT_OF_RESOURCES;
+}
+
+STATIC VOID NetCloneRetxCacheFree(IN OUT NETCLONE_RETX_CACHE *C)
+{
+  if (C == NULL)
+  {
+    return;
+  }
+  if (C->Packets != NULL)
+    FreePool(C->Packets);
+  if (C->Lens != NULL)
+    FreePool(C->Lens);
+  if (C->Seq != NULL)
+    FreePool(C->Seq);
+  if (C->Valid != NULL)
+    FreePool(C->Valid);
+  ZeroMem(C, sizeof(*C));
+}
+
+STATIC VOID NetCloneRetxCacheStore(
+    IN OUT NETCLONE_RETX_CACHE *C,
+    IN UINT64 Seq,
+    IN CONST VOID *Payload,
+    IN UINT32 PayloadSize)
+{
+  UINTN Mask;
+  UINTN Slot;
+  UINT8 *Dst;
+  UINT64 SeqBe;
+  UINT32 SizeBe;
+  UINT32 Total;
+  BOOLEAN IsMagic;
+
+  if ((C == NULL) || (C->Packets == NULL) || (C->Lens == NULL) || (C->Seq == NULL) || (C->Valid == NULL))
+  {
+    return;
+  }
+
+  IsMagic = (PayloadSize == NETCLONE_CALIB_MAGIC_SIZE) || (PayloadSize == NETCLONE_BENCH_MAGIC_SIZE);
+  if (!IsMagic && (PayloadSize > (UINT32)NETCLONE_MAX_PAYLOAD))
+  {
+    return;
+  }
+
+  Mask = C->Slots - 1u;
+  Slot = (UINTN)Seq & Mask;
+  Dst = C->Packets + (Slot * (UINTN)NETCLONE_PACKET_MAX);
+
+  SeqBe = SwapBytes64(Seq);
+  SizeBe = SwapBytes32(PayloadSize);
+  CopyMem(Dst, &SeqBe, sizeof(SeqBe));
+  CopyMem(Dst + sizeof(SeqBe), &SizeBe, sizeof(SizeBe));
+  if (!IsMagic && (PayloadSize != 0) && (Payload != NULL))
+  {
+    CopyMem(Dst + NETCLONE_HEADER_SIZE, Payload, PayloadSize);
+  }
+  Total = IsMagic ? (UINT32)NETCLONE_HEADER_SIZE : ((UINT32)NETCLONE_HEADER_SIZE + PayloadSize);
+
+  C->Lens[Slot] = Total;
+  C->Seq[Slot] = Seq;
+  C->Valid[Slot] = TRUE;
+}
+
+STATIC VOID NetCloneServerServeNacks(
+    IN EFI_UDP4_PROTOCOL *TxUdp4,
+    IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
+    IN NETCLONE_RETX_CACHE *Cache,
+    IN OUT NETCLONE_SERVER_STATS *Stats)
+{
+  EFI_UDP4_RECEIVE_DATA *Rx;
+  UINT8 MsgBuf[64];
+  UINTN CopyLen;
+  UINT32 Frag;
+  STATIC UINT32 LastDbgSummaryTickMs = 0;
+  STATIC UINT32 LastDbgRetxTickMs = 0;
+  STATIC UINT64 LastDbgNackRx = 0;
+  STATIC UINT64 LastDbgHit = 0;
+  STATIC UINT64 LastDbgMiss = 0;
+  STATIC UINT64 LastDbgRetxTx = 0;
+  STATIC UINT64 LastDbgRetxFail = 0;
+
+  if ((TxUdp4 == NULL) || (CtrlSock == NULL) || (CtrlSock->Udp4 == NULL) || (Cache == NULL))
+  {
+    return;
+  }
+
+  // Keep a real-time-ish tick even while inside long send loops.
+  gServerTickMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+
+  (VOID) CtrlSock->Udp4->Poll(CtrlSock->Udp4);
+
+  while (CtrlSock->RxDone)
+  {
+    CtrlSock->RxDone = FALSE;
+    Rx = CtrlSock->RxToken.Packet.RxData;
+    CopyLen = 0;
+    ZeroMem(MsgBuf, sizeof(MsgBuf));
+
+    if (Rx != NULL)
+    {
+      for (Frag = 0; Frag < Rx->FragmentCount && CopyLen < sizeof(MsgBuf); Frag++)
+      {
+        UINT32 ThisLen = Rx->FragmentTable[Frag].FragmentLength;
+        VOID *ThisBuf = Rx->FragmentTable[Frag].FragmentBuffer;
+        if ((ThisBuf == NULL) || (ThisLen == 0))
+        {
+          continue;
+        }
+        if (CopyLen + ThisLen > sizeof(MsgBuf))
+        {
+          ThisLen = (UINT32)(sizeof(MsgBuf) - CopyLen);
+        }
+        CopyMem(MsgBuf + CopyLen, ThisBuf, ThisLen);
+        CopyLen += ThisLen;
+      }
+
+      // recycle the receive buffer back to UDP
+      (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+
+      if (CopyLen >= sizeof(UINT32))
+      {
+        UINT32 MagicBe;
+        UINT32 Magic;
+        CopyMem(&MagicBe, MsgBuf, sizeof(MagicBe));
+        Magic = SwapBytes32(MagicBe);
+
+        if ((Magic == NETCLONE_NACK_MAGIC) && (CopyLen >= sizeof(NETCLONE_NACK_MSG)))
+        {
+          NETCLONE_NACK_MSG *M = (NETCLONE_NACK_MSG *)MsgBuf;
+          UINT64 Want = SwapBytes64(M->SeqBe);
+          UINTN Mask = (UINTN)Cache->Slots - 1u;
+          UINTN Slot = (UINTN)Want & Mask;
+          EFI_IPv4_ADDRESS ClientIp = Rx->UdpSession.SourceAddress;
+          BOOLEAN AllowPrint;
+          UINT32 NowMs;
+
+          NowMs = gServerTickMs;
+          AllowPrint = (BOOLEAN)(Stats == NULL || Stats->Verbose || (Stats != NULL && !Stats->DashboardEnabled));
+
+          if (Stats != NULL)
+          {
+            Stats->NackRx++;
+            Stats->NackLastSeq = Want;
+            Stats->NackLastClient = ClientIp;
+          }
+
+          NetCloneServerStatsTouchClient(ClientIp, gServerTickMs, FALSE, FALSE, FALSE, TRUE);
+
+          if (Cache->Valid[Slot] && (Cache->Seq[Slot] == Want) && (Cache->Lens[Slot] >= NETCLONE_HEADER_SIZE) && (Cache->Lens[Slot] <= NETCLONE_PACKET_MAX))
+          {
+            EFI_STATUS RetxStatus;
+            EFI_UDP4_PROTOCOL *RetxUdp4;
+            BOOLEAN RetxOk;
+
+            if (Stats != NULL)
+            {
+              Stats->NackCacheHit++;
+            }
+
+            // IMPORTANT: do NOT block indefinitely on retransmits.
+            // Use the control socket (not joined to multicast) and a Poll-based completion loop.
+            RetxUdp4 = (CtrlSock->Udp4 != NULL) ? CtrlSock->Udp4 : TxUdp4;
+            RetxOk = FALSE;
+            RetxStatus = NetCloneUdp4SendBlockingFrom(
+                RetxUdp4,
+                (UINT16)NETCLONE_CTRL_PORT,
+                ClientIp,
+                (UINT16)NETCLONE_UDP_PORT,
+                Cache->Packets + (Slot * (UINTN)NETCLONE_PACKET_MAX),
+                Cache->Lens[Slot]);
+
+            if (!EFI_ERROR(RetxStatus))
+            {
+              RetxOk = TRUE;
+            }
+            else
+            {
+              // If unicast repair fails, fall back to multicast repair (safe: clients ignore duplicates).
+              RetxStatus = NetCloneUdp4SendBlockingFrom(
+                  RetxUdp4,
+                  (UINT16)NETCLONE_CTRL_PORT,
+                  mMulticastIp,
+                  (UINT16)NETCLONE_UDP_PORT,
+                  Cache->Packets + (Slot * (UINTN)NETCLONE_PACKET_MAX),
+                  Cache->Lens[Slot]);
+              if (!EFI_ERROR(RetxStatus))
+              {
+                RetxOk = TRUE;
+              }
+            }
+
+            // Last-ditch fallback: try the TX socket too (some stacks have weird per-socket constraints).
+            if (!RetxOk && (TxUdp4 != NULL) && (TxUdp4 != RetxUdp4))
+            {
+              RetxStatus = NetCloneUdp4SendBlockingFrom(
+                  TxUdp4,
+                  (UINT16)NETCLONE_UDP_PORT,
+                  ClientIp,
+                  (UINT16)NETCLONE_UDP_PORT,
+                  Cache->Packets + (Slot * (UINTN)NETCLONE_PACKET_MAX),
+                  Cache->Lens[Slot]);
+              if (!EFI_ERROR(RetxStatus))
+              {
+                RetxOk = TRUE;
+              }
+              else
+              {
+                RetxStatus = NetCloneUdp4SendBlockingFrom(
+                    TxUdp4,
+                    (UINT16)NETCLONE_UDP_PORT,
+                    mMulticastIp,
+                    (UINT16)NETCLONE_UDP_PORT,
+                    Cache->Packets + (Slot * (UINTN)NETCLONE_PACKET_MAX),
+                    Cache->Lens[Slot]);
+                if (!EFI_ERROR(RetxStatus))
+                {
+                  RetxOk = TRUE;
+                }
+              }
+            }
+
+            if (Stats != NULL)
+            {
+              Stats->NackLastRetxStatus = RetxStatus;
+              if (RetxOk)
+              {
+                Stats->NackRetxTx++;
+              }
+              else
+              {
+                Stats->NackRetxFail++;
+              }
+            }
+
+            if (RetxOk)
+            {
+
+              // Throttled "proof" line: confirms we actually retransmitted a specific sequence.
+              if (AllowPrint && (NowMs - LastDbgRetxTickMs) >= 250u)
+              {
+                LastDbgRetxTickMs = NowMs;
+                Print(L"NACK RETX OK: seq=%lu -> %u.%u.%u.%u\n",
+                      Want,
+                      (UINT32)ClientIp.Addr[0], (UINT32)ClientIp.Addr[1], (UINT32)ClientIp.Addr[2], (UINT32)ClientIp.Addr[3]);
+              }
+            }
+            else
+            {
+              if (AllowPrint && (NowMs - LastDbgRetxTickMs) >= 250u)
+              {
+                LastDbgRetxTickMs = NowMs;
+                Print(L"NACK RETX FAIL: seq=%lu st=%r\n", Want, RetxStatus);
+              }
+            }
+          }
+          else
+          {
+            if (Stats != NULL)
+            {
+              Stats->NackCacheMiss++;
+            }
+          }
+
+          // Throttled summary: prints only when something changed.
+          if (AllowPrint && Stats != NULL && (NowMs - LastDbgSummaryTickMs) >= 1000u)
+          {
+            if (Stats->NackRx != LastDbgNackRx || Stats->NackCacheHit != LastDbgHit || Stats->NackCacheMiss != LastDbgMiss || Stats->NackRetxTx != LastDbgRetxTx || Stats->NackRetxFail != LastDbgRetxFail)
+            {
+              LastDbgSummaryTickMs = NowMs;
+              LastDbgNackRx = Stats->NackRx;
+              LastDbgHit = Stats->NackCacheHit;
+              LastDbgMiss = Stats->NackCacheMiss;
+              LastDbgRetxTx = Stats->NackRetxTx;
+              LastDbgRetxFail = Stats->NackRetxFail;
+
+              Print(L"NACK summary: rx=%lu hit=%lu miss=%lu retxTx=%lu retxFail=%lu lastRetx=%r lastSeq=%lu lastClient=%u.%u.%u.%u\n",
+                    Stats->NackRx,
+                    Stats->NackCacheHit,
+                    Stats->NackCacheMiss,
+                    Stats->NackRetxTx,
+                    Stats->NackRetxFail,
+                    Stats->NackLastRetxStatus,
+                    Stats->NackLastSeq,
+                    (UINT32)Stats->NackLastClient.Addr[0], (UINT32)Stats->NackLastClient.Addr[1], (UINT32)Stats->NackLastClient.Addr[2], (UINT32)Stats->NackLastClient.Addr[3]);
+            }
+          }
+        }
+      }
+    }
+
+    (VOID) NetCloneCtrlArmReceive(CtrlSock);
+    (VOID) CtrlSock->Udp4->Poll(CtrlSock->Udp4);
+  }
+}
+
+STATIC EFI_STATUS NetCloneMpWriterWrite(IN OUT NETCLONE_MP_WRITER *W, IN CONST VOID *Buffer, IN UINTN Size)
+{
+  EFI_STATUS Status;
+  CONST UINT8 *Ptr;
+  UINTN Remaining;
+
+  if ((W == NULL) || (W->File == NULL) || (W->Root == NULL) || (W->BasePath == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  if ((Buffer == NULL) && (Size != 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Ptr = (CONST UINT8 *)Buffer;
+  Remaining = Size;
+  while (Remaining != 0)
+  {
+    UINT64 Space;
+    UINTN This;
+    UINTN WriteSize;
+
+    if (W->Offset >= W->MaxPartBytes)
+    {
+      W->PartIndex++;
+      Status = NetCloneMpWriterOpenPart(W);
+      if (EFI_ERROR(Status))
+      {
+        return Status;
+      }
+    }
+
+    Space = W->MaxPartBytes - W->Offset;
+    This = (Remaining > (UINTN)Space) ? (UINTN)Space : Remaining;
+
+    WriteSize = This;
+    Status = W->File->Write(W->File, &WriteSize, (VOID *)Ptr);
+    if (EFI_ERROR(Status) || (WriteSize != This))
+    {
+      if (!EFI_ERROR(Status))
+      {
+        Status = EFI_DEVICE_ERROR;
+      }
+      return Status;
+    }
+
+    W->Offset += This;
+    Ptr += This;
+    Remaining -= This;
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NetCloneMpWriterClose(IN OUT NETCLONE_MP_WRITER *W)
+{
+  if (W == NULL)
+  {
+    return;
+  }
+  if (W->File != NULL)
+  {
+    (VOID) W->File->Close(W->File);
+    W->File = NULL;
+  }
+  if (W->BasePath != NULL)
+  {
+    FreePool(W->BasePath);
+    W->BasePath = NULL;
+  }
+  ZeroMem(W, sizeof(*W));
+}
+
+STATIC EFI_STATUS NetCloneMpReaderOpenPart(IN OUT NETCLONE_MP_READER *R)
+{
+  EFI_STATUS Status;
+  CHAR16 *Path;
+
+  if ((R == NULL) || (R->Root == NULL) || (R->BasePath == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (R->File != NULL)
+  {
+    (VOID) R->File->Close(R->File);
+    R->File = NULL;
+  }
+
+  Path = NULL;
+  Status = NetCloneMpBuildPartPath(R->BasePath, R->PartIndex, &Path);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  Status = R->Root->Open(R->Root, &R->File, Path, EFI_FILE_MODE_READ, 0);
+  if (EFI_ERROR(Status))
+  {
+    FreePool(Path);
+    return Status;
+  }
+
+  FreePool(Path);
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneMpReaderInit(
+    OUT NETCLONE_MP_READER *R,
+    IN EFI_FILE_PROTOCOL *Root,
+    IN CONST CHAR16 *BasePath)
+{
+  EFI_STATUS Status;
+  UINTN BaseLen;
+
+  if ((R == NULL) || (Root == NULL) || (BasePath == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem(R, sizeof(*R));
+  R->Root = Root;
+  R->PartIndex = 0;
+  R->File = NULL;
+
+  BaseLen = StrLen(BasePath);
+  R->BasePath = AllocateZeroPool((BaseLen + 1) * sizeof(CHAR16));
+  if (R->BasePath == NULL)
+  {
+    return EFI_OUT_OF_RESOURCES;
+  }
+  CopyMem(R->BasePath, BasePath, (BaseLen + 1) * sizeof(CHAR16));
+
+  Status = NetCloneMpReaderOpenPart(R);
+  if (EFI_ERROR(Status))
+  {
+    FreePool(R->BasePath);
+    ZeroMem(R, sizeof(*R));
+  }
+  return Status;
+}
+
+STATIC EFI_STATUS NetCloneMpReaderReset(IN OUT NETCLONE_MP_READER *R)
+{
+  if ((R == NULL) || (R->Root == NULL) || (R->BasePath == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  R->PartIndex = 0;
+  return NetCloneMpReaderOpenPart(R);
+}
+
+STATIC EFI_STATUS NetCloneMpReaderRead(IN OUT NETCLONE_MP_READER *R, IN OUT UINTN *InOutSize, OUT VOID *Buffer)
+{
+  EFI_STATUS Status;
+  UINTN Want;
+  UINT8 *Out;
+  UINTN GotTotal;
+
+  if ((R == NULL) || (R->File == NULL) || (InOutSize == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Want = *InOutSize;
+  if (Want == 0)
+  {
+    return EFI_SUCCESS;
+  }
+  if (Buffer == NULL)
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Out = (UINT8 *)Buffer;
+  GotTotal = 0;
+
+  while (GotTotal < Want)
+  {
+    UINTN This = Want - GotTotal;
+    UINTN ReadSize = This;
+
+    Status = R->File->Read(R->File, &ReadSize, Out + GotTotal);
+    if (EFI_ERROR(Status))
+    {
+      *InOutSize = GotTotal;
+      return Status;
+    }
+
+    if (ReadSize == 0)
+    {
+      // Try next part.
+      R->PartIndex++;
+      Status = NetCloneMpReaderOpenPart(R);
+      if (EFI_ERROR(Status))
+      {
+        // No next part => EOF.
+        *InOutSize = GotTotal;
+        return EFI_SUCCESS;
+      }
+      continue;
+    }
+
+    GotTotal += ReadSize;
+  }
+
+  *InOutSize = GotTotal;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NetCloneMpReaderClose(IN OUT NETCLONE_MP_READER *R)
+{
+  if (R == NULL)
+  {
+    return;
+  }
+  if (R->File != NULL)
+  {
+    (VOID) R->File->Close(R->File);
+    R->File = NULL;
+  }
+  if (R->BasePath != NULL)
+  {
+    FreePool(R->BasePath);
+    R->BasePath = NULL;
+  }
+  ZeroMem(R, sizeof(*R));
+}
+
+// Sparse image format (NetClone Sparse v1)
+// Goal: shrink disk-to-file images by not storing all-zero ranges.
+// NOTE: This is NOT filesystem-aware (it does not parse allocation bitmaps).
+// It is most effective when free space has been zeroed (e.g. TRIM/zero-fill).
+#define NETCLONE_SPARSE_MAGIC0 'N'
+#define NETCLONE_SPARSE_MAGIC1 'C'
+#define NETCLONE_SPARSE_MAGIC2 'L'
+#define NETCLONE_SPARSE_MAGIC3 'S'
+#define NETCLONE_SPARSE_MAGIC4 'P'
+#define NETCLONE_SPARSE_MAGIC5 'R'
+#define NETCLONE_SPARSE_MAGIC6 'S'
+#define NETCLONE_SPARSE_MAGIC7 '1'
+
+#define NETCLONE_SPARSE_VERSION 1u
+
+#define NETCLONE_REC_ZERO 0u
+#define NETCLONE_REC_DATA 1u
+#define NETCLONE_REC_EOF 2u
+
+#pragma pack(push, 1)
+typedef struct
+{
+  UINT8 Magic[8];
+  UINT32 Version;
+  UINT32 BlockSize;
+  UINT64 DiskBytes;
+} NETCLONE_SPARSE_HEADER;
+
+typedef struct
+{
+  UINT32 Kind;
+  UINT32 Length;
+} NETCLONE_SPARSE_REC;
+#pragma pack(pop)
+
+typedef enum
+{
+  NetCloneFsUnknown = 0,
+  NetCloneFsNtfs = 1,
+} NETCLONE_FS_KIND;
+
+typedef struct
+{
+  UINT64 StartLba;
+  UINT64 EndLba;
+  NETCLONE_FS_KIND Fs;
+  // NTFS-specific (valid when Fs==Ntfs)
+  UINTN BytesPerSector;
+  UINTN SectorsPerCluster;
+  UINTN ClusterBytes;
+  UINT64 TotalSectors;
+  UINT64 TotalClusters;
+  UINT8 *ClusterBitmap; // bit=1 -> in use
+  UINTN ClusterBitmapBytes;
+} NETCLONE_PARTITION;
+
+typedef struct
+{
+  NETCLONE_PARTITION Parts[32];
+  UINTN PartCount;
+} NETCLONE_PARTITION_MAP;
+
+#pragma pack(push, 1)
+typedef struct
+{
+  UINT8 BootIndicator;
+  UINT8 StartChs[3];
+  UINT8 OsType;
+  UINT8 EndChs[3];
+  UINT32 StartingLba;
+  UINT32 SizeInLba;
+} NETCLONE_MBR_PART;
+
+typedef struct
+{
+  UINT8 BootCode[440];
+  UINT32 DiskSignature;
+  UINT16 Reserved;
+  NETCLONE_MBR_PART Part[4];
+  UINT16 Signature; // 0xAA55
+} NETCLONE_MBR;
+
+typedef struct
+{
+  UINT64 Signature; // 'EFI PART'
+  UINT32 Revision;
+  UINT32 HeaderSize;
+  UINT32 HeaderCrc32;
+  UINT32 Reserved;
+  UINT64 MyLba;
+  UINT64 AlternateLba;
+  UINT64 FirstUsableLba;
+  UINT64 LastUsableLba;
+  EFI_GUID DiskGuid;
+  UINT64 PartitionEntryLba;
+  UINT32 NumberOfPartitionEntries;
+  UINT32 SizeOfPartitionEntry;
+  UINT32 PartitionEntryArrayCrc32;
+} NETCLONE_GPT_HEADER;
+
+typedef struct
+{
+  EFI_GUID PartitionTypeGuid;
+  EFI_GUID UniquePartitionGuid;
+  UINT64 StartingLba;
+  UINT64 EndingLba;
+  UINT64 Attributes;
+  CHAR16 PartitionName[36];
+} NETCLONE_GPT_ENTRY;
+
+// NTFS boot sector (subset)
+typedef struct
+{
+  UINT8 Jump[3];
+  UINT8 OemId[8]; // "NTFS    "
+  UINT16 BytesPerSector;
+  UINT8 SectorsPerCluster;
+  UINT16 ReservedSectors;
+  UINT8 Zeros1[3];
+  UINT16 Unused1;
+  UINT8 Media;
+  UINT16 Zeros2;
+  UINT16 SectorsPerTrack;
+  UINT16 NumberOfHeads;
+  UINT32 HiddenSectors;
+  UINT32 Unused2;
+  UINT32 Unused3;
+  UINT64 TotalSectors;
+  UINT64 MftLcn;
+  UINT64 MftMirrLcn;
+  INT8 ClustersPerFileRecord; // negative means 2^abs bytes
+  UINT8 Unused4[3];
+  INT8 ClustersPerIndexBuffer;
+  UINT8 Unused5[3];
+  UINT64 VolumeSerial;
+  UINT32 Checksum;
+  UINT8 Bootstrap[426];
+  UINT16 Signature; // 0xAA55
+} NETCLONE_NTFS_BPB;
+
+// NTFS FILE record header (subset)
+typedef struct
+{
+  UINT32 Magic; // 'FILE'
+  UINT16 UsaOffset;
+  UINT16 UsaCount;
+  UINT64 Lsn;
+  UINT16 SequenceNumber;
+  UINT16 HardLinkCount;
+  UINT16 FirstAttrOffset;
+  UINT16 Flags;
+  UINT32 BytesInUse;
+  UINT32 BytesAllocated;
+  UINT64 BaseFileRecord;
+  UINT16 NextAttrId;
+  UINT16 Align;
+  UINT32 RecordNumber;
+} NETCLONE_NTFS_FILE_RECORD;
+
+typedef struct
+{
+  UINT32 Type;
+  UINT32 Length;
+  UINT8 NonResident;
+  UINT8 NameLength;
+  UINT16 NameOffset;
+  UINT16 Flags;
+  UINT16 AttributeId;
+} NETCLONE_NTFS_ATTR_HDR;
+
+typedef struct
+{
+  UINT64 LowestVcn;
+  UINT64 HighestVcn;
+  UINT16 RunListOffset;
+  UINT16 CompressionUnit;
+  UINT32 Padding;
+  UINT64 AllocatedSize;
+  UINT64 DataSize;
+  UINT64 InitializedSize;
+  UINT64 CompressedSize;
+} NETCLONE_NTFS_ATTR_NONRES;
+#pragma pack(pop)
+
+STATIC UINT16 NetCloneReadU16Le(IN CONST VOID *p)
+{
+  CONST UINT8 *b = (CONST UINT8 *)p;
+  return (UINT16)(b[0] | ((UINT16)b[1] << 8));
+}
+
+STATIC UINT32 NetCloneReadU32Le(IN CONST VOID *p)
+{
+  CONST UINT8 *b = (CONST UINT8 *)p;
+  return (UINT32)(b[0] | ((UINT32)b[1] << 8) | ((UINT32)b[2] << 16) | ((UINT32)b[3] << 24));
+}
+
+STATIC UINT64 NetCloneReadU64Le(IN CONST VOID *p)
+{
+  CONST UINT8 *b = (CONST UINT8 *)p;
+  return (UINT64)b[0] |
+         ((UINT64)b[1] << 8) |
+         ((UINT64)b[2] << 16) |
+         ((UINT64)b[3] << 24) |
+         ((UINT64)b[4] << 32) |
+         ((UINT64)b[5] << 40) |
+         ((UINT64)b[6] << 48) |
+         ((UINT64)b[7] << 56);
+}
+
+STATIC EFI_STATUS NetCloneDiskRead(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN UINT64 Lba,
+    IN UINTN Bytes,
+    OUT VOID *Buffer)
+{
+  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || (Buffer == NULL) || (Bytes == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  if ((Bytes % BlockIo->Media->BlockSize) != 0)
+  {
+    return EFI_BAD_BUFFER_SIZE;
+  }
+  return BlockIo->ReadBlocks(BlockIo, BlockIo->Media->MediaId, Lba, Bytes, Buffer);
+}
+
+STATIC EFI_STATUS NetCloneApplyNtfsFixup(IN OUT UINT8 *Record, IN UINTN RecordSize, IN UINTN BytesPerSector)
+{
+  NETCLONE_NTFS_FILE_RECORD *Fr;
+  UINT16 UsaOffset;
+  UINT16 UsaCount;
+  UINT16 *Usa;
+  UINT16 UsaValue;
+  UINTN Sector;
+
+  if ((Record == NULL) || (RecordSize < sizeof(NETCLONE_NTFS_FILE_RECORD)) || (BytesPerSector == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Fr = (NETCLONE_NTFS_FILE_RECORD *)Record;
+  UsaOffset = Fr->UsaOffset;
+  UsaCount = Fr->UsaCount;
+
+  if ((UsaOffset + (UINTN)UsaCount * sizeof(UINT16)) > RecordSize)
+  {
+    return EFI_VOLUME_CORRUPTED;
+  }
+
+  Usa = (UINT16 *)(Record + UsaOffset);
+  UsaValue = Usa[0];
+  if (UsaCount < 2)
+  {
+    return EFI_VOLUME_CORRUPTED;
+  }
+
+  for (Sector = 1; Sector < UsaCount; Sector++)
+  {
+    UINTN EndOff = (Sector * BytesPerSector) - sizeof(UINT16);
+    if ((EndOff + sizeof(UINT16)) > RecordSize)
+    {
+      return EFI_VOLUME_CORRUPTED;
+    }
+    if (*(UINT16 *)(Record + EndOff) != UsaValue)
+    {
+      return EFI_VOLUME_CORRUPTED;
+    }
+    *(UINT16 *)(Record + EndOff) = Usa[Sector];
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneNtfsDecodeRunList(
+    IN CONST UINT8 *RunList,
+    IN UINTN RunListSize,
+    IN UINT64 TargetVcn,
+    OUT UINT64 *OutLcn,
+    OUT UINT64 *OutRunClusters,
+    OUT UINT64 *OutRunVcnStart)
+{
+  UINTN Off;
+  INT64 CurrentLcn;
+  UINT64 CurrentVcn;
+
+  if ((RunList == NULL) || (OutLcn == NULL) || (OutRunClusters == NULL) || (OutRunVcnStart == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Off = 0;
+  CurrentLcn = 0;
+  CurrentVcn = 0;
+
+  while (Off < RunListSize)
+  {
+    UINT8 Head = RunList[Off++];
+    UINTN LenBytes;
+    UINTN OffBytes;
+    UINT64 RunLen;
+    INT64 RunOff;
+    UINTN i;
+
+    if (Head == 0)
+    {
+      break;
+    }
+
+    LenBytes = (Head & 0x0F);
+    OffBytes = (Head >> 4);
+    if ((LenBytes == 0) || (LenBytes > 8) || (OffBytes > 8))
+    {
+      return EFI_VOLUME_CORRUPTED;
+    }
+    if ((Off + LenBytes + OffBytes) > RunListSize)
+    {
+      return EFI_VOLUME_CORRUPTED;
+    }
+
+    RunLen = 0;
+    for (i = 0; i < LenBytes; i++)
+    {
+      RunLen |= ((UINT64)RunList[Off + i]) << (8 * i);
+    }
+    Off += LenBytes;
+
+    RunOff = 0;
+    if (OffBytes > 0)
+    {
+      UINT64 u = 0;
+      for (i = 0; i < OffBytes; i++)
+      {
+        u |= ((UINT64)RunList[Off + i]) << (8 * i);
+      }
+      // sign-extend
+      if ((RunList[Off + OffBytes - 1] & 0x80) != 0)
+      {
+        u |= (~0ull) << (OffBytes * 8);
+      }
+      RunOff = (INT64)u;
+    }
+    Off += OffBytes;
+
+    CurrentLcn += RunOff;
+
+    if (TargetVcn >= CurrentVcn && TargetVcn < (CurrentVcn + RunLen))
+    {
+      *OutLcn = (UINT64)CurrentLcn;
+      *OutRunClusters = RunLen;
+      *OutRunVcnStart = CurrentVcn;
+      return EFI_SUCCESS;
+    }
+
+    CurrentVcn += RunLen;
+  }
+
+  return EFI_NOT_FOUND;
+}
+
+STATIC EFI_STATUS NetCloneNtfsReadMftRecord(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN CONST NETCLONE_PARTITION *Part,
+    IN CONST NETCLONE_NTFS_BPB *Bpb,
+    IN UINT64 RecordIndex,
+    IN UINTN RecordSize,
+    OUT UINT8 *OutRecord)
+{
+  EFI_STATUS Status;
+  UINT64 OffsetBytes;
+  UINT64 Cluster;
+  UINT64 ClusterOffset;
+  UINT64 Lba;
+  UINTN ReadSize;
+
+  if ((BlockIo == NULL) || (Part == NULL) || (Bpb == NULL) || (OutRecord == NULL) || (RecordSize == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  // RecordIndex is in $MFT file; for first records, assume $MFT is contiguous starting at MftLcn.
+  // We still validate and apply fixup after read.
+  OffsetBytes = RecordIndex * (UINT64)RecordSize;
+  Cluster = Bpb->MftLcn + (OffsetBytes / Part->ClusterBytes);
+  ClusterOffset = OffsetBytes % Part->ClusterBytes;
+  Lba = Part->StartLba + (Cluster * Part->SectorsPerCluster) + (ClusterOffset / BlockIo->Media->BlockSize);
+  ReadSize = RecordSize;
+  Status = NetCloneDiskRead(BlockIo, Lba, ReadSize, OutRecord);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  Status = NetCloneApplyNtfsFixup(OutRecord, RecordSize, Part->BytesPerSector);
+  return Status;
+}
+
+STATIC EFI_STATUS NetCloneNtfsLoadClusterBitmap(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN OUT NETCLONE_PARTITION *Part)
+{
+  EFI_STATUS Status;
+  NETCLONE_NTFS_BPB Bpb;
+  UINT8 *Rec0;
+  UINT8 *Rec6;
+  UINTN RecordSize;
+  NETCLONE_NTFS_FILE_RECORD *Fr;
+  UINT16 AttrOff;
+  UINTN Max;
+  UINT8 *AttrPtr;
+  UINT8 *RunList;
+  UINTN RunListSize;
+  UINT64 BitmapDataSize;
+  UINTN BitmapBytes;
+  UINTN AllocBytes;
+
+  if ((BlockIo == NULL) || (Part == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (Part->Fs != NetCloneFsNtfs)
+  {
+    return EFI_UNSUPPORTED;
+  }
+
+  ZeroMem(&Bpb, sizeof(Bpb));
+  Status = NetCloneDiskRead(BlockIo, Part->StartLba, BlockIo->Media->BlockSize, &Bpb);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  if (CompareMem(Bpb.OemId, "NTFS    ", 8) != 0)
+  {
+    return EFI_UNSUPPORTED;
+  }
+
+  Part->BytesPerSector = Bpb.BytesPerSector;
+  Part->SectorsPerCluster = Bpb.SectorsPerCluster;
+  Part->ClusterBytes = Part->BytesPerSector * Part->SectorsPerCluster;
+  Part->TotalSectors = Bpb.TotalSectors;
+  Part->TotalClusters = (Part->ClusterBytes != 0) ? (Part->TotalSectors / Part->SectorsPerCluster) : 0;
+
+  if ((Part->BytesPerSector != BlockIo->Media->BlockSize) || (Part->BytesPerSector == 0) || (Part->SectorsPerCluster == 0))
+  {
+    return EFI_UNSUPPORTED;
+  }
+
+  // Determine MFT record size.
+  if (Bpb.ClustersPerFileRecord < 0)
+  {
+    RecordSize = ((UINTN)1) << (UINTN)(-Bpb.ClustersPerFileRecord);
+  }
+  else
+  {
+    RecordSize = (UINTN)Bpb.ClustersPerFileRecord * Part->ClusterBytes;
+  }
+  if ((RecordSize < 512) || (RecordSize > (256u * 1024u)))
+  {
+    return EFI_UNSUPPORTED;
+  }
+
+  Rec0 = AllocateZeroPool(RecordSize);
+  Rec6 = AllocateZeroPool(RecordSize);
+  if ((Rec0 == NULL) || (Rec6 == NULL))
+  {
+    if (Rec0 != NULL)
+      FreePool(Rec0);
+    if (Rec6 != NULL)
+      FreePool(Rec6);
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  // Read record 0 ($MFT) and record 6 ($Bitmap) by assuming initial contiguity.
+  Status = NetCloneNtfsReadMftRecord(BlockIo, Part, &Bpb, 0, RecordSize, Rec0);
+  if (EFI_ERROR(Status))
+  {
+    goto Done;
+  }
+  Status = NetCloneNtfsReadMftRecord(BlockIo, Part, &Bpb, 6, RecordSize, Rec6);
+  if (EFI_ERROR(Status))
+  {
+    goto Done;
+  }
+
+  Fr = (NETCLONE_NTFS_FILE_RECORD *)Rec6;
+  if (Fr->Magic != SIGNATURE_32('F', 'I', 'L', 'E'))
+  {
+    Status = EFI_VOLUME_CORRUPTED;
+    goto Done;
+  }
+
+  AttrOff = Fr->FirstAttrOffset;
+  if (AttrOff >= RecordSize)
+  {
+    Status = EFI_VOLUME_CORRUPTED;
+    goto Done;
+  }
+  AttrPtr = Rec6 + AttrOff;
+  Max = RecordSize;
+
+  RunList = NULL;
+  RunListSize = 0;
+  BitmapDataSize = 0;
+
+  // Find first unnamed nonresident $DATA attribute in $Bitmap.
+  while ((UINTN)(AttrPtr - Rec6) + sizeof(NETCLONE_NTFS_ATTR_HDR) <= Max)
+  {
+    NETCLONE_NTFS_ATTR_HDR *Ah = (NETCLONE_NTFS_ATTR_HDR *)AttrPtr;
+    if (Ah->Type == 0xFFFFFFFF || Ah->Length == 0)
+    {
+      break;
+    }
+    if ((UINTN)(AttrPtr - Rec6) + Ah->Length > Max)
+    {
+      Status = EFI_VOLUME_CORRUPTED;
+      goto Done;
+    }
+
+    if (Ah->Type == 0x80 && Ah->NonResident != 0 && Ah->NameLength == 0)
+    {
+      NETCLONE_NTFS_ATTR_NONRES *Nr = (NETCLONE_NTFS_ATTR_NONRES *)(AttrPtr + sizeof(NETCLONE_NTFS_ATTR_HDR));
+      UINTN ROff = Nr->RunListOffset;
+      if (ROff >= Ah->Length)
+      {
+        Status = EFI_VOLUME_CORRUPTED;
+        goto Done;
+      }
+      RunList = AttrPtr + ROff;
+      RunListSize = Ah->Length - ROff;
+      BitmapDataSize = Nr->DataSize;
+      break;
+    }
+
+    AttrPtr += Ah->Length;
+  }
+
+  if ((RunList == NULL) || (BitmapDataSize == 0))
+  {
+    Status = EFI_NOT_FOUND;
+    goto Done;
+  }
+
+  // BitmapDataSize is in bytes, one bit per cluster.
+  BitmapBytes = (UINTN)BitmapDataSize;
+
+  // Cap to avoid huge allocations in UEFI.
+  if (BitmapBytes > (128u * 1024u * 1024u))
+  {
+    Status = EFI_OUT_OF_RESOURCES;
+    goto Done;
+  }
+
+  AllocBytes = BitmapBytes;
+  Part->ClusterBitmap = AllocateZeroPool(AllocBytes);
+  if (Part->ClusterBitmap == NULL)
+  {
+    Status = EFI_OUT_OF_RESOURCES;
+    goto Done;
+  }
+  Part->ClusterBitmapBytes = AllocBytes;
+
+  // Read bitmap file data runs.
+  {
+    UINT64 FileOffset = 0;
+    while (FileOffset < BitmapDataSize)
+    {
+      UINT64 TargetVcn = FileOffset / Part->ClusterBytes;
+      UINT64 Lcn;
+      UINT64 RunClusters;
+      UINT64 RunVcnStart;
+      UINT64 ClustersIntoRun;
+      UINT64 ClusterToRead;
+      UINT64 Lba;
+      UINTN BytesThis;
+      UINTN ReadSize;
+
+      Status = NetCloneNtfsDecodeRunList(RunList, RunListSize, TargetVcn, &Lcn, &RunClusters, &RunVcnStart);
+      if (EFI_ERROR(Status))
+      {
+        goto Done;
+      }
+
+      ClustersIntoRun = TargetVcn - RunVcnStart;
+      ClusterToRead = Lcn + ClustersIntoRun;
+      Lba = Part->StartLba + (ClusterToRead * Part->SectorsPerCluster);
+
+      BytesThis = Part->ClusterBytes;
+      if ((FileOffset + BytesThis) > BitmapDataSize)
+      {
+        BytesThis = (UINTN)(BitmapDataSize - FileOffset);
+      }
+
+      ReadSize = (BytesThis + BlockIo->Media->BlockSize - 1) / BlockIo->Media->BlockSize;
+      ReadSize = ReadSize * BlockIo->Media->BlockSize;
+
+      // Read full cluster into a temp buffer then copy partial.
+      {
+        VOID *Tmp = AllocateZeroPool(Part->ClusterBytes);
+        if (Tmp == NULL)
+        {
+          Status = EFI_OUT_OF_RESOURCES;
+          goto Done;
+        }
+        Status = NetCloneDiskRead(BlockIo, Lba, Part->ClusterBytes, Tmp);
+        if (!EFI_ERROR(Status))
+        {
+          CopyMem(Part->ClusterBitmap + (UINTN)FileOffset, Tmp, BytesThis);
+        }
+        FreePool(Tmp);
+        if (EFI_ERROR(Status))
+        {
+          goto Done;
+        }
+      }
+
+      FileOffset += BytesThis;
+    }
+  }
+
+  Status = EFI_SUCCESS;
+
+Done:
+  if (EFI_ERROR(Status))
+  {
+    if (Part->ClusterBitmap != NULL)
+    {
+      FreePool(Part->ClusterBitmap);
+      Part->ClusterBitmap = NULL;
+      Part->ClusterBitmapBytes = 0;
+    }
+  }
+  FreePool(Rec0);
+  FreePool(Rec6);
+  return Status;
+}
+
+STATIC EFI_STATUS NetCloneBuildPartitionMap(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    OUT NETCLONE_PARTITION_MAP *OutMap)
+{
+  EFI_STATUS Status;
+  UINTN BlockSize;
+  UINT8 *Sector;
+  NETCLONE_GPT_HEADER *Hdr;
+  UINT64 EntryLba;
+  UINT32 EntryCount;
+  UINT32 EntrySize;
+  UINTN EntriesPerBlock;
+  UINTN i;
+
+  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || (OutMap == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem(OutMap, sizeof(*OutMap));
+  BlockSize = BlockIo->Media->BlockSize;
+  Sector = AllocateZeroPool(BlockSize);
+  if (Sector == NULL)
+  {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  // Read GPT header at LBA 1.
+  Status = NetCloneDiskRead(BlockIo, 1, BlockSize, Sector);
+  if (EFI_ERROR(Status))
+  {
+    FreePool(Sector);
+    return Status;
+  }
+
+  Hdr = (NETCLONE_GPT_HEADER *)Sector;
+  if (Hdr->Signature != SIGNATURE_64('E', 'F', 'I', ' ', 'P', 'A', 'R', 'T'))
+  {
+    FreePool(Sector);
+    return EFI_NOT_FOUND;
+  }
+
+  EntryLba = Hdr->PartitionEntryLba;
+  EntryCount = Hdr->NumberOfPartitionEntries;
+  EntrySize = Hdr->SizeOfPartitionEntry;
+  if ((EntrySize < sizeof(NETCLONE_GPT_ENTRY)) || (EntrySize > 512) || (EntryCount == 0))
+  {
+    FreePool(Sector);
+    return EFI_VOLUME_CORRUPTED;
+  }
+
+  EntriesPerBlock = BlockSize / EntrySize;
+  if (EntriesPerBlock == 0)
+  {
+    FreePool(Sector);
+    return EFI_VOLUME_CORRUPTED;
+  }
+
+  // Walk partition entry array.
+  for (i = 0; i < EntryCount && OutMap->PartCount < 32;)
+  {
+    UINTN e;
+    Status = NetCloneDiskRead(BlockIo, EntryLba, BlockSize, Sector);
+    if (EFI_ERROR(Status))
+    {
+      break;
+    }
+
+    for (e = 0; e < EntriesPerBlock && i < EntryCount && OutMap->PartCount < 32; e++, i++)
+    {
+      NETCLONE_GPT_ENTRY *Ent = (NETCLONE_GPT_ENTRY *)(Sector + (e * EntrySize));
+      if (CompareGuid(&Ent->PartitionTypeGuid, &gEfiPartTypeUnusedGuid))
+      {
+        continue;
+      }
+      if ((Ent->StartingLba == 0) || (Ent->EndingLba < Ent->StartingLba))
+      {
+        continue;
+      }
+      OutMap->Parts[OutMap->PartCount].StartLba = Ent->StartingLba;
+      OutMap->Parts[OutMap->PartCount].EndLba = Ent->EndingLba;
+      OutMap->Parts[OutMap->PartCount].Fs = NetCloneFsUnknown;
+      OutMap->PartCount++;
+    }
+    EntryLba++;
+  }
+
+  // Detect FS types (NTFS only for now).
+  for (i = 0; i < OutMap->PartCount; i++)
+  {
+    UINT8 *Boot = AllocateZeroPool(BlockSize);
+    if (Boot == NULL)
+    {
+      continue;
+    }
+    Status = NetCloneDiskRead(BlockIo, OutMap->Parts[i].StartLba, BlockSize, Boot);
+    if (!EFI_ERROR(Status))
+    {
+      if (CompareMem(Boot + 3, "NTFS    ", 8) == 0)
+      {
+        OutMap->Parts[i].Fs = NetCloneFsNtfs;
+      }
+    }
+    FreePool(Boot);
+  }
+
+  FreePool(Sector);
+  return (OutMap->PartCount == 0) ? EFI_NOT_FOUND : EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneWriteBlocks(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN UINT64 *InOutBytesWritten,
+    IN VOID *Buffer,
+    IN UINTN BufferSize);
+
+STATIC EFI_STATUS NetCloneAllocAlignedPages(IN UINTN Size, IN UINTN Align, OUT NETCLONE_BUFFER *Out);
+STATIC VOID NetCloneFreeBuffer(IN OUT NETCLONE_BUFFER *Buf);
+STATIC VOID NetCloneInitSparseMagic(OUT UINT8 Magic[8]);
+STATIC BOOLEAN NetCloneIsSparseMagic(IN CONST UINT8 Magic[8]);
+
+STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context)
+{
+  NETCLONE_RX_CONTEXT *Rx = (NETCLONE_RX_CONTEXT *)Context;
+  (void)Event;
+  if (Rx != NULL)
+  {
+    Rx->Done = TRUE;
+  }
+}
+
+STATIC VOID EFIAPI NetCloneOnTxComplete(IN EFI_EVENT Event, IN VOID *Context)
+{
+  NETCLONE_TX_CONTEXT *Tx = (NETCLONE_TX_CONTEXT *)Context;
+  (void)Event;
+  if (Tx != NULL)
+  {
+    Tx->Done = TRUE;
+  }
+}
+
+STATIC VOID EFIAPI NetCloneOnDiskIo2Complete(IN EFI_EVENT Event, IN VOID *Context)
+{
+  NETCLONE_DISKIO2_CONTEXT *C = (NETCLONE_DISKIO2_CONTEXT *)Context;
+  (void)Event;
+  if (C != NULL)
+  {
+    C->Done = TRUE;
+  }
+}
+
+// =============================================================
+// High-performance client RX architecture: interrupt-driven Pump + RAM Tank
+// =============================================================
+
+typedef struct
+{
+  UINT8 *Base;
+  EFI_PHYSICAL_ADDRESS AllocBase;
+  UINTN AllocPages;
+  UINT64 Capacity;
+  volatile UINT64 Head;
+  volatile UINT64 Tail;
+  volatile UINT64 CriticalOverflow;
+} NETCLONE_TANK;
+
+typedef struct
+{
+  UINT64 Seq;
+  UINT32 Size;
+  UINT32 Type; // 0=data, 1=wrap
+} NETCLONE_TANK_REC_HDR;
+
+#define NETCLONE_TANK_REC_TYPE_DATA 0u
+#define NETCLONE_TANK_REC_TYPE_WRAP 1u
+
+typedef struct
+{
+  EFI_UDP4_PROTOCOL *Udp4;
+  VOID *RxRing;
+  UINTN RxRingCount;
+  NETCLONE_TANK *Tank;
+
+  // Lightweight gap hinting (best-effort only; real gap handling is done in worker).
+  volatile BOOLEAN GapHint;
+  volatile UINT64 HighestSeqSeen;
+} NETCLONE_PUMP_CONTEXT;
+
+STATIC UINT64 NetCloneAlignUp64(IN UINT64 Value, IN UINT64 Align)
+{
+  if (Align == 0)
+  {
+    return Value;
+  }
+  return (Value + (Align - 1ull)) & ~(Align - 1ull);
+}
+
+STATIC UINT64 NetCloneTankUsedBytes(IN CONST NETCLONE_TANK *T)
+{
+  UINT64 Head = T->Head;
+  UINT64 Tail = T->Tail;
+  if (Head >= Tail)
+  {
+    return Head - Tail;
+  }
+  return T->Capacity - (Tail - Head);
+}
+
+STATIC BOOLEAN NetCloneTankTryPush(
+    IN OUT NETCLONE_TANK *T,
+    IN UINT64 Seq,
+    IN UINT32 Size,
+    IN CONST EFI_UDP4_RECEIVE_DATA *RxData,
+    IN UINTN PayloadOffset,
+    IN UINTN PayloadLen)
+{
+  NETCLONE_TANK_REC_HDR H;
+  UINT64 RecBytes;
+  UINT64 RecBytesAligned;
+  UINT64 WrapBytesAligned;
+  EFI_TPL OldTpl;
+  UINT64 Head;
+  UINT64 Tail;
+  UINT64 Used;
+  UINT64 Free;
+
+  if ((T == NULL) || (T->Base == NULL) || (T->Capacity < 4096ull))
+  {
+    return FALSE;
+  }
+
+  if (PayloadLen > (UINTN)NETCLONE_MAX_PAYLOAD)
+  {
+    return FALSE;
+  }
+
+  H.Seq = Seq;
+  H.Size = Size;
+  H.Type = NETCLONE_TANK_REC_TYPE_DATA;
+
+  RecBytes = (UINT64)sizeof(H) + (UINT64)PayloadLen;
+  RecBytesAligned = NetCloneAlignUp64(RecBytes, 8ull);
+  WrapBytesAligned = NetCloneAlignUp64((UINT64)sizeof(NETCLONE_TANK_REC_HDR), 8ull);
+
+  OldTpl = gBS->RaiseTPL(TPL_HIGH_LEVEL);
+  Head = T->Head;
+  Tail = T->Tail;
+  Used = (Head >= Tail) ? (Head - Tail) : (T->Capacity - (Tail - Head));
+  // Keep one byte reserved to avoid Head==Tail meaning both empty and full.
+  Free = (T->Capacity - 1ull) - Used;
+
+  // Ensure we can fit the record; if we need to wrap, also need space for a wrap marker.
+  if (RecBytesAligned > Free)
+  {
+    T->CriticalOverflow++;
+    gBS->RestoreTPL(OldTpl);
+    return FALSE;
+  }
+
+  // If not enough contiguous space at end for this record, write a WRAP marker and wrap to 0.
+  if ((Head + RecBytesAligned) > T->Capacity)
+  {
+    if (WrapBytesAligned > Free)
+    {
+      T->CriticalOverflow++;
+      gBS->RestoreTPL(OldTpl);
+      return FALSE;
+    }
+
+    {
+      NETCLONE_TANK_REC_HDR W;
+      W.Seq = 0;
+      W.Size = 0;
+      W.Type = NETCLONE_TANK_REC_TYPE_WRAP;
+      CopyMem(T->Base + Head, &W, sizeof(W));
+      // Advance head to 0.
+      Head = 0;
+      T->Head = 0;
+      // Recompute free after wrap (Used unchanged, but contiguous is now at base).
+    }
+  }
+
+  // Write header.
+  CopyMem(T->Base + Head, &H, sizeof(H));
+
+  // Write payload directly from Rx fragments.
+  if ((PayloadLen != 0) && (RxData != NULL))
+  {
+    UINTN Remaining = PayloadLen;
+    UINTN DestOff = (UINTN)(Head + (UINT64)sizeof(H));
+    UINTN Skip = PayloadOffset;
+    UINT32 Frag;
+
+    for (Frag = 0; Frag < RxData->FragmentCount && Remaining != 0; Frag++)
+    {
+      CONST UINT8 *Src;
+      UINTN SrcLen;
+
+      if (RxData->FragmentTable[Frag].FragmentBuffer == NULL || RxData->FragmentTable[Frag].FragmentLength == 0)
+      {
+        continue;
+      }
+      Src = (CONST UINT8 *)RxData->FragmentTable[Frag].FragmentBuffer;
+      SrcLen = (UINTN)RxData->FragmentTable[Frag].FragmentLength;
+
+      if (Skip >= SrcLen)
+      {
+        Skip -= SrcLen;
+        continue;
+      }
+
+      Src += Skip;
+      SrcLen -= Skip;
+      Skip = 0;
+
+      if (SrcLen > Remaining)
+      {
+        SrcLen = Remaining;
+      }
+
+      CopyMem(T->Base + DestOff, Src, SrcLen);
+      DestOff += SrcLen;
+      Remaining -= SrcLen;
+    }
+  }
+
+  // Commit head (single store under TPL_HIGH_LEVEL).
+  Head = Head + RecBytesAligned;
+  if (Head >= T->Capacity)
+  {
+    // Shouldn't happen due to wrap marker logic, but keep it safe.
+    Head %= T->Capacity;
+  }
+  T->Head = Head;
+
+  gBS->RestoreTPL(OldTpl);
+  return TRUE;
+}
+
+STATIC BOOLEAN NetCloneTankTryPop(
+    IN OUT NETCLONE_TANK *T,
+    OUT NETCLONE_TANK_REC_HDR *OutHdr,
+    OUT UINT8 **OutPayload)
+{
+  EFI_TPL OldTpl;
+  UINT64 Tail;
+  UINT64 Head;
+
+  if ((T == NULL) || (OutHdr == NULL) || (OutPayload == NULL) || (T->Base == NULL))
+  {
+    return FALSE;
+  }
+
+  *OutPayload = NULL;
+
+  OldTpl = gBS->RaiseTPL(TPL_HIGH_LEVEL);
+  Tail = T->Tail;
+  Head = T->Head;
+  if (Tail == Head)
+  {
+    gBS->RestoreTPL(OldTpl);
+    return FALSE;
+  }
+
+  // Header is always contiguous (Pump writes WRAP marker before wrapping).
+  CopyMem(OutHdr, T->Base + Tail, sizeof(*OutHdr));
+  if (OutHdr->Type == NETCLONE_TANK_REC_TYPE_WRAP)
+  {
+    T->Tail = 0;
+    gBS->RestoreTPL(OldTpl);
+    return FALSE;
+  }
+
+  *OutPayload = (UINT8 *)(T->Base + Tail + (UINT64)sizeof(*OutHdr));
+
+  gBS->RestoreTPL(OldTpl);
+  return TRUE;
+}
+
+STATIC VOID NetCloneTankConsumeCurrent(IN OUT NETCLONE_TANK *T, IN CONST NETCLONE_TANK_REC_HDR *Hdr)
+{
+  EFI_TPL OldTpl;
+  UINT64 Tail;
+  UINT64 RecBytes;
+  UINT64 RecBytesAligned;
+
+  if ((T == NULL) || (Hdr == NULL))
+  {
+    return;
+  }
+
+  // Header-only marker packets encode an out-of-range payload size; treat them as 12 bytes.
+  RecBytes = (UINT64)sizeof(*Hdr) + (UINT64)((Hdr->Size > NETCLONE_MAX_PAYLOAD) ? 0u : Hdr->Size);
+  RecBytesAligned = NetCloneAlignUp64(RecBytes, 8ull);
+
+  OldTpl = gBS->RaiseTPL(TPL_HIGH_LEVEL);
+  Tail = T->Tail;
+  Tail += RecBytesAligned;
+  if (Tail >= T->Capacity)
+  {
+    Tail %= T->Capacity;
+  }
+  T->Tail = Tail;
+  gBS->RestoreTPL(OldTpl);
+}
+
+STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context)
+{
+  NETCLONE_PUMP_CONTEXT *P;
+
+  (VOID) Event;
+  P = (NETCLONE_PUMP_CONTEXT *)Context;
+  if ((P == NULL) || (P->Udp4 == NULL) || (P->Tank == NULL) || (P->RxRing == NULL) || (P->RxRingCount == 0))
+  {
+    return;
+  }
+
+  // Priority rule: keep the NIC drained.
+  (VOID) P->Udp4->Poll(P->Udp4);
+
+  // RxRing element type is local in NetCloneRun; treat as opaque and only access common layout.
+  // We rely on the exact layout used by NetCloneRun's NETCLONE_RX_SLOT.
+  {
+    UINTN i;
+    for (i = 0; i < P->RxRingCount; i++)
+    {
+      typedef struct
+      {
+        EFI_EVENT Event;
+        EFI_UDP4_COMPLETION_TOKEN Token;
+        NETCLONE_RX_CONTEXT Ctx;
+      } NETCLONE_RX_SLOT_LOCAL;
+
+      NETCLONE_RX_SLOT_LOCAL *Slot = &((NETCLONE_RX_SLOT_LOCAL *)P->RxRing)[i];
+      EFI_UDP4_RECEIVE_DATA *RxData;
+      UINT8 Header[NETCLONE_HEADER_SIZE];
+      UINTN HeaderFilled;
+      UINT32 DataSizeBe;
+      UINT64 SeqBe;
+      UINT32 DataSize;
+      UINT64 Seq;
+      UINTN TotalLen;
+      UINTN PayloadLen;
+      BOOLEAN PushOk;
+
+      if (!Slot->Ctx.Done)
+      {
+        continue;
+      }
+      Slot->Ctx.Done = FALSE;
+
+      if (EFI_ERROR(Slot->Token.Status))
+      {
+        // Repost receive and move on.
+        ZeroMem(&Slot->Token, sizeof(Slot->Token));
+        Slot->Token.Event = Slot->Event;
+        Slot->Ctx.Token = &Slot->Token;
+        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        continue;
+      }
+
+      RxData = Slot->Token.Packet.RxData;
+      if (RxData == NULL)
+      {
+        ZeroMem(&Slot->Token, sizeof(Slot->Token));
+        Slot->Token.Event = Slot->Event;
+        Slot->Ctx.Token = &Slot->Token;
+        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        continue;
+      }
+
+      TotalLen = (UINTN)RxData->DataLength;
+      if (TotalLen < NETCLONE_HEADER_SIZE)
+      {
+        gBS->SignalEvent(RxData->RecycleSignal);
+        ZeroMem(&Slot->Token, sizeof(Slot->Token));
+        Slot->Token.Event = Slot->Event;
+        Slot->Ctx.Token = &Slot->Token;
+        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        continue;
+      }
+
+      // Extract the 12-byte NetClone header without allocating or blocking.
+      HeaderFilled = 0;
+      {
+        UINT32 Frag;
+        for (Frag = 0; Frag < RxData->FragmentCount && HeaderFilled < NETCLONE_HEADER_SIZE; Frag++)
+        {
+          CONST UINT8 *Src;
+          UINTN SrcLen;
+          if (RxData->FragmentTable[Frag].FragmentBuffer == NULL || RxData->FragmentTable[Frag].FragmentLength == 0)
+          {
+            continue;
+          }
+          Src = (CONST UINT8 *)RxData->FragmentTable[Frag].FragmentBuffer;
+          SrcLen = (UINTN)RxData->FragmentTable[Frag].FragmentLength;
+          if (SrcLen > (NETCLONE_HEADER_SIZE - HeaderFilled))
+          {
+            SrcLen = NETCLONE_HEADER_SIZE - HeaderFilled;
+          }
+          CopyMem(Header + HeaderFilled, Src, SrcLen);
+          HeaderFilled += SrcLen;
+        }
+      }
+      if (HeaderFilled < NETCLONE_HEADER_SIZE)
+      {
+        gBS->SignalEvent(RxData->RecycleSignal);
+        ZeroMem(&Slot->Token, sizeof(Slot->Token));
+        Slot->Token.Event = Slot->Event;
+        Slot->Ctx.Token = &Slot->Token;
+        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        continue;
+      }
+
+      CopyMem(&SeqBe, Header, sizeof(SeqBe));
+      CopyMem(&DataSizeBe, Header + sizeof(SeqBe), sizeof(DataSizeBe));
+      Seq = SwapBytes64(SeqBe);
+      DataSize = SwapBytes32(DataSizeBe);
+
+      // Header-only markers encode an out-of-range payload size.
+      PayloadLen = (DataSize > NETCLONE_MAX_PAYLOAD) ? 0u : (UINTN)DataSize;
+
+      if (PayloadLen > (UINTN)NETCLONE_MAX_PAYLOAD)
+      {
+        gBS->SignalEvent(RxData->RecycleSignal);
+        ZeroMem(&Slot->Token, sizeof(Slot->Token));
+        Slot->Token.Event = Slot->Event;
+        Slot->Ctx.Token = &Slot->Token;
+        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        continue;
+      }
+
+      if ((UINTN)NETCLONE_HEADER_SIZE + PayloadLen > TotalLen)
+      {
+        gBS->SignalEvent(RxData->RecycleSignal);
+        ZeroMem(&Slot->Token, sizeof(Slot->Token));
+        Slot->Token.Event = Slot->Event;
+        Slot->Ctx.Token = &Slot->Token;
+        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        continue;
+      }
+
+      // Best-effort gap hinting (arrival-order only).
+      if (Seq > P->HighestSeqSeen)
+      {
+        if (Seq > (P->HighestSeqSeen + 1u))
+        {
+          P->GapHint = TRUE;
+        }
+        P->HighestSeqSeen = Seq;
+      }
+
+      PushOk = NetCloneTankTryPush(P->Tank, Seq, DataSize, RxData, NETCLONE_HEADER_SIZE, PayloadLen);
+
+      // Always recycle immediately to keep the NIC drained.
+      gBS->SignalEvent(RxData->RecycleSignal);
+      ZeroMem(&Slot->Token, sizeof(Slot->Token));
+      Slot->Token.Event = Slot->Event;
+      Slot->Ctx.Token = &Slot->Token;
+      (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+
+      (VOID) PushOk;
+    }
+  }
+}
+
+STATIC EFI_STATUS NetCloneInitPump(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN VOID *RxRing,
+    IN UINTN RxRingCount,
+    IN OUT NETCLONE_TANK *Tank,
+    OUT NETCLONE_PUMP_CONTEXT *OutCtx,
+    OUT EFI_EVENT *OutTimerEvent)
+{
+  EFI_STATUS Status;
+  EFI_EVENT TimerEvent;
+  EFI_PHYSICAL_ADDRESS Base;
+  UINTN Pages;
+  UINTN TryMiB;
+
+  if ((Udp4 == NULL) || (RxRing == NULL) || (RxRingCount == 0) || (Tank == NULL) || (OutCtx == NULL) || (OutTimerEvent == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem(Tank, sizeof(*Tank));
+
+  // Greedy allocation: try large RAM tanks, fall back on failure.
+  Base = 0;
+  Pages = 0;
+  for (TryMiB = 1024u; TryMiB >= 128u; TryMiB -= 128u)
+  {
+    UINT64 Bytes = (UINT64)TryMiB * 1024ull * 1024ull;
+    Pages = (UINTN)(Bytes / 4096ull);
+    Status = gBS->AllocatePages(AllocateAnyPages, EfiBootServicesData, Pages, &Base);
+    if (!EFI_ERROR(Status))
+    {
+      break;
+    }
+    Base = 0;
+    Pages = 0;
+  }
+  if (Base == 0 || Pages == 0)
+  {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Tank->Base = (UINT8 *)(UINTN)Base;
+  Tank->AllocBase = Base;
+  Tank->AllocPages = Pages;
+  Tank->Capacity = (UINT64)Pages * 4096ull;
+  Tank->Head = 0;
+  Tank->Tail = 0;
+  Tank->CriticalOverflow = 0;
+
+  // Timer-driven Pump at high priority.
+  TimerEvent = NULL;
+  Status = gBS->CreateEvent(EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_NOTIFY, NetClonePumpTimerHandler, (VOID *)OutCtx, &TimerEvent);
+  if (EFI_ERROR(Status))
+  {
+    (VOID) gBS->FreePages(Base, Pages);
+    ZeroMem(Tank, sizeof(*Tank));
+    return Status;
+  }
+
+  ZeroMem(OutCtx, sizeof(*OutCtx));
+  OutCtx->Udp4 = Udp4;
+  OutCtx->RxRing = RxRing;
+  OutCtx->RxRingCount = RxRingCount;
+  OutCtx->Tank = Tank;
+  OutCtx->GapHint = FALSE;
+  OutCtx->HighestSeqSeen = 0;
+
+  // Now that context is ready, re-bind the event notify context.
+  // (CreateEvent stores the NotifyContext pointer; we pass OutCtx address which is stable).
+  // Start Pump: 100us periodic.
+  Status = gBS->SetTimer(TimerEvent, TimerPeriodic, 1000ull);
+  if (EFI_ERROR(Status))
+  {
+    gBS->CloseEvent(TimerEvent);
+    (VOID) gBS->FreePages(Tank->AllocBase, Tank->AllocPages);
+    ZeroMem(Tank, sizeof(*Tank));
+    ZeroMem(OutCtx, sizeof(*OutCtx));
+    return Status;
+  }
+
+  *OutTimerEvent = TimerEvent;
+  return EFI_SUCCESS;
+}
+
+typedef struct
+{
+  EFI_BLOCK_IO_PROTOCOL *BlockIo;
+  EFI_BLOCK_IO2_PROTOCOL *BlockIo2;
+  EFI_EVENT Event;
+  NETCLONE_DISKIO2_CONTEXT Ctx;
+  EFI_BLOCK_IO2_TOKEN Token;
+  BOOLEAN InFlight;
+  UINT64 InFlightBytes;
+  UINT64 InFlightStartBytes;
+} NETCLONE_ASYNC_DISK;
+
+STATIC EFI_STATUS NetCloneAsyncDiskInit(
+    OUT NETCLONE_ASYNC_DISK *D,
+    IN EFI_HANDLE DiskHandle,
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo)
+{
+  EFI_STATUS Status;
+
+  if ((D == NULL) || (DiskHandle == NULL) || (BlockIo == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem(D, sizeof(*D));
+  D->BlockIo = BlockIo;
+  D->BlockIo2 = NULL;
+  D->Event = NULL;
+
+  Status = gBS->HandleProtocol(DiskHandle, &gEfiBlockIo2ProtocolGuid, (VOID **)&D->BlockIo2);
+  if (EFI_ERROR(Status) || (D->BlockIo2 == NULL))
+  {
+    D->BlockIo2 = NULL;
+    return EFI_SUCCESS;
+  }
+
+  D->Ctx.Done = FALSE;
+  D->Ctx.Token = &D->Token;
+
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnDiskIo2Complete, (VOID *)&D->Ctx, &D->Event);
+  if (EFI_ERROR(Status))
+  {
+    D->BlockIo2 = NULL;
+    D->Event = NULL;
+    return EFI_SUCCESS;
+  }
+
+  ZeroMem(&D->Token, sizeof(D->Token));
+  D->Token.Event = D->Event;
+  D->Token.TransactionStatus = EFI_NOT_READY;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NetCloneAsyncDiskClose(IN OUT NETCLONE_ASYNC_DISK *D)
+{
+  if (D == NULL)
+  {
+    return;
+  }
+  if (D->Event != NULL)
+  {
+    gBS->CloseEvent(D->Event);
+    D->Event = NULL;
+  }
+  D->BlockIo2 = NULL;
+  D->InFlight = FALSE;
+  D->InFlightBytes = 0;
+  D->InFlightStartBytes = 0;
+}
+
+STATIC EFI_STATUS NetCloneAsyncDiskPollComplete(
+    IN OUT NETCLONE_ASYNC_DISK *D,
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT UINT64 *InOutCommittedBytes)
+{
+  EFI_STATUS Status;
+
+  if ((D == NULL) || (InOutCommittedBytes == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (!D->InFlight)
+  {
+    return EFI_SUCCESS;
+  }
+
+  if (Udp4 != NULL)
+  {
+    (VOID) Udp4->Poll(Udp4);
+  }
+
+  if (!D->Ctx.Done)
+  {
+    return EFI_NOT_READY;
+  }
+
+  Status = D->Token.TransactionStatus;
+  if (!EFI_ERROR(Status))
+  {
+    *InOutCommittedBytes += D->InFlightBytes;
+  }
+
+  D->InFlight = FALSE;
+  D->InFlightBytes = 0;
+  D->InFlightStartBytes = 0;
+  D->Ctx.Done = FALSE;
+  D->Token.TransactionStatus = EFI_NOT_READY;
+
+  return Status;
+}
+
+STATIC EFI_STATUS NetCloneAsyncDiskSubmit(
+    IN OUT NETCLONE_ASYNC_DISK *D,
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN UINT64 StartBytes,
+    IN VOID *Buffer,
+    IN UINTN BufferSize)
+{
+  EFI_STATUS Status;
+  UINTN BlockSize;
+  UINT64 Lba;
+
+  if ((D == NULL) || (D->BlockIo == NULL) || (Buffer == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  BlockSize = D->BlockIo->Media->BlockSize;
+  if ((BlockSize == 0) || ((BufferSize % BlockSize) != 0))
+  {
+    return EFI_BAD_BUFFER_SIZE;
+  }
+
+  if (D->BlockIo2 == NULL)
+  {
+    return EFI_UNSUPPORTED;
+  }
+  if (D->InFlight)
+  {
+    return EFI_NOT_READY;
+  }
+
+  Lba = StartBytes / (UINT64)BlockSize;
+  D->Ctx.Done = FALSE;
+  D->Token.TransactionStatus = EFI_NOT_READY;
+
+  Status = D->BlockIo2->WriteBlocksEx(D->BlockIo2, D->BlockIo->Media->MediaId, Lba, &D->Token, BufferSize, Buffer);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  D->InFlight = TRUE;
+  D->InFlightBytes = (UINT64)BufferSize;
+  D->InFlightStartBytes = StartBytes;
+  if (Udp4 != NULL)
+  {
+    (VOID) Udp4->Poll(Udp4);
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NetCloneStoreU32Be(OUT UINT8 *Dst, IN UINT32 V)
+{
+  Dst[0] = (UINT8)((V >> 24) & 0xFF);
+  Dst[1] = (UINT8)((V >> 16) & 0xFF);
+  Dst[2] = (UINT8)((V >> 8) & 0xFF);
+  Dst[3] = (UINT8)(V & 0xFF);
+}
+
+STATIC VOID NetCloneStoreU64Be(OUT UINT8 *Dst, IN UINT64 V)
+{
+  Dst[0] = (UINT8)((V >> 56) & 0xFF);
+  Dst[1] = (UINT8)((V >> 48) & 0xFF);
+  Dst[2] = (UINT8)((V >> 40) & 0xFF);
+  Dst[3] = (UINT8)((V >> 32) & 0xFF);
+  Dst[4] = (UINT8)((V >> 24) & 0xFF);
+  Dst[5] = (UINT8)((V >> 16) & 0xFF);
+  Dst[6] = (UINT8)((V >> 8) & 0xFF);
+  Dst[7] = (UINT8)(V & 0xFF);
+}
+
+STATIC UINT64 NetCloneGetTimeUs(VOID)
+{
+  // High-resolution monotonic timer.
+  // We avoid TimerLib (not always available for UEFI_APPLICATION) and avoid RuntimeServices GetTime()
+  // (often 1-second granularity) by calibrating TSC ticks/us using Stall().
+  STATIC UINT64 TscTicksPerUs = 0;
+
+  if (TscTicksPerUs == 0)
+  {
+    UINT64 T0;
+    UINT64 T1;
+    UINT64 Delta;
+
+    // Calibrate over 100ms.
+    T0 = AsmReadTsc();
+    gBS->Stall(100000);
+    T1 = AsmReadTsc();
+    Delta = (T1 >= T0) ? (T1 - T0) : 0;
+
+    TscTicksPerUs = Delta / 100000ull;
+    if (TscTicksPerUs == 0)
+    {
+      TscTicksPerUs = 1;
+    }
+  }
+
+  return AsmReadTsc() / TscTicksPerUs;
+}
+
+STATIC VOID NetCloneConnectAllBlockIo(VOID)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  UINTN Index;
+
+  Handles = NULL;
+  HandleCount = 0;
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status) || Handles == NULL)
+  {
+    return;
+  }
+  for (Index = 0; Index < HandleCount; Index++)
+  {
+    (VOID) gBS->ConnectController(Handles[Index], NULL, NULL, TRUE);
+  }
+  FreePool(Handles);
+}
+
+STATIC VOID NetCloneTryLoadFileSystemDriver(IN EFI_HANDLE ImageHandle)
+{
+  EFI_STATUS Status;
+  EFI_LOADED_IMAGE_PROTOCOL *Loaded;
+  EFI_DEVICE_PATH_PROTOCOL *Dp;
+  EFI_HANDLE DriverImage;
+  UINTN ExitDataSize;
+  CHAR16 *ExitData;
+
+  Loaded = NULL;
+  Status = gBS->HandleProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded);
+  if (EFI_ERROR(Status) || Loaded == NULL)
+  {
+    return;
+  }
+
+  Dp = FileDevicePath(Loaded->DeviceHandle, NETCLONE_FS_DRIVER_PATH);
+  if (Dp == NULL)
+  {
+    return;
+  }
+
+  DriverImage = NULL;
+  ExitDataSize = 0;
+  ExitData = NULL;
+
+  Status = gBS->LoadImage(FALSE, ImageHandle, Dp, NULL, 0, &DriverImage);
+  FreePool(Dp);
+  if (EFI_ERROR(Status))
+  {
+    // Not present is common; remain silent.
+    return;
+  }
+
+  Status = gBS->StartImage(DriverImage, &ExitDataSize, &ExitData);
+  if (EFI_ERROR(Status))
+  {
+    Print(L"FS driver start failed: %r\n", Status);
+  }
+  else
+  {
+    Print(L"FS driver loaded: %s\n", NETCLONE_FS_DRIVER_PATH);
+    // After loading a filesystem driver, reconnect block devices so it can bind.
+    NetCloneConnectAllBlockIo();
+  }
+
+  if (ExitData != NULL)
+  {
+    FreePool(ExitData);
+  }
+}
+
+// STATIC EFI_STATUS NetCloneUdp4SendPacket(
+//     IN EFI_UDP4_PROTOCOL *Udp4,
+//     IN EFI_EVENT TxEvent,
+//     IN OUT NETCLONE_TX_CONTEXT *TxCtx,
+//     IN OUT UINT64 *InOutSeq,
+//     IN CONST VOID *Payload,
+//     IN UINT32 PayloadSize)
+// {
+//   EFI_STATUS Status;
+//   EFI_UDP4_COMPLETION_TOKEN TxToken;
+//   EFI_UDP4_TRANSMIT_DATA *TxData;
+//   UINT8 Header[NETCLONE_HEADER_SIZE];
+//   UINTN PacketSize;
+//   EFI_UDP4_SESSION_DATA SessionData;
+
+//   // Header-only markers encode an out-of-range payload size in the header.
+//   BOOLEAN IsMagic = (PayloadSize > NETCLONE_MAX_PAYLOAD);
+
+//   if ((Udp4 == NULL) || (TxEvent == NULL) || (TxCtx == NULL) || (InOutSeq == NULL))
+//   {
+//     return EFI_INVALID_PARAMETER;
+//   }
+
+//   // Compute actual transmit size.
+//   // If this is a marker packet, we transmit header-only (12 bytes) and encode the marker value in the header size field.
+//   if (IsMagic)
+//   {
+//     PacketSize = NETCLONE_HEADER_SIZE;
+//   }
+//   else
+//   {
+//     PacketSize = NETCLONE_HEADER_SIZE + (UINTN)PayloadSize;
+//   }
+
+//   // Build header on stack.
+//   NetCloneStoreU64Be(Header, *InOutSeq);
+//   NetCloneStoreU32Be(Header + 8, PayloadSize);
+
+//   // Use a stack TX data buffer sized for up to 2 fragments.
+//   // NOTE: EFI_UDP4_TRANSMIT_DATA is defined with FragmentTable[1] (variable length),
+//   // so we must reserve extra bytes if we want FragmentCount=2.
+//   UINT8 TxDataRaw[sizeof(EFI_UDP4_TRANSMIT_DATA) + sizeof(EFI_UDP4_FRAGMENT_DATA)];
+//   ZeroMem(TxDataRaw, sizeof(TxDataRaw));
+//   TxData = (EFI_UDP4_TRANSMIT_DATA *)TxDataRaw;
+
+//   ZeroMem(&SessionData, sizeof(SessionData));
+//   SessionData.SourcePort = 0;
+//   SessionData.DestinationPort = NETCLONE_UDP_PORT;
+//   CopyMem(&SessionData.DestinationAddress, &mMulticastIp, sizeof(EFI_IPv4_ADDRESS));
+
+//   TxData->UdpSessionData = &SessionData;
+//   TxData->DataLength = (UINT32)PacketSize;
+//   TxData->FragmentCount = 1;
+//   TxData->FragmentTable[0].FragmentBuffer = Header;
+//   TxData->FragmentTable[0].FragmentLength = NETCLONE_HEADER_SIZE;
+//   if (!IsMagic && (PayloadSize != 0) && (Payload != NULL))
+//   {
+//     TxData->FragmentCount = 2;
+//     TxData->FragmentTable[1].FragmentBuffer = (VOID *)Payload;
+//     TxData->FragmentTable[1].FragmentLength = PayloadSize;
+//   }
+
+//   ZeroMem(&TxToken, sizeof(TxToken));
+//   ZeroMem(TxCtx, sizeof(*TxCtx));
+//   TxToken.Event = TxEvent;
+//   TxToken.Packet.TxData = TxData;
+//   TxCtx->Done = FALSE;
+//   TxCtx->Token = &TxToken;
+
+//   TxToken.Status = EFI_NOT_READY;
+
+//   Status = Udp4->Transmit(Udp4, &TxToken);
+//   if (EFI_ERROR(Status))
+//   {
+//     return Status;
+//   }
+
+//   // Many UEFI UDP4 implementations require Poll() to make forward progress, but a fixed 1ms stall
+//   // here artificially limits throughput. Use a short stall to reduce latency while still yielding.
+//   while (!TxCtx->Done)
+//   {
+//     (VOID) Udp4->Poll(Udp4);
+//     // gBS->Stall(10);
+//     CpuPause();
+//     if (TxToken.Status != EFI_NOT_READY)
+//     {
+//       break;
+//     }
+//   }
+
+//   Status = TxToken.Status;
+//   if (!EFI_ERROR(Status))
+//   {
+//     if (gServerStats != NULL && gServerStats->McastSending && !IsMagic)
+//     {
+//       gServerStats->McastPacketsSent++;
+//       gServerStats->McastBytesSent += (UINT64)PayloadSize;
+//     }
+//     (*InOutSeq)++;
+//   }
+//   return Status;
+// }
+
+// החלף את הפונקציה הקיימת בקוד הזה:
+STATIC EFI_STATUS NetCloneUdp4SendPacket(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN EFI_EVENT TxEvent,
+    IN OUT NETCLONE_TX_CONTEXT *TxCtx,
+    IN OUT UINT64 *InOutSeq,
+    IN CONST VOID *Payload,
+    IN UINT32 PayloadSize)
+{
+  EFI_STATUS Status;
+  EFI_UDP4_COMPLETION_TOKEN TxToken;
+  EFI_UDP4_TRANSMIT_DATA *TxData;
+  UINT8 Header[NETCLONE_HEADER_SIZE];
+  UINTN PacketSize;
+  EFI_UDP4_SESSION_DATA SessionData;
+
+  BOOLEAN IsMagic = (PayloadSize == NETCLONE_CALIB_MAGIC_SIZE) || (PayloadSize == NETCLONE_BENCH_MAGIC_SIZE);
+
+  if ((Udp4 == NULL) || (TxEvent == NULL) || (TxCtx == NULL) || (InOutSeq == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (IsMagic)
+    PacketSize = NETCLONE_HEADER_SIZE;
+  else
+    PacketSize = NETCLONE_HEADER_SIZE + (UINTN)PayloadSize;
+
+  NetCloneStoreU64Be(Header, *InOutSeq);
+  NetCloneStoreU32Be(Header + 8, PayloadSize);
+
+  UINT8 TxDataRaw[sizeof(EFI_UDP4_TRANSMIT_DATA) + sizeof(EFI_UDP4_FRAGMENT_DATA)];
+  ZeroMem(TxDataRaw, sizeof(TxDataRaw));
+  TxData = (EFI_UDP4_TRANSMIT_DATA *)TxDataRaw;
+
+  ZeroMem(&SessionData, sizeof(SessionData));
+  SessionData.SourcePort = 0;
+  SessionData.DestinationPort = NETCLONE_UDP_PORT;
+  CopyMem(&SessionData.DestinationAddress, &mMulticastIp, sizeof(EFI_IPv4_ADDRESS));
+
+  TxData->UdpSessionData = &SessionData;
+  TxData->DataLength = (UINT32)PacketSize;
+  TxData->FragmentCount = 1;
+  TxData->FragmentTable[0].FragmentBuffer = Header;
+  TxData->FragmentTable[0].FragmentLength = NETCLONE_HEADER_SIZE;
+  if (!IsMagic && (PayloadSize != 0) && (Payload != NULL))
+  {
+    TxData->FragmentCount = 2;
+    TxData->FragmentTable[1].FragmentBuffer = (VOID *)Payload;
+    TxData->FragmentTable[1].FragmentLength = PayloadSize;
+  }
+
+  ZeroMem(&TxToken, sizeof(TxToken));
+  ZeroMem(TxCtx, sizeof(*TxCtx));
+  TxToken.Event = TxEvent;
+  TxToken.Packet.TxData = TxData;
+  TxCtx->Done = FALSE;
+  TxCtx->Token = &TxToken;
+  TxToken.Status = EFI_NOT_READY;
+
+  Status = Udp4->Transmit(Udp4, &TxToken);
+  if (EFI_ERROR(Status))
+    return Status;
+
+  // --- תיקון קריטי: הסרת Stall(10) ---
+  // במקום לחכות, אנחנו עושים Poll אגרסיבי כדי לשחרר את הפאקט מיד
+  {
+    UINTN Spin = 0;
+    while (!TxCtx->Done)
+    {
+      Udp4->Poll(Udp4);
+      if (TxToken.Status != EFI_NOT_READY)
+        break;
+
+      // Keep CPU from being a pure busy-spin. Still very fast, but more responsive.
+      Spin++;
+      if ((Spin & 0xFFu) == 0)
+      {
+        gBS->Stall(1);
+      }
+    }
+  }
+  // -------------------------------------
+
+  Status = TxToken.Status;
+  if (!EFI_ERROR(Status))
+  {
+    if (gServerStats != NULL && gServerStats->McastSending && !IsMagic)
+    {
+      gServerStats->McastPacketsSent++;
+      gServerStats->McastBytesSent += (UINT64)PayloadSize;
+    }
+    (*InOutSeq)++;
+  }
+  return Status;
+}
+// החלף את הפונקציה הקיימת בקוד המשודרג הזה:
+STATIC EFI_STATUS NetCloneSendImageFileMulticast(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
+    IN EFI_FILE_PROTOCOL *Root,
+    IN CONST CHAR16 *Path,
+    IN UINTN StallMicros,
+    IN UINTN BurstSize,
+    IN OUT NETCLONE_SERVER_STATS *Stats)
+{
+  EFI_STATUS Status;
+  NETCLONE_MP_READER Mp;
+  NETCLONE_SPARSE_HEADER Hdr;
+  BOOLEAN IsSparse;
+  EFI_EVENT TxEvent;
+  NETCLONE_TX_CONTEXT TxCtx;
+  UINT64 Seq;
+
+  // --- שינוי: באפר ענק לקריאה (1MB) ---
+  NETCLONE_BUFFER MegaBuf;
+  NETCLONE_BUFFER ZeroBuf; // לפאקטים ריקים
+
+  UINT64 SentBytes;
+  UINT64 ReportAt;
+  NETCLONE_RETX_CACHE Retx;
+  BOOLEAN MarkedSending;
+
+  // Adaptive pacing (prevents NACK storms when delay/burst are too aggressive).
+  UINTN BaseDelayUs;
+  UINTN BaseBurst;
+  UINTN EffDelayUs;
+  UINTN EffBurst;
+  UINT64 LastNackRx;
+  UINT64 LastNackMiss;
+  UINT64 LastNackRetxFail;
+  UINTN StableWindows;
+  UINT64 PktCounter;
+
+  if ((Udp4 == NULL) || (Root == NULL) || (Path == NULL))
+    return EFI_INVALID_PARAMETER;
+
+  ZeroMem(&Retx, sizeof(Retx));
+  Status = NetCloneRetxCacheInit(&Retx); // (טיפול בשגיאות כרגיל...)
+  if (EFI_ERROR(Status))
+    ZeroMem(&Retx, sizeof(Retx));
+
+  ZeroMem(&Mp, sizeof(Mp));
+  Status = NetCloneMpReaderInit(&Mp, Root, Path);
+  if (EFI_ERROR(Status))
+  {
+    Print(L"Open failed: %r\n", Status);
+    return Status;
+  }
+
+  // בדיקת Sparse Header (כמו בקוד המקורי)...
+  ZeroMem(&Hdr, sizeof(Hdr));
+  {
+    UINTN ReadSize = sizeof(Hdr);
+    Status = NetCloneMpReaderRead(&Mp, &ReadSize, &Hdr);
+    if (EFI_ERROR(Status))
+    {
+      NetCloneMpReaderClose(&Mp);
+      return Status;
+    }
+    IsSparse = (BOOLEAN)((ReadSize == sizeof(Hdr)) && NetCloneIsSparseMagic(Hdr.Magic));
+  }
+  if (!IsSparse)
+  {
+    Status = NetCloneMpReaderReset(&Mp); // Rewind
+    if (EFI_ERROR(Status))
+    {
+      NetCloneMpReaderClose(&Mp);
+      return Status;
+    }
+  }
+
+  TxEvent = NULL;
+  ZeroMem(&TxCtx, sizeof(TxCtx));
+  gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnTxComplete, (VOID *)&TxCtx, &TxEvent);
+
+  // --- הקצאת באפר ענק (1MB) ---
+  Status = NetCloneAllocAlignedPages(1024u * 1024u, 1, &MegaBuf); // 1MB Buffer
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  // באפר קטן לפאקטים של אפסים
+  Status = NetCloneAllocAlignedPages(NETCLONE_SEND_CHUNK_BYTES, 1, &ZeroBuf);
+  ZeroMem(ZeroBuf.Aligned, ZeroBuf.Size);
+
+  Seq = 0;
+  SentBytes = 0;
+  ReportAt = 256ull * 1024ull * 1024ull;
+
+  MarkedSending = FALSE;
+
+  // Start from a gentle, stable pacing baseline.
+  // User request: 5us delay, 4 packet burst.
+  BaseDelayUs = (StallMicros < 5u) ? 5u : StallMicros;
+  BaseBurst = (BurstSize < 4u) ? 4u : BurstSize;
+  EffDelayUs = BaseDelayUs;
+  EffBurst = BaseBurst;
+  // Hard safety clamps.
+  if (EffBurst < 4u)
+  {
+    EffBurst = 4u;
+  }
+  // Keep burst small; larger bursts quickly become "too aggressive" on real firmware.
+  if (EffBurst > 16u)
+  {
+    EffBurst = 16u;
+  }
+  if (EffDelayUs > 20000u)
+  {
+    EffDelayUs = 20000u;
+  }
+  LastNackRx = (Stats != NULL) ? Stats->NackRx : 0;
+  LastNackMiss = (Stats != NULL) ? Stats->NackCacheMiss : 0;
+  LastNackRetxFail = (Stats != NULL) ? Stats->NackRetxFail : 0;
+  StableWindows = 0;
+  PktCounter = 0;
+
+  if (Stats != NULL)
+  {
+    // Show the effective (clamped) values immediately; otherwise the dashboard may show the raw args.
+    Stats->McastLastDelayUs = (UINT32)EffDelayUs;
+    Stats->McastLastBurst = (UINT32)EffBurst;
+  }
+
+  if (Stats != NULL)
+  {
+    Stats->McastSends++;
+    Stats->McastSending = TRUE;
+    MarkedSending = TRUE;
+  }
+
+  if (!IsSparse)
+  {
+    // --- RAW MODE (BUFFERED) ---
+    for (;;)
+    {
+      // 1. קרא צ'אנק ענק מהדיסק (1MB)
+      UINTN LoadSize = MegaBuf.Size;
+      Status = NetCloneMpReaderRead(&Mp, &LoadSize, MegaBuf.Aligned);
+      if (EFI_ERROR(Status) || LoadSize == 0)
+        break;
+
+      // 2. חתוך לפאקטים קטנים ושלח מהזיכרון
+      UINT8 *Ptr = (UINT8 *)MegaBuf.Aligned;
+      UINTN Offset = 0;
+
+      while (Offset < LoadSize)
+      {
+        UINTN Rem = LoadSize - Offset;
+        UINTN This = (Rem > NETCLONE_SEND_CHUNK_BYTES) ? NETCLONE_SEND_CHUNK_BYTES : Rem;
+
+        // שליחה ישירה מהבאפר הענק (Zero Copy)
+        Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, Ptr + Offset, (UINT32)This);
+        if (EFI_ERROR(Status))
+          break;
+
+        NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
+        NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+        NetCloneServerMaybeRenderDashboard(Stats);
+
+        // Adaptive pacing window: adjust early (before a storm grows) based on NACK pressure.
+        PktCounter++;
+        if (Stats != NULL && (PktCounter % 256ull) == 0)
+        {
+          UINT64 NowNackRx = Stats->NackRx;
+          UINT64 NowNackMiss = Stats->NackCacheMiss;
+          UINT64 NowRetxFail = Stats->NackRetxFail;
+          UINT64 Dn = NowNackRx - LastNackRx;
+          UINT64 Dm = NowNackMiss - LastNackMiss;
+          UINT64 Df = NowRetxFail - LastNackRetxFail;
+          LastNackRx = NowNackRx;
+          LastNackMiss = NowNackMiss;
+          LastNackRetxFail = NowRetxFail;
+
+          if ((Dm != 0) || (Df != 0) || (Dn > 2u))
+          {
+            // Back off.
+            StableWindows = 0;
+            if ((Dn > 8u) || (Dm != 0) || (Df != 0))
+            {
+              // Storm: aggressive backoff.
+              if (EffBurst > 4u)
+              {
+                EffBurst = (EffBurst > 8u) ? (EffBurst >> 1) : 4u;
+              }
+              if (EffDelayUs < 20000u)
+              {
+                EffDelayUs += 20u;
+              }
+            }
+            else
+            {
+              // Moderate loss: gentle backoff.
+              if (EffBurst > 4u)
+              {
+                EffBurst -= 1u;
+              }
+              if (EffDelayUs < 20000u)
+              {
+                EffDelayUs += 5u;
+              }
+            }
+          }
+          else
+          {
+            // Stable: ramp up slowly.
+            StableWindows++;
+            if (StableWindows >= 4u)
+            {
+              if (EffDelayUs > BaseDelayUs)
+              {
+                EffDelayUs -= 1u;
+              }
+              if (EffBurst < 16u)
+              {
+                EffBurst += 1u;
+              }
+              StableWindows = 0;
+            }
+          }
+
+          // Keep in range.
+          if (EffBurst < 4u)
+          {
+            EffBurst = 4u;
+          }
+          if (EffBurst > 16u)
+          {
+            EffBurst = 16u;
+          }
+          if (EffDelayUs < BaseDelayUs)
+          {
+            EffDelayUs = BaseDelayUs;
+          }
+
+          Stats->McastLastDelayUs = (UINT32)EffDelayUs;
+          Stats->McastLastBurst = (UINT32)EffBurst;
+        }
+
+        // Periodic pause (but keep servicing NACKs during the pause).
+        if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
+        {
+          UINTN Pause = EffDelayUs;
+          while (Pause != 0)
+          {
+            NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+            (VOID) Udp4->Poll(Udp4);
+            {
+              UINTN Step = (Pause > 200u) ? 200u : Pause;
+              gBS->Stall(Step);
+              Pause -= Step;
+            }
+          }
+        }
+
+        SentBytes += This;
+        Offset += This;
+      }
+      if (EFI_ERROR(Status))
+        break;
+
+      if (SentBytes >= ReportAt)
+      {
+        if ((Stats == NULL) || Stats->Verbose)
+          Print(L"Sent %lu MiB\n", SentBytes >> 20);
+        ReportAt += 256ull << 20;
+      }
+    }
+  }
+  else
+  {
+    // --- SPARSE MODE (BUFFERED) ---
+    for (;;)
+    {
+      NETCLONE_SPARSE_REC Rec;
+      UINTN ReadSize = sizeof(Rec);
+      Status = NetCloneMpReaderRead(&Mp, &ReadSize, &Rec);
+      if (EFI_ERROR(Status) || ReadSize == 0 || Rec.Kind == 2 /*EOF*/)
+        break;
+
+      if (Rec.Kind == 0 /*ZERO*/)
+      {
+        // לוגיקה קיימת לאפסים (היא מהירה ממילא כי לא קוראים מהדיסק)
+        UINT64 Rem = Rec.Length;
+        while (Rem > 0)
+        {
+          UINT32 This = (Rem > ZeroBuf.Size) ? (UINT32)ZeroBuf.Size : (UINT32)Rem;
+          NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, ZeroBuf.Aligned, This);
+          NetCloneRetxCacheStore(&Retx, Seq - 1, ZeroBuf.Aligned, This);
+          NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+
+          PktCounter++;
+          if (Stats != NULL && (PktCounter % 256ull) == 0)
+          {
+            UINT64 NowNackRx = Stats->NackRx;
+            UINT64 NowNackMiss = Stats->NackCacheMiss;
+            UINT64 NowRetxFail = Stats->NackRetxFail;
+            UINT64 Dn = NowNackRx - LastNackRx;
+            UINT64 Dm = NowNackMiss - LastNackMiss;
+            UINT64 Df = NowRetxFail - LastNackRetxFail;
+            LastNackRx = NowNackRx;
+            LastNackMiss = NowNackMiss;
+            LastNackRetxFail = NowRetxFail;
+
+            if ((Dm != 0) || (Df != 0) || (Dn > 2u))
+            {
+              StableWindows = 0;
+              if ((Dn > 8u) || (Dm != 0) || (Df != 0))
+              {
+                if (EffBurst > 4u)
+                {
+                  EffBurst = (EffBurst > 8u) ? (EffBurst >> 1) : 4u;
+                }
+                if (EffDelayUs < 20000u)
+                {
+                  EffDelayUs += 20u;
+                }
+              }
+              else
+              {
+                if (EffBurst > 4u)
+                {
+                  EffBurst -= 1u;
+                }
+                if (EffDelayUs < 20000u)
+                {
+                  EffDelayUs += 5u;
+                }
+              }
+            }
+            else
+            {
+              StableWindows++;
+              if (StableWindows >= 4u)
+              {
+                if (EffDelayUs > BaseDelayUs)
+                {
+                  EffDelayUs -= 1u;
+                }
+                if (EffBurst < 16u)
+                {
+                  EffBurst += 1u;
+                }
+                StableWindows = 0;
+              }
+            }
+
+            if (EffBurst < 4u)
+            {
+              EffBurst = 4u;
+            }
+            if (EffBurst > 16u)
+            {
+              EffBurst = 16u;
+            }
+            if (EffDelayUs < BaseDelayUs)
+            {
+              EffDelayUs = BaseDelayUs;
+            }
+
+            Stats->McastLastDelayUs = (UINT32)EffDelayUs;
+            Stats->McastLastBurst = (UINT32)EffBurst;
+          }
+
+          if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
+          {
+            UINTN Pause = EffDelayUs;
+            while (Pause != 0)
+            {
+              NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+              (VOID) Udp4->Poll(Udp4);
+              {
+                UINTN Step = (Pause > 200u) ? 200u : Pause;
+                gBS->Stall(Step);
+                Pause -= Step;
+              }
+            }
+          }
+
+          SentBytes += This;
+          Rem -= This;
+        }
+      }
+      else if (Rec.Kind == 1 /*DATA*/)
+      {
+        // שיפור דרמטי: קריאת מידע בבלוקים של 1MB במקום 1460 בייט
+        UINT64 RecRem = Rec.Length;
+        while (RecRem > 0)
+        {
+          UINTN LoadRequest = MegaBuf.Size;
+          if (RecRem < (UINT64)LoadRequest)
+            LoadRequest = (UINTN)RecRem;
+
+          // קריאה מהדיסק לזיכרון (יעיל!)
+          Status = NetCloneMpReaderRead(&Mp, &LoadRequest, MegaBuf.Aligned);
+          if (EFI_ERROR(Status) || LoadRequest == 0)
+            break;
+
+          // שידור מהזיכרון
+          UINT8 *Ptr = (UINT8 *)MegaBuf.Aligned;
+          UINTN Offset = 0;
+          while (Offset < LoadRequest)
+          {
+            UINTN Rem = LoadRequest - Offset;
+            UINTN This = (Rem > NETCLONE_SEND_CHUNK_BYTES) ? NETCLONE_SEND_CHUNK_BYTES : Rem;
+
+            Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, Ptr + Offset, (UINT32)This);
+            if (EFI_ERROR(Status))
+              break;
+
+            NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
+            NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+
+            PktCounter++;
+            if (Stats != NULL && (PktCounter % 256ull) == 0)
+            {
+              UINT64 NowNackRx = Stats->NackRx;
+              UINT64 NowNackMiss = Stats->NackCacheMiss;
+              UINT64 NowRetxFail = Stats->NackRetxFail;
+              UINT64 Dn = NowNackRx - LastNackRx;
+              UINT64 Dm = NowNackMiss - LastNackMiss;
+              UINT64 Df = NowRetxFail - LastNackRetxFail;
+              LastNackRx = NowNackRx;
+              LastNackMiss = NowNackMiss;
+              LastNackRetxFail = NowRetxFail;
+
+              if ((Dm != 0) || (Df != 0) || (Dn > 2u))
+              {
+                StableWindows = 0;
+                if ((Dn > 8u) || (Dm != 0) || (Df != 0))
+                {
+                  if (EffBurst > 4u)
+                  {
+                    EffBurst = (EffBurst > 8u) ? (EffBurst >> 1) : 4u;
+                  }
+                  if (EffDelayUs < 20000u)
+                  {
+                    EffDelayUs += 20u;
+                  }
+                }
+                else
+                {
+                  if (EffBurst > 4u)
+                  {
+                    EffBurst -= 1u;
+                  }
+                  if (EffDelayUs < 20000u)
+                  {
+                    EffDelayUs += 5u;
+                  }
+                }
+              }
+              else
+              {
+                StableWindows++;
+                if (StableWindows >= 4u)
+                {
+                  if (EffDelayUs > BaseDelayUs)
+                  {
+                    EffDelayUs -= 1u;
+                  }
+                  if (EffBurst < 16u)
+                  {
+                    EffBurst += 1u;
+                  }
+                  StableWindows = 0;
+                }
+              }
+
+              if (EffBurst < 4u)
+              {
+                EffBurst = 4u;
+              }
+              if (EffBurst > 16u)
+              {
+                EffBurst = 16u;
+              }
+              if (EffDelayUs < BaseDelayUs)
+              {
+                EffDelayUs = BaseDelayUs;
+              }
+
+              Stats->McastLastDelayUs = (UINT32)EffDelayUs;
+              Stats->McastLastBurst = (UINT32)EffBurst;
+            }
+
+            if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
+            {
+              UINTN Pause = EffDelayUs;
+              while (Pause != 0)
+              {
+                NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+                (VOID) Udp4->Poll(Udp4);
+                {
+                  UINTN Step = (Pause > 200u) ? 200u : Pause;
+                  gBS->Stall(Step);
+                  Pause -= Step;
+                }
+              }
+            }
+
+            SentBytes += This;
+            Offset += This;
+          }
+          if (EFI_ERROR(Status))
+            break;
+          RecRem -= LoadRequest;
+        }
+      }
+    }
+  }
+
+  // Settle & Cleanup
+  NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, NULL, 0); // Flush
+  NetCloneRetxCacheStore(&Retx, Seq - 1u, NULL, 0);
+  NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats); // Final Ack Check
+
+  if ((Stats == NULL) || Stats->Verbose)
+    Print(L"Done. Total: %lu MiB\n", SentBytes >> 20);
+
+  NetCloneFreeBuffer(&MegaBuf);
+  NetCloneFreeBuffer(&ZeroBuf);
+  gBS->CloseEvent(TxEvent);
+  NetCloneMpReaderClose(&Mp);
+  NetCloneRetxCacheFree(&Retx);
+
+  if (MarkedSending)
+  {
+    Stats->McastSending = FALSE;
+    Stats->McastLastStatus = Status;
+  }
+  return Status;
+}
+// STATIC EFI_STATUS NetCloneSendImageFileMulticast(
+//   IN EFI_UDP4_PROTOCOL   *Udp4,
+//   IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
+//   IN EFI_FILE_PROTOCOL   *Root,
+//   IN CONST CHAR16        *Path,
+//   IN UINTN               StallMicros,
+//   IN UINTN               BurstSize,
+//   IN OUT NETCLONE_SERVER_STATS *Stats
+//   )
+// {
+//   EFI_STATUS Status;
+//   NETCLONE_MP_READER Mp;
+//   NETCLONE_SPARSE_HEADER Hdr;
+//   BOOLEAN IsSparse;
+//   EFI_EVENT TxEvent;
+//   NETCLONE_TX_CONTEXT TxCtx;
+//   UINT64 Seq;
+//   NETCLONE_BUFFER Buf;
+//   NETCLONE_BUFFER ZeroBuf;
+//   UINT64 SentBytes;
+//   UINT64 ReportAt;
+//   UINT32 ImgBlockSize;
+//   NETCLONE_RETX_CACHE Retx;
+//   BOOLEAN MarkedSending;
+
+//   // Adaptive pacing (keeps stability at very low delays like 25us/15us)
+//   UINTN BaseDelayUs;
+//   UINTN BaseBurst;
+//   UINTN BaseWritePauseUs;
+//   UINT64 BaseSyncThreshold;
+
+//   UINTN EffDelayUs;
+//   UINTN EffBurst;
+//   UINTN EffWritePauseUs;
+//   UINT64 EffSyncThreshold;
+
+//   UINT64 LastNackRx;
+//   UINT64 LastNackMiss;
+//   UINT64 LastNackHit;
+//   UINTN StableWindows;
+//   UINT64 AdaptivePktCounter;
+
+//   // משתנים למנגנון הסנכרון (Sync Pause)
+//   // UINT64 PacketsSinceLastSync = 0;
+//   // // אנו עוצרים קצת לפני שהבאפר של הקליינט (4MB) מתמלא.
+//   // // מחשבים לפי גודל הפאקט הנוכחי כדי להימנע מעצירות מיותרות כאשר משנים NETCLONE_SEND_CHUNK_BYTES.
+//   UINT64 ApproxPacketsInClientBuf = (4ull * 1024ull * 1024ull) / (UINT64)NETCLONE_SEND_CHUNK_BYTES;
+//   UINT64 SyncThreshold = (ApproxPacketsInClientBuf * 40ull) / 100ull;
+
+//   MarkedSending = FALSE;
+//   UINTN  WritePauseMicros = 150000; // 50ms עצירה לכתיבה
+
+//   BaseDelayUs = StallMicros;
+//   BaseBurst = (BurstSize == 0) ? 1u : BurstSize;
+//   BaseWritePauseUs = WritePauseMicros;
+//   BaseSyncThreshold = SyncThreshold;
+
+//   EffDelayUs = BaseDelayUs;
+//   EffBurst = BaseBurst;
+//   EffWritePauseUs = BaseWritePauseUs;
+//   EffSyncThreshold = BaseSyncThreshold;
+
+//   LastNackRx = (Stats != NULL) ? Stats->NackRx : 0;
+//   LastNackMiss = (Stats != NULL) ? Stats->NackCacheMiss : 0;
+//   LastNackHit = (Stats != NULL) ? Stats->NackCacheHit : 0;
+//   StableWindows = 0;
+//   AdaptivePktCounter = 0;
+
+//   if ((Udp4 == NULL) || (Root == NULL) || (Path == NULL)) {
+//     return EFI_INVALID_PARAMETER;
+//   }
+
+//   ZeroMem(&Retx, sizeof(Retx));
+//   Status = NetCloneRetxCacheInit(&Retx);
+//   if (EFI_ERROR(Status))
+//   {
+//     // Best-effort: continue without retransmit cache.
+//     ZeroMem(&Retx, sizeof(Retx));
+//     Status = EFI_SUCCESS;
+//   }
+
+//   ZeroMem(&Mp, sizeof(Mp));
+//   Status = NetCloneMpReaderInit(&Mp, Root, Path);
+//   if (EFI_ERROR(Status)) {
+//     Print(L"Open image (multipart) failed: %r\n", Status);
+//     return Status;
+//   }
+
+//   ZeroMem(&Hdr, sizeof(Hdr));
+//   {
+//     UINTN ReadSize = sizeof(Hdr);
+//     Status = NetCloneMpReaderRead(&Mp, &ReadSize, &Hdr);
+//     if (EFI_ERROR(Status)) {
+//       NetCloneMpReaderClose(&Mp);
+//       return Status;
+//     }
+//     IsSparse = (BOOLEAN)((ReadSize == sizeof(Hdr)) && NetCloneIsSparseMagic(Hdr.Magic) && (Hdr.Version == NETCLONE_SPARSE_VERSION));
+//   }
+//   if (!IsSparse) {
+//     Status = NetCloneMpReaderReset(&Mp);
+//     if (EFI_ERROR(Status)) {
+//       NetCloneMpReaderClose(&Mp);
+//       return Status;
+//     }
+//   }
+
+//   ImgBlockSize = IsSparse ? Hdr.BlockSize : 512u;
+
+//   TxEvent = NULL;
+//   ZeroMem(&TxCtx, sizeof(TxCtx));
+//   Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnTxComplete, (VOID *)&TxCtx, &TxEvent);
+//   if (EFI_ERROR(Status)) {
+//     NetCloneMpReaderClose(&Mp);
+//     return Status;
+//   }
+
+//   Seq = 0;
+//   SentBytes = 0;
+//   ReportAt = 256ull * 1024ull * 1024ull;
+
+//   Status = NetCloneAllocAlignedPages(NETCLONE_SEND_CHUNK_BYTES, 1, &Buf);
+//   if (EFI_ERROR(Status)) {
+//     gBS->CloseEvent(TxEvent);
+//     NetCloneMpReaderClose(&Mp);
+//     return Status;
+//   }
+//   Status = NetCloneAllocAlignedPages(NETCLONE_SEND_CHUNK_BYTES, 1, &ZeroBuf);
+//   if (EFI_ERROR(Status)) {
+//     NetCloneFreeBuffer(&Buf);
+//     gBS->CloseEvent(TxEvent);
+//     NetCloneMpReaderClose(&Mp);
+//     return Status;
+//   }
+//   ZeroMem(ZeroBuf.Aligned, ZeroBuf.Size);
+
+//   if (Stats != NULL)
+//   {
+//     Stats->McastSends++;
+//     Stats->McastSending = TRUE;
+//     Stats->McastLastDelayUs = (UINT32)StallMicros;
+//     Stats->McastLastBurst = (UINT32)BurstSize;
+//     Stats->McastLastStatus = EFI_NOT_READY;
+//     MarkedSending = TRUE;
+//   }
+
+//   if ((Stats == NULL) || Stats->Verbose)
+//   {
+//     Print(L"\nSending image via multicast %d.%d.%d.%d:%u\n", mMulticastIp.Addr[0], mMulticastIp.Addr[1], mMulticastIp.Addr[2], mMulticastIp.Addr[3], (UINT32)NETCLONE_UDP_PORT);
+//     Print(L"Source: %s\n", Path);
+//     Print(L"Format: %s\n", IsSparse ? L"sparse" : L"raw");
+//   }
+
+//   if (!IsSparse) {
+//     // --- RAW MODE SEND LOOP ---
+//     for (;;) {
+//       UINTN ReadSize = NETCLONE_SEND_CHUNK_BYTES;
+//       Status = NetCloneMpReaderRead(&Mp, &ReadSize, Buf.Aligned);
+//       if (EFI_ERROR(Status) || ReadSize == 0) break;
+
+//       Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, Buf.Aligned, (UINT32)ReadSize);
+//       if (EFI_ERROR(Status)) break;
+
+//       NetCloneRetxCacheStore(&Retx, Seq - 1u, Buf.Aligned, (UINT32)ReadSize);
+//       NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+//       NetCloneServerMaybeRenderDashboard(Stats);
+
+//       // Adaptive pacing: adjust based on recent NACK activity.
+//       AdaptivePktCounter++;
+//       if ((Stats != NULL) && ((AdaptivePktCounter & 0x1FFu) == 0)) // every 512 packets
+//       {
+//         UINT64 CurRx = Stats->NackRx;
+//         UINT64 CurMiss = Stats->NackCacheMiss;
+//         UINT64 CurHit = Stats->NackCacheHit;
+//         UINT64 dRx = CurRx - LastNackRx;
+//         UINT64 dMiss = CurMiss - LastNackMiss;
+//         UINT64 dHit = CurHit - LastNackHit;
+
+//         LastNackRx = CurRx;
+//         LastNackMiss = CurMiss;
+//         LastNackHit = CurHit;
+
+//         if ((dMiss != 0) || (dRx > 32) || (dHit > 64))
+//         {
+//           // Too much repair activity -> slow down a bit.
+//           if (EffDelayUs < 500u) EffDelayUs += 5u;
+//           if (EffWritePauseUs < 200000u) EffWritePauseUs += 5000u;
+//           if (EffSyncThreshold > 800u) EffSyncThreshold -= 100u;
+//           EffBurst = 1u;
+//           StableWindows = 0;
+//         }
+//         else
+//         {
+//           // Stable window -> return to baseline (fast). When far from baseline, step down quickly.
+//           StableWindows++;
+//           if (StableWindows >= 2)
+//           {
+//             if (EffDelayUs > BaseDelayUs)
+//             {
+//               UINTN Diff = EffDelayUs - BaseDelayUs;
+//               UINTN Step = (Diff > 100u) ? 20u : (Diff > 40u) ? 10u : (Diff > 10u) ? 5u : 2u;
+//               if (EffDelayUs > (BaseDelayUs + Step)) EffDelayUs -= Step;
+//               else EffDelayUs = BaseDelayUs;
+//             }
+//             if (EffWritePauseUs > BaseWritePauseUs)
+//             {
+//               UINTN Step = (EffWritePauseUs - BaseWritePauseUs > 60000u) ? 5000u : 2000u;
+//               if (EffWritePauseUs > (BaseWritePauseUs + Step)) EffWritePauseUs -= Step;
+//               else EffWritePauseUs = BaseWritePauseUs;
+//             }
+//             if (EffSyncThreshold < BaseSyncThreshold)
+//             {
+//               UINT64 Step = 200u;
+//               if ((BaseSyncThreshold - EffSyncThreshold) < Step) EffSyncThreshold = BaseSyncThreshold;
+//               else EffSyncThreshold += Step;
+//             }
+//             if (EffBurst < BaseBurst) EffBurst++;
+//             StableWindows = 0;
+//           }
+//         }
+
+//         if (Stats != NULL)
+//         {
+//           Stats->McastLastDelayUs = (UINT32)EffDelayUs;
+//           Stats->McastLastBurst = (UINT32)EffBurst;
+//         }
+//       }
+
+//       // 1. השהיה רגילה (לפי הכיול)
+//         if ((Seq % EffBurst) == 0) {
+//           gBS->Stall(EffDelayUs);
+//       }
+
+//         NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+//         NetCloneServerMaybeRenderDashboard(Stats);
+
+//       // 2. הפסקת נשימה לכתיבה (Sync Pause)
+//       // PacketsSinceLastSync++;
+//       //   if (PacketsSinceLastSync >= EffSyncThreshold) {
+//       //     gBS->Stall(EffWritePauseUs); // תן לקליינט לכתוב לדיסק
+//       //     PacketsSinceLastSync = 0;
+//       // }
+
+//         NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+//         NetCloneServerMaybeRenderDashboard(Stats);
+
+//       SentBytes += ReadSize;
+//       if (SentBytes >= ReportAt) {
+//         if ((Stats == NULL) || Stats->Verbose)
+//         {
+//           Print(L"Sent %lu MiB\n", SentBytes / (1024ull * 1024ull));
+//         }
+//         ReportAt += 256ull * 1024ull * 1024ull;
+//       }
+//     }
+//   } else {
+//     // --- SPARSE MODE SEND LOOP ---
+//     for (;;) {
+//       NETCLONE_SPARSE_REC Rec;
+//       UINTN ReadSize = sizeof(Rec);
+//       Status = NetCloneMpReaderRead(&Mp, &ReadSize, &Rec);
+//       if (EFI_ERROR(Status) || ReadSize == 0 || Rec.Kind == NETCLONE_REC_EOF) break;
+
+//       if (Rec.Kind == NETCLONE_REC_ZERO) {
+//         UINT64 Remaining = Rec.Length;
+//         while (Remaining != 0) {
+//           UINT32 This = (Remaining > (UINT64)ZeroBuf.Size) ? (UINT32)ZeroBuf.Size : (UINT32)Remaining;
+//           Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, ZeroBuf.Aligned, This);
+//           if (EFI_ERROR(Status)) break;
+
+//           NetCloneRetxCacheStore(&Retx, Seq - 1u, ZeroBuf.Aligned, This);
+//           NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+//           NetCloneServerMaybeRenderDashboard(Stats);
+
+//           // AdaptivePktCounter++;
+//           // if ((Stats != NULL) && ((AdaptivePktCounter & 0x1FFu) == 0))
+//           // {
+//           //   UINT64 CurRx = Stats->NackRx;
+//           //   UINT64 CurMiss = Stats->NackCacheMiss;
+//           //   UINT64 CurHit = Stats->NackCacheHit;
+//           //   UINT64 dRx = CurRx - LastNackRx;
+//           //   UINT64 dMiss = CurMiss - LastNackMiss;
+//           //   UINT64 dHit = CurHit - LastNackHit;
+
+//           //   LastNackRx = CurRx;
+//           //   LastNackMiss = CurMiss;
+//           //   LastNackHit = CurHit;
+
+//           //   if ((dMiss != 0) || (dRx > 32) || (dHit > 64))
+//           //   {
+//           //     if (EffDelayUs < 500u) EffDelayUs += 5u;
+//           //     if (EffWritePauseUs < 200000u) EffWritePauseUs += 5000u;
+//           //     if (EffSyncThreshold > 800u) EffSyncThreshold -= 100u;
+//           //     EffBurst = 1u;
+//           //     StableWindows = 0;
+//           //   }
+//           //   else
+//           //   {
+//           //     StableWindows++;
+//           //     if (StableWindows >= 2)
+//           //     {
+//           //       if (EffDelayUs > BaseDelayUs)
+//           //       {
+//           //         UINTN Diff = EffDelayUs - BaseDelayUs;
+//           //         UINTN Step = (Diff > 100u) ? 20u : (Diff > 40u) ? 10u : (Diff > 10u) ? 5u : 2u;
+//           //         if (EffDelayUs > (BaseDelayUs + Step)) EffDelayUs -= Step;
+//           //         else EffDelayUs = BaseDelayUs;
+//           //       }
+//           //       if (EffWritePauseUs > BaseWritePauseUs)
+//           //       {
+//           //         UINTN Step = (EffWritePauseUs - BaseWritePauseUs > 60000u) ? 5000u : 2000u;
+//           //         if (EffWritePauseUs > (BaseWritePauseUs + Step)) EffWritePauseUs -= Step;
+//           //         else EffWritePauseUs = BaseWritePauseUs;
+//           //       }
+//           //       if (EffSyncThreshold < BaseSyncThreshold)
+//           //       {
+//           //         UINT64 Step = 200u;
+//           //         if ((BaseSyncThreshold - EffSyncThreshold) < Step) EffSyncThreshold = BaseSyncThreshold;
+//           //         else EffSyncThreshold += Step;
+//           //       }
+//           //       if (EffBurst < BaseBurst) EffBurst++;
+//           //       StableWindows = 0;
+//           //     }
+//           //   }
+
+//           //   if (Stats != NULL)
+//           //   {
+//           //     Stats->McastLastDelayUs = (UINT32)EffDelayUs;
+//           //     Stats->McastLastBurst = (UINT32)EffBurst;
+//           //   }
+//           // }
+
+//           // if ((Seq % EffBurst) == 0) gBS->Stall(EffDelayUs);
+//           if (EffDelayUs > 0 && EffBurst > 0) {
+//               if ((Seq % EffBurst) == 0) gBS->Stall(EffDelayUs);
+//           }
+
+//           NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+//           NetCloneServerMaybeRenderDashboard(Stats);
+
+//           // Sync Pause
+//           // PacketsSinceLastSync++;
+//           //   if (PacketsSinceLastSync >= EffSyncThreshold) {
+//           //     gBS->Stall(EffWritePauseUs);
+//           //     PacketsSinceLastSync = 0;
+//           // }
+
+//             NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+//             NetCloneServerMaybeRenderDashboard(Stats);
+
+//           SentBytes += This;
+//           Remaining -= This;
+//           if (SentBytes >= ReportAt) {
+//              if ((Stats == NULL) || Stats->Verbose)
+//              {
+//                Print(L"Sent %lu MiB\n", SentBytes / (1024ull * 1024ull));
+//              }
+//              ReportAt += 256ull * 1024ull * 1024ull;
+//           }
+//         }
+//       } else if (Rec.Kind == NETCLONE_REC_DATA) {
+//         UINT64 Remaining = Rec.Length;
+//         while (Remaining != 0) {
+//           UINTN This = (Remaining > (UINT64)Buf.Size) ? Buf.Size : (UINTN)Remaining;
+//           UINTN Rs = This;
+//           NetCloneMpReaderRead(&Mp, &Rs, Buf.Aligned);
+
+//           Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, Buf.Aligned, (UINT32)This);
+//           if (EFI_ERROR(Status)) break;
+
+//           NetCloneRetxCacheStore(&Retx, Seq - 1u, Buf.Aligned, (UINT32)This);
+//           NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+
+//           // AdaptivePktCounter++;
+//           // if ((Stats != NULL) && ((AdaptivePktCounter & 0x1FFu) == 0))
+//           // {
+//           //   UINT64 CurRx = Stats->NackRx;
+//           //   UINT64 CurMiss = Stats->NackCacheMiss;
+//           //   UINT64 CurHit = Stats->NackCacheHit;
+//           //   UINT64 dRx = CurRx - LastNackRx;
+//           //   UINT64 dMiss = CurMiss - LastNackMiss;
+//           //   UINT64 dHit = CurHit - LastNackHit;
+
+//           //   LastNackRx = CurRx;
+//           //   LastNackMiss = CurMiss;
+//           //   LastNackHit = CurHit;
+
+//           //   if ((dMiss != 0) || (dRx > 32) || (dHit > 64))
+//           //   {
+//           //     if (EffDelayUs < 500u) EffDelayUs += 5u;
+//           //     if (EffWritePauseUs < 200000u) EffWritePauseUs += 5000u;
+//           //     if (EffSyncThreshold > 800u) EffSyncThreshold -= 100u;
+//           //     EffBurst = 1u;
+//           //     StableWindows = 0;
+//           //   }
+//           //   else
+//           //   {
+//           //     StableWindows++;
+//           //     if (StableWindows >= 2)
+//           //     {
+//           //       if (EffDelayUs > BaseDelayUs)
+//           //       {
+//           //         UINTN Diff = EffDelayUs - BaseDelayUs;
+//           //         UINTN Step = (Diff > 100u) ? 20u : (Diff > 40u) ? 10u : (Diff > 10u) ? 5u : 2u;
+//           //         if (EffDelayUs > (BaseDelayUs + Step)) EffDelayUs -= Step;
+//           //         else EffDelayUs = BaseDelayUs;
+//           //       }
+//           //       if (EffWritePauseUs > BaseWritePauseUs)
+//           //       {
+//           //         UINTN Step = (EffWritePauseUs - BaseWritePauseUs > 60000u) ? 5000u : 2000u;
+//           //         if (EffWritePauseUs > (BaseWritePauseUs + Step)) EffWritePauseUs -= Step;
+//           //         else EffWritePauseUs = BaseWritePauseUs;
+//           //       }
+//           //       if (EffSyncThreshold < BaseSyncThreshold)
+//           //       {
+//           //         UINT64 Step = 200u;
+//           //         if ((BaseSyncThreshold - EffSyncThreshold) < Step) EffSyncThreshold = BaseSyncThreshold;
+//           //         else EffSyncThreshold += Step;
+//           //       }
+//           //       if (EffBurst < BaseBurst) EffBurst++;
+//           //       StableWindows = 0;
+//           //     }
+//           //   }
+
+//           //   if (Stats != NULL)
+//           //   {
+//           //     Stats->McastLastDelayUs = (UINT32)EffDelayUs;
+//           //     Stats->McastLastBurst = (UINT32)EffBurst;
+//           //   }
+//           // }
+
+//           if ((Seq % EffBurst) == 0) gBS->Stall(EffDelayUs);
+
+//           NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+
+//           // Sync Pause
+//           // PacketsSinceLastSync++;
+//           //   if (PacketsSinceLastSync >= EffSyncThreshold) {
+//           //     gBS->Stall(EffWritePauseUs);
+//           //     PacketsSinceLastSync = 0;
+//           // }
+
+//             NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+
+//           SentBytes += This;
+//           Remaining -= This;
+//           if (SentBytes >= ReportAt) {
+//              if ((Stats == NULL) || Stats->Verbose)
+//              {
+//                Print(L"Sent %lu MiB\n", SentBytes / (1024ull * 1024ull));
+//              }
+//              ReportAt += 256ull * 1024ull * 1024ull;
+//           }
+//         }
+//       }
+//       if (EFI_ERROR(Status)) break;
+//     }
+//   }
+
+//   (VOID) NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, NULL, 0);
+
+//   NetCloneRetxCacheStore(&Retx, Seq - 1u, NULL, 0);
+//   NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+//   if ((Stats == NULL) || Stats->Verbose)
+//   {
+//     Print(L"Send complete. Total sent: %lu MiB\n", SentBytes / (1024ull * 1024ull));
+//   }
+//   NetCloneFreeBuffer(&ZeroBuf);
+//   NetCloneFreeBuffer(&Buf);
+//   gBS->CloseEvent(TxEvent);
+//   NetCloneMpReaderClose(&Mp);
+//   NetCloneRetxCacheFree(&Retx);
+
+//   if (MarkedSending && Stats != NULL)
+//   {
+//     Stats->McastSending = FALSE;
+//     Stats->McastLastStatus = Status;
+//   }
+
+//   return Status;
+// }
+
+STATIC EFI_STATUS NetCloneServerAutoNegotiate(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
+    IN OUT NETCLONE_SERVER_STATS *Stats,
+    OUT UINTN *OutSuggestedDelayUs,
+    OUT UINTN *OutSuggestedBurst)
+{
+  (VOID) Udp4;
+  (VOID) CtrlSock;
+  (VOID) Stats;
+
+  // Client reporting removed. Use conservative defaults.
+  // Baseline requested: 5us delay, 4 packet burst.
+  if (OutSuggestedDelayUs != NULL)
+    *OutSuggestedDelayUs = 5u;
+  if (OutSuggestedBurst != NULL)
+    *OutSuggestedBurst = 4u;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneServerRunNackCalibration(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
+    IN OUT NETCLONE_SERVER_STATS *Stats,
+    IN OUT UINTN *InOutDelayUs,
+    IN OUT UINTN *InOutBurst,
+    OUT BOOLEAN *OutStartRealSend)
+{
+  EFI_STATUS Status;
+  EFI_EVENT TxEvent;
+  NETCLONE_TX_CONTEXT TxCtx;
+  NETCLONE_RETX_CACHE Retx;
+  UINT64 Seq;
+  UINT32 LastPrintMs;
+  UINT64 StartNackRx;
+  UINT64 StartHit;
+  UINT64 StartMiss;
+  UINT64 StartRetxTx;
+  UINT64 StartRetxFail;
+  UINTN DelayUs;
+  UINTN Burst;
+
+  if (OutStartRealSend != NULL)
+  {
+    *OutStartRealSend = FALSE;
+  }
+  if ((Udp4 == NULL) || (CtrlSock == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  DelayUs = (InOutDelayUs != NULL) ? *InOutDelayUs : 5u;
+  Burst = (InOutBurst != NULL) ? *InOutBurst : 4u;
+  if (DelayUs > 20000u)
+  {
+    DelayUs = 20000u;
+  }
+  if (Burst < 1u)
+  {
+    Burst = 1u;
+  }
+  if (Burst > 64u)
+  {
+    Burst = 64u;
+  }
+
+  ZeroMem(&Retx, sizeof(Retx));
+  Status = NetCloneRetxCacheInit(&Retx);
+  if (EFI_ERROR(Status))
+  {
+    ZeroMem(&Retx, sizeof(Retx));
+  }
+
+  TxEvent = NULL;
+  ZeroMem(&TxCtx, sizeof(TxCtx));
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnTxComplete, (VOID *)&TxCtx, &TxEvent);
+  if (EFI_ERROR(Status))
+  {
+    NetCloneRetxCacheFree(&Retx);
+    return Status;
+  }
+
+  Seq = 0;
+  LastPrintMs = gServerTickMs;
+
+  StartNackRx = (Stats != NULL) ? Stats->NackRx : 0;
+  StartHit = (Stats != NULL) ? Stats->NackCacheHit : 0;
+  StartMiss = (Stats != NULL) ? Stats->NackCacheMiss : 0;
+  StartRetxTx = (Stats != NULL) ? Stats->NackRetxTx : 0;
+  StartRetxFail = (Stats != NULL) ? Stats->NackRetxFail : 0;
+
+  Print(L"\n[NACK CALIBRATION] Sending trash packets (safe).\n");
+  Print(L"Arrows: Left/Right=bust  Up/Down=delay(us).  S/Enter=start real send.  Q=exit.\n");
+
+  for (;;)
+  {
+    UINTN i;
+    EFI_INPUT_KEY K;
+    BOOLEAN HasKey;
+
+    // Update tick (used for throttled logs and NACK service).
+    gServerTickMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+
+    // Keep the dashboard values in sync.
+    if (Stats != NULL)
+    {
+      Stats->McastLastDelayUs = (UINT32)DelayUs;
+      Stats->McastLastBurst = (UINT32)Burst;
+    }
+
+    // Send one paced burst.
+    for (i = 0; i < Burst; i++)
+    {
+      Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, NULL, (UINT32)NETCLONE_CALIB_MAGIC_SIZE);
+      if (EFI_ERROR(Status))
+      {
+        if (Stats != NULL)
+        {
+          Stats->McastLastStatus = Status;
+        }
+        Print(L"\n[NACK CALIBRATION] send failed: %r\n", Status);
+        goto Exit;
+      }
+
+      // Cache the header-only packet so NACK retransmits work during calibration.
+      NetCloneRetxCacheStore(&Retx, Seq - 1u, NULL, (UINT32)NETCLONE_CALIB_MAGIC_SIZE);
+      NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+    }
+
+    // Pause, but keep servicing NACKs during the pause.
+    if (DelayUs != 0)
+    {
+      UINTN Pause = DelayUs;
+      while (Pause != 0)
+      {
+        NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+        (VOID) Udp4->Poll(Udp4);
+        {
+          UINTN Step = (Pause > 200u) ? 200u : Pause;
+          gBS->Stall(Step);
+          Pause -= Step;
+        }
+      }
+    }
+
+    NetCloneServerMaybeRenderDashboard(Stats);
+
+    // Log (server-only) once per second.
+    if ((gServerTickMs - LastPrintMs) >= 1000u)
+    {
+      UINT64 dRx = (Stats != NULL) ? (Stats->NackRx - StartNackRx) : 0;
+      UINT64 dHit = (Stats != NULL) ? (Stats->NackCacheHit - StartHit) : 0;
+      UINT64 dMiss = (Stats != NULL) ? (Stats->NackCacheMiss - StartMiss) : 0;
+      UINT64 dRetx = (Stats != NULL) ? (Stats->NackRetxTx - StartRetxTx) : 0;
+      UINT64 dFail = (Stats != NULL) ? (Stats->NackRetxFail - StartRetxFail) : 0;
+      EFI_STATUS LastSt = (Stats != NULL) ? Stats->NackLastRetxStatus : EFI_SUCCESS;
+      LastPrintMs = gServerTickMs;
+      Print(L"\r[CAL] delay=%u us burst=%u seq=%lu  NACK dRx=%lu dHit=%lu dMiss=%lu dRetx=%lu dFail=%lu lastRetx=%r   ",
+            (UINT32)DelayUs, (UINT32)Burst, Seq, dRx, dHit, dMiss, dRetx, dFail, LastSt);
+    }
+
+    // Handle keys.
+    ZeroMem(&K, sizeof(K));
+    HasKey = NetCloneTryReadKey(&K);
+    if (HasKey)
+    {
+      if (K.UnicodeChar == L'q' || K.UnicodeChar == L'Q')
+      {
+        Print(L"\n[NACK CALIBRATION] exit\n");
+        goto Exit;
+      }
+      if ((K.UnicodeChar == L's') || (K.UnicodeChar == L'S') || (K.UnicodeChar == L'\r') || (K.UnicodeChar == L'\n'))
+      {
+        if (OutStartRealSend != NULL)
+        {
+          *OutStartRealSend = TRUE;
+        }
+        Print(L"\n[NACK CALIBRATION] start real send\n");
+        goto Exit;
+      }
+
+      // Arrow keys use ScanCode.
+      if (K.ScanCode == SCAN_LEFT)
+      {
+        if (Burst > 1u)
+          Burst--;
+      }
+      else if (K.ScanCode == SCAN_RIGHT)
+      {
+        if (Burst < 64u)
+          Burst++;
+      }
+      else if (K.ScanCode == SCAN_UP)
+      {
+        if (DelayUs < 20000u)
+          DelayUs++;
+      }
+      else if (K.ScanCode == SCAN_DOWN)
+      {
+        if (DelayUs > 0u)
+          DelayUs--;
+      }
+    }
+  }
+
+Exit:
+  if (InOutDelayUs != NULL)
+  {
+    *InOutDelayUs = DelayUs;
+  }
+  if (InOutBurst != NULL)
+  {
+    *InOutBurst = Burst;
+  }
+  if (TxEvent != NULL)
+  {
+    gBS->CloseEvent(TxEvent);
+  }
+  NetCloneRetxCacheFree(&Retx);
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneAllocAlignedPages(IN UINTN Size, IN UINTN Align, OUT NETCLONE_BUFFER *Out)
+{
+  EFI_STATUS Status;
+  EFI_PHYSICAL_ADDRESS BaseAddr;
+  UINTN Pages;
+  UINTN ExtraPages;
+  UINTN TotalPages;
+  UINTN AlignMask;
+  UINTN Base;
+  UINTN Aligned;
+
+  if ((Out == NULL) || (Size == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem(Out, sizeof(*Out));
+  if (Align < EFI_PAGE_SIZE)
+  {
+    Align = EFI_PAGE_SIZE;
+  }
+
+  Pages = (Size + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE;
+  ExtraPages = (Align + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE;
+  TotalPages = Pages + ExtraPages;
+  BaseAddr = 0;
+
+  Status = gBS->AllocatePages(AllocateAnyPages, EfiBootServicesData, TotalPages, &BaseAddr);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  Base = (UINTN)BaseAddr;
+  AlignMask = Align - 1;
+  Aligned = (Base + AlignMask) & ~AlignMask;
+
+  Out->Base = (VOID *)Base;
+  Out->Pages = TotalPages;
+  Out->Aligned = (VOID *)Aligned;
+  Out->Size = Size;
+
+  ZeroMem(Out->Aligned, Size);
+  return EFI_SUCCESS;
+}
+
+STATIC BOOLEAN NetCloneIsAllZero(IN CONST VOID *Buffer, IN UINTN Size)
+{
+  CONST UINT8 *p;
+  UINTN i;
+
+  if ((Buffer == NULL) || (Size == 0))
+  {
+    return TRUE;
+  }
+
+  p = (CONST UINT8 *)Buffer;
+  for (i = 0; i < Size; i++)
+  {
+    if (p[i] != 0)
+    {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+STATIC VOID NetCloneInitSparseMagic(OUT UINT8 Magic[8])
+{
+  if (Magic == NULL)
+  {
+    return;
+  }
+  Magic[0] = NETCLONE_SPARSE_MAGIC0;
+  Magic[1] = NETCLONE_SPARSE_MAGIC1;
+  Magic[2] = NETCLONE_SPARSE_MAGIC2;
+  Magic[3] = NETCLONE_SPARSE_MAGIC3;
+  Magic[4] = NETCLONE_SPARSE_MAGIC4;
+  Magic[5] = NETCLONE_SPARSE_MAGIC5;
+  Magic[6] = NETCLONE_SPARSE_MAGIC6;
+  Magic[7] = NETCLONE_SPARSE_MAGIC7;
+}
+
+STATIC BOOLEAN NetCloneIsSparseMagic(IN CONST UINT8 Magic[8])
+{
+  if (Magic == NULL)
+  {
+    return FALSE;
+  }
+  return (BOOLEAN)(Magic[0] == NETCLONE_SPARSE_MAGIC0 &&
+                   Magic[1] == NETCLONE_SPARSE_MAGIC1 &&
+                   Magic[2] == NETCLONE_SPARSE_MAGIC2 &&
+                   Magic[3] == NETCLONE_SPARSE_MAGIC3 &&
+                   Magic[4] == NETCLONE_SPARSE_MAGIC4 &&
+                   Magic[5] == NETCLONE_SPARSE_MAGIC5 &&
+                   Magic[6] == NETCLONE_SPARSE_MAGIC6 &&
+                   Magic[7] == NETCLONE_SPARSE_MAGIC7);
+}
+
+STATIC VOID NetCloneFreeBuffer(IN OUT NETCLONE_BUFFER *Buf)
+{
+  if ((Buf != NULL) && (Buf->Base != NULL) && (Buf->Pages != 0))
+  {
+    gBS->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)Buf->Base, Buf->Pages);
+  }
+  if (Buf != NULL)
+  {
+    ZeroMem(Buf, sizeof(*Buf));
+  }
+}
+
+STATIC EFI_STATUS NetCloneFindTargetDisk(OUT EFI_HANDLE *OutHandle, OUT EFI_BLOCK_IO_PROTOCOL **OutBlockIo)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  UINTN Index;
+  EFI_BLOCK_IO_PROTOCOL *BlockIo;
+  EFI_HANDLE BestHandle;
+  EFI_BLOCK_IO_PROTOCOL *BestBlockIo;
+  UINT64 BestLastBlock;
+
+  if ((OutHandle == NULL) || (OutBlockIo == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  *OutHandle = NULL;
+  *OutBlockIo = NULL;
+
+  Handles = NULL;
+  HandleCount = 0;
+  BestHandle = NULL;
+  BestBlockIo = NULL;
+  BestLastBlock = 0;
+
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  for (Index = 0; Index < HandleCount; Index++)
+  {
+    BlockIo = NULL;
+    Status = gBS->HandleProtocol(Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
+    if (EFI_ERROR(Status) || (BlockIo == NULL) || (BlockIo->Media == NULL))
+    {
+      continue;
+    }
+
+    if (BlockIo->Media->RemovableMedia || BlockIo->Media->LogicalPartition)
+    {
+      continue;
+    }
+
+    if (BlockIo->Media->LastBlock > BestLastBlock)
+    {
+      BestLastBlock = BlockIo->Media->LastBlock;
+      BestHandle = Handles[Index];
+      BestBlockIo = BlockIo;
+    }
+  }
+
+  if (Handles != NULL)
+  {
+    FreePool(Handles);
+  }
+
+  if (BestBlockIo == NULL)
+  {
+    return EFI_NOT_FOUND;
+  }
+
+  *OutHandle = BestHandle;
+  *OutBlockIo = BestBlockIo;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NetClonePrintDiskInfo(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL *BlockIo)
+{
+  EFI_DEVICE_PATH_PROTOCOL *Dp;
+  CHAR16 *DpText;
+
+  if ((DiskHandle == NULL) || (BlockIo == NULL) || (BlockIo->Media == NULL))
+  {
+    return;
+  }
+
+  Print(L"Target disk: LastBlock=%lu BlockSize=%u IoAlign=%u MediaId=%u\n",
+        BlockIo->Media->LastBlock,
+        BlockIo->Media->BlockSize,
+        BlockIo->Media->IoAlign,
+        BlockIo->Media->MediaId);
+
+  Dp = DevicePathFromHandle(DiskHandle);
+  if (Dp != NULL)
+  {
+    DpText = ConvertDevicePathToText(Dp, TRUE, TRUE);
+    if (DpText != NULL)
+    {
+      Print(L"Target device path: %s\n", DpText);
+      FreePool(DpText);
+    }
+  }
+}
+
+STATIC VOID NetCloneInitGop(VOID)
+{
+  EFI_STATUS Status;
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
+
+  Gop = NULL;
+  Status = gBS->LocateProtocol(&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop);
+  if (EFI_ERROR(Status) || (Gop == NULL) || (Gop->Mode == NULL) || (Gop->Mode->Info == NULL))
+  {
+    Print(L"GOP: not available (%r)\n", Status);
+    return;
+  }
+
+  Print(L"GOP detected: %ux%u PixelFormat=%d\n",
+        Gop->Mode->Info->HorizontalResolution,
+        Gop->Mode->Info->VerticalResolution,
+        Gop->Mode->Info->PixelFormat);
+
+  if (Gop->Mode->Info->PixelFormat == PixelBltOnly)
+  {
+    Print(L"GOP note: PixelBltOnly (no direct frame buffer). Using text output only.\n");
+  }
+}
+
+STATIC VOID NetClonePause(VOID)
+{
+  EFI_INPUT_KEY Key;
+  UINTN Index;
+
+  if ((gST == NULL) || (gST->ConIn == NULL))
+  {
+    gBS->Stall(3 * 1000 * 1000);
+    return;
+  }
+
+  Print(L"Press any key to continue...\n");
+  (VOID) gBS->WaitForEvent(1, &gST->ConIn->WaitForKey, &Index);
+  (VOID) gST->ConIn->ReadKeyStroke(gST->ConIn, &Key);
+}
+
+STATIC EFI_INPUT_KEY NetCloneReadKey(VOID)
+{
+  EFI_INPUT_KEY Key;
+  UINTN Index;
+
+  ZeroMem(&Key, sizeof(Key));
+  if ((gST == NULL) || (gST->ConIn == NULL))
+  {
+    return Key;
+  }
+
+  (VOID) gBS->WaitForEvent(1, &gST->ConIn->WaitForKey, &Index);
+  (VOID) gST->ConIn->ReadKeyStroke(gST->ConIn, &Key);
+  return Key;
+}
+
+STATIC BOOLEAN NetCloneTryReadKey(OUT EFI_INPUT_KEY *OutKey)
+{
+  EFI_STATUS Status;
+
+  if (OutKey != NULL)
+  {
+    ZeroMem(OutKey, sizeof(*OutKey));
+  }
+
+  if ((gST == NULL) || (gST->ConIn == NULL))
+  {
+    return FALSE;
+  }
+
+  Status = gST->ConIn->ReadKeyStroke(gST->ConIn, OutKey);
+  return (BOOLEAN)!EFI_ERROR(Status);
+}
+
+STATIC EFI_STATUS NetCloneReadLine(OUT CHAR16 *Buf, IN UINTN MaxChars)
+{
+  UINTN Len;
+
+  if ((Buf == NULL) || (MaxChars < 2))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Len = 0;
+  Buf[0] = L'\0';
+
+  for (;;)
+  {
+    EFI_INPUT_KEY Key = NetCloneReadKey();
+    CHAR16 Ch = Key.UnicodeChar;
+
+    if ((Ch == L'\r') || (Ch == L'\n'))
+    {
+      Print(L"\n");
+      Buf[Len] = L'\0';
+      return EFI_SUCCESS;
+    }
+
+    if (Ch == L'\b')
+    {
+      if (Len > 0)
+      {
+        Len--;
+        Buf[Len] = L'\0';
+        // Erase last char on screen.
+        Print(L"\b \b");
+      }
+      continue;
+    }
+
+    // Only accept printable ASCII-ish characters for simple numeric input.
+    if ((Ch >= 0x20) && (Ch <= 0x7E))
+    {
+      if (Len + 1 < MaxChars)
+      {
+        Buf[Len++] = Ch;
+        Buf[Len] = L'\0';
+        Print(L"%c", Ch);
+      }
+    }
+  }
+}
+
+STATIC BOOLEAN NetCloneParseU32Dec(IN CONST CHAR16 *Str, OUT UINT32 *OutVal)
+{
+  UINT64 Val;
+  UINTN i;
+
+  if ((Str == NULL) || (OutVal == NULL))
+  {
+    return FALSE;
+  }
+
+  Val = 0;
+  i = 0;
+  if (Str[0] == L'\0')
+  {
+    return FALSE;
+  }
+
+  while (Str[i] != L'\0')
+  {
+    CHAR16 c = Str[i];
+    if (c < L'0' || c > L'9')
+    {
+      return FALSE;
+    }
+    Val = (Val * 10ull) + (UINT64)(c - L'0');
+    if (Val > 0xFFFFFFFFull)
+    {
+      return FALSE;
+    }
+    i++;
+  }
+
+  *OutVal = (UINT32)Val;
+  return TRUE;
+}
+
+STATIC BOOLEAN NetCloneParseIpv4(IN CONST CHAR16 *Str, OUT EFI_IPv4_ADDRESS *OutIp)
+{
+  CHAR16 Part[4][4];
+  UINTN PartIdx;
+  UINTN CharIdx;
+  UINTN i;
+  UINT32 v;
+
+  if ((Str == NULL) || (OutIp == NULL))
+  {
+    return FALSE;
+  }
+
+  ZeroMem(OutIp, sizeof(*OutIp));
+  ZeroMem(Part, sizeof(Part));
+
+  PartIdx = 0;
+  CharIdx = 0;
+  for (i = 0; Str[i] != L'\0'; i++)
+  {
+    CHAR16 c = Str[i];
+    if (c == L'.')
+    {
+      if (PartIdx >= 3 || CharIdx == 0)
+      {
+        return FALSE;
+      }
+      PartIdx++;
+      CharIdx = 0;
+      continue;
+    }
+    if (c < L'0' || c > L'9')
+    {
+      return FALSE;
+    }
+    if (CharIdx >= 3)
+    {
+      return FALSE;
+    }
+    Part[PartIdx][CharIdx++] = c;
+  }
+  if (PartIdx != 3 || CharIdx == 0)
+  {
+    return FALSE;
+  }
+
+  for (i = 0; i < 4; i++)
+  {
+    if (!NetCloneParseU32Dec(Part[i], &v) || v > 255)
+    {
+      return FALSE;
+    }
+    OutIp->Addr[i] = (UINT8)v;
+  }
+  return TRUE;
+}
+
+STATIC EFI_STATUS NetClonePromptIpv4(
+    IN CONST CHAR16 *Prompt,
+    IN EFI_IPv4_ADDRESS DefaultIp,
+    OUT EFI_IPv4_ADDRESS *OutIp)
+{
+  CHAR16 Line[64];
+  EFI_IPv4_ADDRESS Ip;
+
+  if ((Prompt == NULL) || (OutIp == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Print(L"%s (default %d.%d.%d.%d): ",
+        Prompt,
+        DefaultIp.Addr[0], DefaultIp.Addr[1], DefaultIp.Addr[2], DefaultIp.Addr[3]);
+  ZeroMem(Line, sizeof(Line));
+  (VOID) NetCloneReadLine(Line, (UINTN)(sizeof(Line) / sizeof(Line[0])));
+  if (Line[0] == L'\0')
+  {
+    *OutIp = DefaultIp;
+    return EFI_SUCCESS;
+  }
+  if (!NetCloneParseIpv4(Line, &Ip))
+  {
+    Print(L"Invalid IPv4: %s\n", Line);
+    return EFI_INVALID_PARAMETER;
+  }
+  *OutIp = Ip;
+  return EFI_SUCCESS;
+}
+
+#define NETCLONE_DHCP_SERVER_PORT 67
+#define NETCLONE_DHCP_CLIENT_PORT 68
+#define NETCLONE_TFTP_PORT 69
+#define NETCLONE_PXE_PROXY_PORT 4011
+
+#define NETCLONE_DHCP_MAGIC_COOKIE 0x63825363u
+
+#pragma pack(push, 1)
+typedef struct
+{
+  UINT8 Op;
+  UINT8 Htype;
+  UINT8 Hlen;
+  UINT8 Hops;
+  UINT32 Xid;
+  UINT16 Secs;
+  UINT16 Flags;
+  UINT32 Ciaddr;
+  UINT32 Yiaddr;
+  UINT32 Siaddr;
+  UINT32 Giaddr;
+  UINT8 Chaddr[16];
+  UINT8 Sname[64];
+  UINT8 File[128];
+  UINT32 Magic;
+  UINT8 Options[1];
+} NETCLONE_DHCP_HDR;
+#pragma pack(pop)
+
+typedef struct
+{
+  BOOLEAN InUse;
+  UINT8 Mac[16];
+  UINT8 Hlen;
+  EFI_IPv4_ADDRESS Ip;
+} NETCLONE_DHCP_LEASE;
+
+STATIC UINT32 NetCloneIpv4ToU32(IN EFI_IPv4_ADDRESS Ip)
+{
+  return ((UINT32)Ip.Addr[0] << 24) | ((UINT32)Ip.Addr[1] << 16) | ((UINT32)Ip.Addr[2] << 8) | ((UINT32)Ip.Addr[3]);
+}
+
+STATIC EFI_IPv4_ADDRESS NetCloneU32ToIpv4(IN UINT32 V)
+{
+  EFI_IPv4_ADDRESS Ip;
+  Ip.Addr[0] = (UINT8)((V >> 24) & 0xFF);
+  Ip.Addr[1] = (UINT8)((V >> 16) & 0xFF);
+  Ip.Addr[2] = (UINT8)((V >> 8) & 0xFF);
+  Ip.Addr[3] = (UINT8)(V & 0xFF);
+  return Ip;
+}
+
+STATIC BOOLEAN NetCloneMacEqual(IN CONST UINT8 *A, IN CONST UINT8 *B, IN UINT8 Len)
+{
+  UINTN i;
+  for (i = 0; i < Len; i++)
+  {
+    if (A[i] != B[i])
+    {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+STATIC NETCLONE_DHCP_LEASE *NetCloneFindOrAllocLease(
+    IN OUT NETCLONE_DHCP_LEASE *Leases,
+    IN UINTN LeaseCount,
+    IN CONST UINT8 *Mac,
+    IN UINT8 Hlen,
+    IN EFI_IPv4_ADDRESS PoolStart,
+    IN EFI_IPv4_ADDRESS PoolEnd)
+{
+  UINTN i;
+  UINT32 Start;
+  UINT32 End;
+  UINT32 Candidate;
+
+  if ((Leases == NULL) || (Mac == NULL) || (LeaseCount == 0) || (Hlen == 0))
+  {
+    return NULL;
+  }
+
+  for (i = 0; i < LeaseCount; i++)
+  {
+    if (Leases[i].InUse && (Leases[i].Hlen == Hlen) && NetCloneMacEqual(Leases[i].Mac, Mac, Hlen))
+    {
+      return &Leases[i];
+    }
+  }
+
+  Start = NetCloneIpv4ToU32(PoolStart);
+  End = NetCloneIpv4ToU32(PoolEnd);
+  if (Start > End)
+  {
+    return NULL;
+  }
+
+  for (Candidate = Start; Candidate <= End; Candidate++)
+  {
+    EFI_IPv4_ADDRESS Ip = NetCloneU32ToIpv4(Candidate);
+    BOOLEAN Taken = FALSE;
+
+    for (i = 0; i < LeaseCount; i++)
+    {
+      if (Leases[i].InUse && (NetCloneIpv4ToU32(Leases[i].Ip) == Candidate))
+      {
+        Taken = TRUE;
+        break;
+      }
+    }
+    if (Taken)
+    {
+      continue;
+    }
+
+    for (i = 0; i < LeaseCount; i++)
+    {
+      if (!Leases[i].InUse)
+      {
+        Leases[i].InUse = TRUE;
+        Leases[i].Hlen = Hlen;
+        ZeroMem(Leases[i].Mac, sizeof(Leases[i].Mac));
+        CopyMem(Leases[i].Mac, Mac, Hlen);
+        Leases[i].Ip = Ip;
+        return &Leases[i];
+      }
+    }
+  }
+
+  return NULL;
+}
+
+STATIC UINT8 NetCloneDhcpGetMsgType(IN CONST UINT8 *Options, IN UINTN OptionsLen)
+{
+  UINTN i;
+  if ((Options == NULL) || (OptionsLen == 0))
+  {
+    return 0;
+  }
+  i = 0;
+  while (i < OptionsLen)
+  {
+    UINT8 Code = Options[i++];
+    if (Code == 0xFF)
+    {
+      break;
+    }
+    if (Code == 0x00)
+    {
+      continue;
+    }
+    if (i >= OptionsLen)
+    {
+      break;
+    }
+    UINT8 Len = Options[i++];
+    if (i + Len > OptionsLen)
+    {
+      break;
+    }
+    if (Code == 53 && Len == 1)
+    {
+      return Options[i];
+    }
+    i += Len;
+  }
+  return 0;
+}
+
+STATIC UINTN NetCloneDhcpAppendOption(IN OUT UINT8 *Opt, IN UINTN Cap, IN UINTN Off, IN UINT8 Code, IN CONST VOID *Data, IN UINT8 Len)
+{
+  if ((Opt == NULL) || (Off + 2u + (UINTN)Len > Cap))
+  {
+    return Off;
+  }
+  Opt[Off++] = Code;
+  Opt[Off++] = Len;
+  if (Len != 0 && Data != NULL)
+  {
+    CopyMem(&Opt[Off], Data, Len);
+  }
+  Off += Len;
+  return Off;
+}
+
+STATIC VOID EFIAPI NetCloneOnEventNoop(IN EFI_EVENT Event, IN VOID *Context)
+{
+  (VOID) Event;
+  (VOID) Context;
+}
+
+STATIC EFI_STATUS NetCloneUdp4SendBlocking(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN EFI_IPv4_ADDRESS DstIp,
+    IN UINT16 DstPort,
+    IN VOID *Buf,
+    IN UINTN Len)
+{
+  EFI_STATUS Status;
+  EFI_EVENT Event;
+  EFI_UDP4_COMPLETION_TOKEN Token;
+  EFI_UDP4_TRANSMIT_DATA Tx;
+  EFI_UDP4_SESSION_DATA Sess;
+  UINTN Index;
+
+  if ((Udp4 == NULL) || (Buf == NULL) || (Len == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Event = NULL;
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnEventNoop, NULL, &Event);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  ZeroMem(&Sess, sizeof(Sess));
+  Sess.SourcePort = 0;
+  Sess.DestinationPort = DstPort;
+  CopyMem(&Sess.DestinationAddress, &DstIp, sizeof(Sess.DestinationAddress));
+
+  ZeroMem(&Tx, sizeof(Tx));
+  Tx.UdpSessionData = &Sess;
+  Tx.DataLength = (UINT32)Len;
+  Tx.FragmentCount = 1;
+  Tx.FragmentTable[0].FragmentLength = (UINT32)Len;
+  Tx.FragmentTable[0].FragmentBuffer = Buf;
+
+  ZeroMem(&Token, sizeof(Token));
+  Token.Event = Event;
+  Token.Packet.TxData = &Tx;
+
+  Status = Udp4->Transmit(Udp4, &Token);
+  if (EFI_ERROR(Status))
+  {
+    gBS->CloseEvent(Event);
+    return Status;
+  }
+
+  // Wait for completion.
+  Status = gBS->WaitForEvent(1, &Event, &Index);
+  gBS->CloseEvent(Event);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  return Token.Status;
+}
+
+STATIC EFI_STATUS NetCloneUdp4SendBlockingFrom(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN UINT16 SrcPort,
+    IN EFI_IPv4_ADDRESS DstIp,
+    IN UINT16 DstPort,
+    IN VOID *Buf,
+    IN UINTN Len)
+{
+  EFI_STATUS Status;
+  EFI_EVENT Event;
+  EFI_UDP4_COMPLETION_TOKEN Token;
+  EFI_UDP4_TRANSMIT_DATA Tx;
+  EFI_UDP4_SESSION_DATA Sess;
+  EFI_UDP4_CONFIG_DATA Cfg;
+
+  if ((Udp4 == NULL) || (Buf == NULL) || (Len == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Event = NULL;
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnEventNoop, NULL, &Event);
+  if (EFI_ERROR(Status))
+  {
+    NC_LOG_ERR(NC_E_UDP_CREATE_EVENT_FAIL, Status, L"CreateEvent for UDP4 tx failed");
+    return Status;
+  }
+
+  ZeroMem(&Sess, sizeof(Sess));
+  // Some PXE firmwares are picky about the source IP.
+  // Ensure we transmit from the configured station address, not 0.0.0.0.
+  ZeroMem(&Cfg, sizeof(Cfg));
+  Status = Udp4->GetModeData(Udp4, &Cfg, NULL, NULL, NULL);
+  if (!EFI_ERROR(Status))
+  {
+    Sess.SourceAddress = Cfg.StationAddress;
+  }
+  Sess.SourcePort = SrcPort;
+  Sess.DestinationPort = DstPort;
+  CopyMem(&Sess.DestinationAddress, &DstIp, sizeof(Sess.DestinationAddress));
+
+  ZeroMem(&Tx, sizeof(Tx));
+  Tx.UdpSessionData = &Sess;
+  Tx.DataLength = (UINT32)Len;
+  Tx.FragmentCount = 1;
+  Tx.FragmentTable[0].FragmentLength = (UINT32)Len;
+  Tx.FragmentTable[0].FragmentBuffer = Buf;
+
+  ZeroMem(&Token, sizeof(Token));
+  Token.Event = Event;
+  Token.Packet.TxData = &Tx;
+  Token.Status = EFI_NOT_READY;
+
+  Status = Udp4->Transmit(Udp4, &Token);
+  if (EFI_ERROR(Status))
+  {
+    NC_LOG_ERR(NC_E_UDP_TX_SUBMIT_FAIL, Status, L"UDP4 Transmit() submit failed");
+    gBS->CloseEvent(Event);
+    return Status;
+  }
+
+  // Some firmwares return EFI_INVALID_PARAMETER from WaitForEvent in certain contexts.
+  // Use a Poll-based completion loop instead; it avoids hard-freezing the client while NACKing.
+  {
+    UINT64 StartUs;
+    EFI_STATUS PollSt;
+
+    StartUs = NetCloneGetTimeUs();
+    while (Token.Status == EFI_NOT_READY)
+    {
+      PollSt = Udp4->Poll(Udp4);
+      if (EFI_ERROR(PollSt) && (PollSt != EFI_NOT_READY))
+      {
+        NC_LOG_ERR(NC_E_UDP_TX_POLL_FAIL, PollSt, L"UDP4 Poll() failed while waiting for tx completion");
+        break;
+      }
+      if ((NetCloneGetTimeUs() - StartUs) >= 200000ull)
+      {
+        // 200ms timeout is plenty for a small NACK/control packet.
+        break;
+      }
+      gBS->Stall(50);
+    }
+
+    gBS->CloseEvent(Event);
+
+    if (Token.Status == EFI_NOT_READY)
+    {
+      (VOID) Udp4->Cancel(Udp4, &Token);
+      NC_LOG_ERR(NC_E_UDP_TX_TIMEOUT, EFI_TIMEOUT, L"UDP4 tx completion timeout");
+      return EFI_TIMEOUT;
+    }
+    if (EFI_ERROR(Token.Status))
+    {
+      NC_LOG_ERR(NC_E_UDP_TX_TOKEN_FAIL, Token.Status, L"UDP4 tx completion token failed");
+    }
+    return Token.Status;
+  }
+}
+
+STATIC EFI_STATUS NetCloneOpenUdp4OnController(
+    IN EFI_HANDLE Controller,
+    IN EFI_IPv4_ADDRESS Station,
+    IN EFI_IPv4_ADDRESS Mask,
+    IN UINT16 StationPort,
+    IN BOOLEAN AcceptBroadcast,
+    OUT EFI_HANDLE *OutChild,
+    OUT EFI_UDP4_PROTOCOL **OutUdp4)
+{
+  EFI_STATUS Status;
+  EFI_SERVICE_BINDING_PROTOCOL *Udp4Sb;
+  EFI_HANDLE Child;
+  EFI_UDP4_PROTOCOL *Udp4;
+  EFI_UDP4_CONFIG_DATA Cfg;
+
+  if ((Controller == NULL) || (OutChild == NULL) || (OutUdp4 == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  *OutChild = NULL;
+  *OutUdp4 = NULL;
+
+  Udp4Sb = NULL;
+  Status = gBS->HandleProtocol(Controller, &gEfiUdp4ServiceBindingProtocolGuid, (VOID **)&Udp4Sb);
+  if (EFI_ERROR(Status) || (Udp4Sb == NULL))
+  {
+    if (EFI_ERROR(Status))
+    {
+      NC_LOG_ERR(NC_E_UDP_OPEN_SB_FAIL, Status, L"HandleProtocol(Udp4ServiceBinding) failed");
+    }
+    return EFI_NOT_FOUND;
+  }
+
+  Child = NULL;
+  Status = Udp4Sb->CreateChild(Udp4Sb, &Child);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  Udp4 = NULL;
+  Status = gBS->HandleProtocol(Child, &gEfiUdp4ProtocolGuid, (VOID **)&Udp4);
+  if (EFI_ERROR(Status) || (Udp4 == NULL))
+  {
+    (VOID) Udp4Sb->DestroyChild(Udp4Sb, Child);
+    return EFI_NOT_FOUND;
+  }
+
+  ZeroMem(&Cfg, sizeof(Cfg));
+  Cfg.AcceptBroadcast = AcceptBroadcast;
+  Cfg.AcceptPromiscuous = FALSE;
+  Cfg.AcceptAnyPort = TRUE;
+  Cfg.AllowDuplicatePort = TRUE;
+  Cfg.TimeToLive = 64;
+  Cfg.DoNotFragment = FALSE;
+  Cfg.ReceiveTimeout = 0;
+  Cfg.TransmitTimeout = 0;
+  Cfg.UseDefaultAddress = FALSE;
+  Cfg.StationAddress = Station;
+  Cfg.SubnetMask = Mask;
+  Cfg.StationPort = StationPort;
+  Cfg.RemotePort = 0;
+
+  Status = Udp4->Configure(Udp4, &Cfg);
+  if (EFI_ERROR(Status))
+  {
+    (VOID) Udp4Sb->DestroyChild(Udp4Sb, Child);
+    return Status;
+  }
+
+  *OutChild = Child;
+  *OutUdp4 = Udp4;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NetCloneCloseUdp4ChildOnController(
+    IN EFI_HANDLE Controller,
+    IN OUT EFI_HANDLE *InOutChild,
+    IN OUT EFI_UDP4_PROTOCOL **InOutUdp4)
+{
+  EFI_SERVICE_BINDING_PROTOCOL *Udp4Sb;
+  EFI_HANDLE Child;
+
+  if ((Controller == NULL) || (InOutChild == NULL) || (InOutUdp4 == NULL))
+  {
+    return;
+  }
+
+  if (*InOutUdp4 != NULL)
+  {
+    (VOID)(*InOutUdp4)->Configure(*InOutUdp4, NULL);
+    *InOutUdp4 = NULL;
+  }
+
+  Child = *InOutChild;
+  if (Child != NULL)
+  {
+    Udp4Sb = NULL;
+    if (!EFI_ERROR(gBS->HandleProtocol(Controller, &gEfiUdp4ServiceBindingProtocolGuid, (VOID **)&Udp4Sb)) && (Udp4Sb != NULL))
+    {
+      (VOID)Udp4Sb->DestroyChild(Udp4Sb, Child);
+    }
+    *InOutChild = NULL;
+  }
+}
+
+STATIC VOID NetCloneCtrlSockCloseOnController(IN EFI_HANDLE Controller, IN OUT NETCLONE_CTRL_SOCKET *S)
+{
+  if (S == NULL)
+  {
+    return;
+  }
+
+  if (S->RxEvent != NULL)
+  {
+    gBS->CloseEvent(S->RxEvent);
+    S->RxEvent = NULL;
+  }
+
+  NetCloneCloseUdp4ChildOnController(Controller, &S->Child, &S->Udp4);
+
+  ZeroMem(&S->RxToken, sizeof(S->RxToken));
+  S->RxDone = FALSE;
+}
+
+typedef struct
+{
+  EFI_HANDLE Child;
+  EFI_UDP4_PROTOCOL *Udp4;
+  EFI_EVENT RxEvent;
+  EFI_UDP4_COMPLETION_TOKEN RxToken;
+  volatile BOOLEAN RxDone;
+} NETCLONE_UDP_RX_SOCKET;
+
+STATIC VOID EFIAPI NetCloneOnUdpRxComplete(IN EFI_EVENT Event, IN VOID *Context)
+{
+  NETCLONE_UDP_RX_SOCKET *S = (NETCLONE_UDP_RX_SOCKET *)Context;
+  (VOID) Event;
+  if (S != NULL)
+  {
+    S->RxDone = TRUE;
+  }
+}
+
+STATIC EFI_STATUS NetCloneUdpArmReceive(IN OUT NETCLONE_UDP_RX_SOCKET *S)
+{
+  EFI_STATUS Status;
+  if ((S == NULL) || (S->Udp4 == NULL) || (S->RxEvent == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  S->RxDone = FALSE;
+  ZeroMem(&S->RxToken, sizeof(S->RxToken));
+  S->RxToken.Event = S->RxEvent;
+  S->RxToken.Packet.RxData = NULL;
+  Status = S->Udp4->Receive(S->Udp4, &S->RxToken);
+  return Status;
+}
+
+STATIC EFI_STATUS NetCloneGetLoadedImageBytes(
+    IN EFI_HANDLE ImageHandle,
+    OUT VOID **OutBase,
+    OUT UINTN *OutSize)
+{
+  EFI_STATUS Status;
+  EFI_LOADED_IMAGE_PROTOCOL *Loaded;
+
+  if ((OutBase == NULL) || (OutSize == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  *OutBase = NULL;
+  *OutSize = 0;
+
+  Loaded = NULL;
+  Status = gBS->HandleProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded);
+  if (EFI_ERROR(Status) || (Loaded == NULL) || (Loaded->ImageBase == NULL) || (Loaded->ImageSize == 0))
+  {
+    return EFI_NOT_FOUND;
+  }
+
+  *OutBase = Loaded->ImageBase;
+  *OutSize = (UINTN)Loaded->ImageSize;
+  return EFI_SUCCESS;
+}
+
+typedef struct
+{
+  BOOLEAN Active;
+  EFI_IPv4_ADDRESS ClientIp;
+  UINT16 ClientPort;
+  UINT16 ServerPort;
+  NETCLONE_UDP_RX_SOCKET Sock;
+  UINT16 BlockSize;
+  UINT16 NextBlock;
+  BOOLEAN AwaitAck0;
+  BOOLEAN WantsOptions;
+  BOOLEAN OptReqBlkSize;
+  BOOLEAN OptReqTsize;
+  UINT32 LastSendTickMs;
+  UINT32 RetryCount;
+  UINTN FileSize;
+  CONST UINT8 *FileBase;
+  BOOLEAN SentLast;
+  NETCLONE_SERVER_STATS *Stats;
+} NETCLONE_TFTP_SESSION;
+
+#define NETCLONE_TFTP_RETX_MS 800u
+#define NETCLONE_TFTP_MAX_RETRIES 25u
+
+STATIC VOID NetCloneTftpCloseSession(IN OUT NETCLONE_TFTP_SESSION *S)
+{
+  if (S == NULL)
+  {
+    return;
+  }
+  ZeroMem(S, sizeof(*S));
+}
+
+STATIC UINT16 NetCloneAllocTftpServerPort(VOID)
+{
+  // Use a stable ephemeral range that avoids well-known ports.
+  // Many TFTP servers use ephemeral ports; the PXE client should accept the server TID.
+  STATIC UINT16 Next = 30000;
+  UINT16 Port = Next;
+  Next++;
+  if (Next < 30000 || Next > 39999)
+  {
+    Next = 30000;
+  }
+  return Port;
+}
+
+STATIC VOID NetCloneTftpCloseSessionOnController(IN EFI_HANDLE Controller, IN OUT NETCLONE_TFTP_SESSION *S)
+{
+  EFI_SERVICE_BINDING_PROTOCOL *Udp4Sb;
+
+  if (S == NULL)
+  {
+    return;
+  }
+
+  if (S->Stats != NULL)
+  {
+    S->Stats->TftpSessionsClosed++;
+  }
+
+  if (S->Sock.RxEvent != NULL)
+  {
+    gBS->CloseEvent(S->Sock.RxEvent);
+    S->Sock.RxEvent = NULL;
+  }
+  if (S->Sock.Udp4 != NULL)
+  {
+    (VOID) S->Sock.Udp4->Configure(S->Sock.Udp4, NULL);
+    S->Sock.Udp4 = NULL;
+  }
+
+  if (S->Sock.Child != NULL)
+  {
+    Udp4Sb = NULL;
+    if (!EFI_ERROR(gBS->HandleProtocol(Controller, &gEfiUdp4ServiceBindingProtocolGuid, (VOID **)&Udp4Sb)) && (Udp4Sb != NULL))
+    {
+      (VOID) Udp4Sb->DestroyChild(Udp4Sb, S->Sock.Child);
+    }
+    S->Sock.Child = NULL;
+  }
+
+  ZeroMem(S, sizeof(*S));
+}
+
+STATIC EFI_STATUS NetCloneTftpStartSession(
+    IN EFI_HANDLE Controller,
+    IN EFI_IPv4_ADDRESS ServerIp,
+    IN EFI_IPv4_ADDRESS Mask,
+    IN EFI_IPv4_ADDRESS ClientIp,
+    IN UINT16 ClientPort,
+    IN CONST UINT8 *FileBase,
+    IN UINTN FileSize,
+    IN UINT16 BlockSize,
+    OUT NETCLONE_TFTP_SESSION *Out)
+{
+  EFI_STATUS Status;
+
+  if ((Out == NULL) || (FileBase == NULL) || (FileSize == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem(Out, sizeof(*Out));
+  Out->Active = TRUE;
+  Out->ClientIp = ClientIp;
+  Out->ClientPort = ClientPort;
+  Out->ServerPort = NetCloneAllocTftpServerPort();
+  Out->BlockSize = (BlockSize == 0) ? 512 : BlockSize;
+  if (Out->BlockSize > 512)
+  {
+    // Keep initial implementation maximally compatible.
+    Out->BlockSize = 512;
+  }
+  Out->NextBlock = 1;
+  Out->AwaitAck0 = FALSE;
+  Out->WantsOptions = FALSE;
+  Out->OptReqBlkSize = FALSE;
+  Out->OptReqTsize = FALSE;
+  Out->LastSendTickMs = 0;
+  Out->RetryCount = 0;
+  Out->FileBase = FileBase;
+  Out->FileSize = FileSize;
+  Out->SentLast = FALSE;
+
+  ZeroMem(&Out->Sock, sizeof(Out->Sock));
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnUdpRxComplete, &Out->Sock, &Out->Sock.RxEvent);
+  if (EFI_ERROR(Status))
+  {
+    Out->Active = FALSE;
+    return Status;
+  }
+
+  Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask, Out->ServerPort, FALSE, &Out->Sock.Child, &Out->Sock.Udp4);
+  if (EFI_ERROR(Status))
+  {
+    gBS->CloseEvent(Out->Sock.RxEvent);
+    ZeroMem(Out, sizeof(*Out));
+    return Status;
+  }
+
+  (VOID) NetCloneUdpArmReceive(&Out->Sock);
+  return EFI_SUCCESS;
+}
+
+STATIC NETCLONE_TFTP_SESSION *NetCloneTftpFindSession(
+    IN OUT NETCLONE_TFTP_SESSION *Sessions,
+    IN UINTN Count,
+    IN EFI_IPv4_ADDRESS ClientIp,
+    IN UINT16 ClientPort)
+{
+  UINTN i;
+  if (Sessions == NULL)
+  {
+    return NULL;
+  }
+  for (i = 0; i < Count; i++)
+  {
+    if (Sessions[i].Active &&
+        (CompareMem(&Sessions[i].ClientIp, &ClientIp, sizeof(ClientIp)) == 0) &&
+        (Sessions[i].ClientPort == ClientPort))
+    {
+      return &Sessions[i];
+    }
+  }
+  return NULL;
+}
+
+STATIC NETCLONE_TFTP_SESSION *NetCloneTftpAllocSession(
+    IN OUT NETCLONE_TFTP_SESSION *Sessions,
+    IN UINTN Count)
+{
+  UINTN i;
+  if (Sessions == NULL)
+  {
+    return NULL;
+  }
+  for (i = 0; i < Count; i++)
+  {
+    if (!Sessions[i].Active)
+    {
+      return &Sessions[i];
+    }
+  }
+  return NULL;
+}
+
+STATIC BOOLEAN NetCloneAsciiEqualsInsensitive(
+    IN CONST CHAR8 *A,
+    IN CONST CHAR8 *B)
+{
+  UINTN i;
+  if ((A == NULL) || (B == NULL))
+  {
+    return FALSE;
+  }
+  for (i = 0; A[i] != 0 && B[i] != 0; i++)
+  {
+    CHAR8 Ca = A[i];
+    CHAR8 Cb = B[i];
+    if (Ca >= 'A' && Ca <= 'Z')
+      Ca = (CHAR8)(Ca - 'A' + 'a');
+    if (Cb >= 'A' && Cb <= 'Z')
+      Cb = (CHAR8)(Cb - 'A' + 'a');
+    if (Ca != Cb)
+    {
+      return FALSE;
+    }
+  }
+  return (BOOLEAN)(A[i] == 0 && B[i] == 0);
+}
+
+STATIC BOOLEAN NetCloneParseU32DecAscii(IN CONST CHAR8 *Str, OUT UINT32 *OutVal)
+{
+  UINT32 Val;
+  UINTN i;
+
+  if ((Str == NULL) || (OutVal == NULL))
+  {
+    return FALSE;
+  }
+
+  Val = 0;
+  if (Str[0] == 0)
+  {
+    return FALSE;
+  }
+
+  for (i = 0; Str[i] != 0; i++)
+  {
+    CHAR8 C = Str[i];
+    if (C < '0' || C > '9')
+    {
+      return FALSE;
+    }
+    if (Val > 0xFFFFFFFFu / 10u)
+    {
+      return FALSE;
+    }
+    Val = (Val * 10u) + (UINT32)(C - '0');
+  }
+
+  *OutVal = Val;
+  return TRUE;
+}
+
+STATIC VOID NetCloneTftpParseRrqOptions(
+    IN CONST UINT8 *Buf,
+    IN UINTN Len,
+    OUT BOOLEAN *OutWantsOptions,
+    OUT UINT16 *OutReqBlockSize,
+    OUT BOOLEAN *OutReqBlkSize,
+    OUT BOOLEAN *OutReqTsize)
+{
+  UINTN i;
+  BOOLEAN Wants;
+  UINT16 ReqBlk;
+  BOOLEAN ReqBlkPresent;
+  BOOLEAN ReqTsizePresent;
+
+  if (OutWantsOptions != NULL)
+  {
+    *OutWantsOptions = FALSE;
+  }
+  if (OutReqBlockSize != NULL)
+  {
+    *OutReqBlockSize = 512;
+  }
+  if (OutReqBlkSize != NULL)
+  {
+    *OutReqBlkSize = FALSE;
+  }
+  if (OutReqTsize != NULL)
+  {
+    *OutReqTsize = FALSE;
+  }
+
+  if ((Buf == NULL) || (Len < 4))
+  {
+    return;
+  }
+
+  // RRQ format: 2 bytes opcode, then filename\0, mode\0, then (opt\0val\0)*
+  i = 2;
+  while (i < Len && Buf[i] != 0)
+    i++;
+  if (i >= Len)
+    return;
+  i++; // NUL
+  while (i < Len && Buf[i] != 0)
+    i++;
+  if (i >= Len)
+    return;
+  i++; // NUL
+
+  Wants = FALSE;
+  ReqBlk = 512;
+  ReqBlkPresent = FALSE;
+  ReqTsizePresent = FALSE;
+
+  while (i < Len)
+  {
+    CONST CHAR8 *Opt;
+    CONST CHAR8 *Val;
+    UINTN OptStart = i;
+    while (i < Len && Buf[i] != 0)
+      i++;
+    if (i >= Len)
+      break;
+    if (i == OptStart)
+    {
+      break;
+    }
+    Opt = (CONST CHAR8 *)&Buf[OptStart];
+    i++; // NUL
+
+    UINTN ValStart = i;
+    while (i < Len && Buf[i] != 0)
+      i++;
+    if (i > Len)
+      break;
+    Val = (CONST CHAR8 *)&Buf[ValStart];
+    if (i >= Len)
+      break;
+    i++; // NUL
+
+    if (NetCloneAsciiEqualsInsensitive(Opt, "blksize"))
+    {
+      UINT32 V;
+      if (NetCloneParseU32DecAscii(Val, &V) && V >= 8 && V <= 2048)
+      {
+        ReqBlk = (UINT16)V;
+        ReqBlkPresent = TRUE;
+      }
+    }
+    else if (NetCloneAsciiEqualsInsensitive(Opt, "tsize"))
+    {
+      // Client requested tsize; value may be 0. We'll respond with actual size.
+      ReqTsizePresent = TRUE;
+    }
+  }
+
+  Wants = (BOOLEAN)(ReqBlkPresent || ReqTsizePresent);
+
+  if (OutWantsOptions != NULL)
+  {
+    *OutWantsOptions = Wants;
+  }
+  if (OutReqBlockSize != NULL)
+  {
+    *OutReqBlockSize = ReqBlk;
+  }
+  if (OutReqBlkSize != NULL)
+  {
+    *OutReqBlkSize = ReqBlkPresent;
+  }
+  if (OutReqTsize != NULL)
+  {
+    *OutReqTsize = ReqTsizePresent;
+  }
+}
+
+STATIC EFI_STATUS NetCloneTftpSendData(IN EFI_UDP4_PROTOCOL *Udp4, IN OUT NETCLONE_TFTP_SESSION *S)
+{
+  UINT8 Packet[4 + 2048];
+  UINTN DataOff;
+  UINTN FileOff;
+  UINTN CopyLen;
+  BOOLEAN WillBeLast;
+
+  if ((Udp4 == NULL) || (S == NULL) || (S->FileBase == NULL) || (S->BlockSize == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  if (S->BlockSize > 2048)
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  // opcode=3
+  //   Packet[0] = 0;
+  //   Packet[1] = 3;
+  //   Packet[2] = (UINT8)((S->NextBlock >> 8) & 0xFF);
+  //   Packet[3] = (UINT8)(S->NextBlock & 0xFF);
+  //   DataOff = 4;
+  // --- START FIX: Endianness Correction ---
+
+  //   // 1. צור מצביע עזר שרואה את הפאקט כמספרים של 16 ביט
+  //   UINT16 *Header = (UINT16 *)Packet;
+
+  //   // 2. כתוב את ה-OpCode 3 בצורה הפוכה (Big Endian)
+  //   // זה כותב בפועל לבייטים 0 ו-1 של Packet
+  //   Header[0] = SwapBytes16(3);
+
+  //   // 3. כתוב את מספר הבלוק בצורה הפוכה
+  //   // זה כותב בפועל לבייטים 2 ו-3 של Packet
+  //   Header[1] = SwapBytes16((UINT16)S->NextBlock);
+
+  //   // 4. נקודת ההתחלה של המידע נשארת אחרי 4 בייטים
+  //   DataOff = 4;
+
+  //   // --- END FIX ---
+
+  // opcode=3 (Big Endian: 00 03)
+  Packet[0] = 0;
+  Packet[1] = 3;
+
+  // Block Number (Big Endian)
+  Packet[2] = (UINT8)((S->NextBlock >> 8) & 0xFF);
+  Packet[3] = (UINT8)(S->NextBlock & 0xFF);
+
+  DataOff = 4;
+
+  FileOff = ((UINTN)(S->NextBlock - 1)) * (UINTN)S->BlockSize;
+  if (FileOff >= S->FileSize)
+  {
+    CopyLen = 0;
+  }
+  else
+  {
+    UINTN Rem = S->FileSize - FileOff;
+    CopyLen = (Rem > (UINTN)S->BlockSize) ? (UINTN)S->BlockSize : Rem;
+    CopyMem(&Packet[DataOff], S->FileBase + FileOff, CopyLen);
+  }
+
+  if (CopyLen < (UINTN)S->BlockSize)
+  {
+    S->SentLast = TRUE;
+  }
+
+  WillBeLast = (CopyLen < (UINTN)S->BlockSize);
+
+  if (S->Stats != NULL)
+  {
+    S->Stats->TftpDataTx++;
+  }
+
+  if (((S->NextBlock == 1) || WillBeLast) && ((S->Stats == NULL) || S->Stats->Verbose))
+  {
+    Print(
+        L"TFTP TX DATA blk=%u len=%u -> %d.%d.%d.%d:%u (src=%u)\n",
+        (UINT32)S->NextBlock,
+        (UINT32)CopyLen,
+        S->ClientIp.Addr[0], S->ClientIp.Addr[1], S->ClientIp.Addr[2], S->ClientIp.Addr[3],
+        (UINT32)S->ClientPort,
+        (UINT32)S->ServerPort);
+  }
+
+  {
+    EFI_STATUS Status;
+    Status = NetCloneUdp4SendBlockingFrom(Udp4, S->ServerPort, S->ClientIp, S->ClientPort, Packet, DataOff + CopyLen);
+    return Status;
+  }
+}
+
+STATIC EFI_STATUS NetCloneTftpSendOack(IN EFI_UDP4_PROTOCOL *Udp4, IN NETCLONE_TFTP_SESSION *S)
+{
+  UINT8 Packet[128]; // באפר קטן מספיק ל-OACK
+  UINTN Off;
+  CHAR8 Val[32];
+  UINTN Need;
+
+  if ((Udp4 == NULL) || (S == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  // 1. בנה את הכותרת ידנית (בטוח יותר מ-SwapBytes)
+  Off = 0;
+  Packet[Off++] = 0;
+  Packet[Off++] = 6; // OpCode 6 (OACK)
+
+  // RFC2347: only include options that were requested in RRQ.
+  if (S->OptReqBlkSize)
+  {
+    Need = AsciiStrLen("blksize") + 1;
+    if (Off + Need >= sizeof(Packet))
+    {
+      return EFI_BUFFER_TOO_SMALL;
+    }
+    CopyMem(&Packet[Off], "blksize", Need);
+    Off += Need;
+
+    AsciiSPrint(Val, sizeof(Val), "%u", (UINT32)S->BlockSize);
+    Need = AsciiStrLen(Val) + 1;
+    if (Off + Need >= sizeof(Packet))
+    {
+      return EFI_BUFFER_TOO_SMALL;
+    }
+    CopyMem(&Packet[Off], Val, Need);
+    Off += Need;
+  }
+
+  if (S->OptReqTsize)
+  {
+    Need = AsciiStrLen("tsize") + 1;
+    if (Off + Need >= sizeof(Packet))
+    {
+      return EFI_BUFFER_TOO_SMALL;
+    }
+    CopyMem(&Packet[Off], "tsize", Need);
+    Off += Need;
+
+    AsciiSPrint(Val, sizeof(Val), "%u", (UINT32)S->FileSize);
+    Need = AsciiStrLen(Val) + 1;
+    if (Off + Need >= sizeof(Packet))
+    {
+      return EFI_BUFFER_TOO_SMALL;
+    }
+    CopyMem(&Packet[Off], Val, Need);
+    Off += Need;
+  }
+
+  {
+    EFI_STATUS Status;
+
+    if (S->Stats != NULL)
+    {
+      S->Stats->TftpOackTx++;
+    }
+
+    if ((S->Stats == NULL) || S->Stats->Verbose)
+    {
+      Print(
+          L"TFTP TX OACK blksize=%u tsize=%u -> %d.%d.%d.%d:%u (src=%u)\n",
+          (UINT32)S->BlockSize,
+          (UINT32)S->FileSize,
+          S->ClientIp.Addr[0], S->ClientIp.Addr[1], S->ClientIp.Addr[2], S->ClientIp.Addr[3],
+          (UINT32)S->ClientPort,
+          (UINT32)S->ServerPort);
+    }
+    Status = NetCloneUdp4SendBlockingFrom(Udp4, S->ServerPort, S->ClientIp, S->ClientPort, Packet, Off);
+    return Status;
+  }
+}
+
+STATIC VOID NetCloneTftpHandleAck(
+    IN EFI_HANDLE Controller,
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT NETCLONE_TFTP_SESSION *S,
+    IN UINT16 AckBlock,
+    IN UINT32 TickMs)
+{
+  if ((Udp4 == NULL) || (S == NULL) || !S->Active)
+  {
+    return;
+  }
+
+  if (S->Stats != NULL)
+  {
+    S->Stats->TftpAckRx++;
+  }
+
+  // RFC2347: if we sent OACK, client must ACK block 0 before DATA(1).
+  if (S->AwaitAck0)
+  {
+    if (AckBlock == 0)
+    {
+      S->AwaitAck0 = FALSE;
+      S->RetryCount = 0;
+      S->NextBlock = 1;
+      if (!EFI_ERROR(NetCloneTftpSendData(Udp4, S)))
+      {
+        S->LastSendTickMs = TickMs;
+      }
+    }
+    return;
+  }
+
+  if (AckBlock == S->NextBlock)
+  {
+    if (AckBlock == 1)
+    {
+      if ((S->Stats == NULL) || S->Stats->Verbose)
+      {
+        Print(L"TFTP ACK1 from %d.%d.%d.%d:%u\n", S->ClientIp.Addr[0], S->ClientIp.Addr[1], S->ClientIp.Addr[2], S->ClientIp.Addr[3], (UINT32)S->ClientPort);
+      }
+    }
+    S->RetryCount = 0;
+    if (S->SentLast)
+    {
+      if ((S->Stats == NULL) || S->Stats->Verbose)
+      {
+        Print(L"TFTP done for %d.%d.%d.%d\n", S->ClientIp.Addr[0], S->ClientIp.Addr[1], S->ClientIp.Addr[2], S->ClientIp.Addr[3]);
+      }
+      NetCloneTftpCloseSessionOnController(Controller, S);
+    }
+    else
+    {
+      S->NextBlock++;
+      if (!EFI_ERROR(NetCloneTftpSendData(Udp4, S)))
+      {
+        S->LastSendTickMs = TickMs;
+      }
+    }
+  }
+}
+
+STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *ImgPath)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  EFI_HANDLE Controller;
+  EFI_IPv4_ADDRESS ServerIp;
+  EFI_IPv4_ADDRESS Mask;
+  EFI_IPv4_ADDRESS PoolStart;
+  EFI_IPv4_ADDRESS PoolEnd;
+  EFI_IPv4_ADDRESS Broadcast;
+  VOID *BootBase;
+  UINTN BootSize;
+
+  NETCLONE_UDP_RX_SOCKET Dhcp;
+  NETCLONE_UDP_RX_SOCKET Proxy;
+  NETCLONE_UDP_RX_SOCKET TftpListen;
+  NETCLONE_DHCP_LEASE Leases[32];
+  NETCLONE_TFTP_SESSION Sessions[16];
+
+  UINTN i;
+  UINT32 TickMs;
+  NETCLONE_SERVER_STATS Stats;
+  BOOLEAN Quiet;
+  // Final sender pacing settings.
+  // Defaults are conservative; auto-negotiation will override when clients report.
+  // 50
+  UINTN FinalDelay = 5u;
+  // 1
+  UINTN FinalBurst = 4u;
+
+  // UINTN FinalBurst = 1u; // שורה קיימת
+
+  // --- הוסף את השורה הזו ---
+  // -------------------------
+
+  ZeroMem(&Dhcp, sizeof(Dhcp));
+  ZeroMem(&Proxy, sizeof(Proxy));
+  ZeroMem(&TftpListen, sizeof(TftpListen));
+  ZeroMem(Leases, sizeof(Leases));
+  ZeroMem(Sessions, sizeof(Sessions));
+
+  TickMs = 0;
+
+  ZeroMem(&Stats, sizeof(Stats));
+  Stats.DashboardEnabled = TRUE;
+  Stats.Verbose = FALSE;
+  gServerStats = &Stats;
+  gServerTickMs = 0;
+
+  Broadcast.Addr[0] = 255;
+  Broadcast.Addr[1] = 255;
+  Broadcast.Addr[2] = 255;
+  Broadcast.Addr[3] = 255;
+
+  Handles = NULL;
+  HandleCount = 0;
+
+  // Best-effort: ensure NIC drivers/controllers are connected so the IP/UDP stack can be installed.
+  // Some OVMF builds do not dispatch the full network stack until something connects the NIC.
+  NetCloneConnectAllNics();
+
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiUdp4ServiceBindingProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status) || HandleCount == 0)
+  {
+    // Retry once after a short stall to allow any newly connected drivers to install protocols.
+    gBS->Stall(300000);
+    if (Handles != NULL)
+    {
+      FreePool(Handles);
+      Handles = NULL;
+    }
+    HandleCount = 0;
+    Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiUdp4ServiceBindingProtocolGuid, NULL, &HandleCount, &Handles);
+  }
+
+  if (EFI_ERROR(Status) || HandleCount == 0)
+  {
+    if (Handles != NULL)
+      FreePool(Handles);
+    Print(L"No UDP4 service binding found. Enable UEFI Network Stack.\n");
+    return EFI_NOT_FOUND;
+  }
+  Controller = Handles[0];
+  FreePool(Handles);
+
+  Status = NetCloneGetLoadedImageBytes(ImageHandle, &BootBase, &BootSize);
+  if (EFI_ERROR(Status))
+  {
+    Print(L"Cannot access loaded image bytes: %r\n", Status);
+    return Status;
+  }
+
+  Print(L"\nServer mode (AUTO): this EFI runs PXE (DHCP+TFTP) and can multicast-send an image.\n");
+  Print(L"No manual IP settings are required.\n");
+  Print(L"Clients PXE boot this same NetClone EFI, then choose mode [3] to receive multicast.\n\n");
+
+  // Automatic server network configuration (no prompts).
+  // In an isolated switch/VLAN with no other DHCP server, the main station must choose a stable IP.
+  // Default: 192.168.10.1/24, pool 192.168.10.100-200.
+  ZeroMem(&ServerIp, sizeof(ServerIp));
+  ZeroMem(&Mask, sizeof(Mask));
+  ZeroMem(&PoolStart, sizeof(PoolStart));
+  ZeroMem(&PoolEnd, sizeof(PoolEnd));
+  ServerIp.Addr[0] = 192;
+  ServerIp.Addr[1] = 168;
+  ServerIp.Addr[2] = 10;
+  ServerIp.Addr[3] = 1;
+  Mask.Addr[0] = 255;
+  Mask.Addr[1] = 255;
+  Mask.Addr[2] = 255;
+  Mask.Addr[3] = 0;
+  PoolStart.Addr[0] = 192;
+  PoolStart.Addr[1] = 168;
+  PoolStart.Addr[2] = 10;
+  PoolStart.Addr[3] = 100;
+  PoolEnd.Addr[0] = 192;
+  PoolEnd.Addr[1] = 168;
+  PoolEnd.Addr[2] = 10;
+  PoolEnd.Addr[3] = 200;
+
+  // Open DHCP and TFTP listeners.
+  Dhcp.Child = NULL;
+  Dhcp.Udp4 = NULL;
+  Dhcp.RxEvent = NULL;
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnUdpRxComplete, &Dhcp, &Dhcp.RxEvent);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask, NETCLONE_DHCP_SERVER_PORT, TRUE, &Dhcp.Child, &Dhcp.Udp4);
+  if (EFI_ERROR(Status))
+  {
+    Print(L"DHCP UDP bind failed: %r\n", Status);
+    gBS->CloseEvent(Dhcp.RxEvent);
+    return Status;
+  }
+  (VOID) NetCloneUdpArmReceive(&Dhcp);
+
+  // ProxyDHCP (PXE) listener. Helps when another DHCP server assigns IPs.
+  Proxy.Child = NULL;
+  Proxy.Udp4 = NULL;
+  Proxy.RxEvent = NULL;
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnUdpRxComplete, &Proxy, &Proxy.RxEvent);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask, NETCLONE_PXE_PROXY_PORT, TRUE, &Proxy.Child, &Proxy.Udp4);
+  if (EFI_ERROR(Status))
+  {
+    Print(L"ProxyDHCP UDP bind failed: %r\n", Status);
+    gBS->CloseEvent(Proxy.RxEvent);
+    return Status;
+  }
+  (VOID) NetCloneUdpArmReceive(&Proxy);
+
+  TftpListen.Child = NULL;
+  TftpListen.Udp4 = NULL;
+  TftpListen.RxEvent = NULL;
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnUdpRxComplete, &TftpListen, &TftpListen.RxEvent);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask, NETCLONE_TFTP_PORT, FALSE, &TftpListen.Child, &TftpListen.Udp4);
+  if (EFI_ERROR(Status))
+  {
+    Print(L"TFTP UDP bind failed: %r\n", Status);
+    gBS->CloseEvent(TftpListen.RxEvent);
+    return Status;
+  }
+  (VOID) NetCloneUdpArmReceive(&TftpListen);
+
+  Print(L"PXE server running on %d.%d.%d.%d (DHCP 67, ProxyDHCP 4011, TFTP 69).\n",
+        ServerIp.Addr[0], ServerIp.Addr[1], ServerIp.Addr[2], ServerIp.Addr[3]);
+  Print(L"Auto config: %d.%d.%d.%d/%d.%d.%d.%d  Pool %d.%d.%d.%d-%d.%d.%d.%d\n",
+        ServerIp.Addr[0], ServerIp.Addr[1], ServerIp.Addr[2], ServerIp.Addr[3],
+        Mask.Addr[0], Mask.Addr[1], Mask.Addr[2], Mask.Addr[3],
+        PoolStart.Addr[0], PoolStart.Addr[1], PoolStart.Addr[2], PoolStart.Addr[3],
+        PoolEnd.Addr[0], PoolEnd.Addr[1], PoolEnd.Addr[2], PoolEnd.Addr[3]);
+  Print(L"Press 'S'/Enter to multicast-send image once. Press 'C' to calibrate NACK (trash). Press 'D' to toggle dashboard. Press 'Q' to quit.\n");
+  if (ImgPath != NULL)
+  {
+    Print(L"Selected image to send: %s\n", ImgPath);
+  }
+
+  for (;;)
+  {
+    EFI_INPUT_KEY K;
+    BOOLEAN HasKey;
+
+    ZeroMem(&K, sizeof(K));
+    HasKey = FALSE;
+
+    gServerTickMs = TickMs;
+    Quiet = (gServerStats != NULL && gServerStats->DashboardEnabled && !gServerStats->Verbose);
+
+    // Poll sockets.
+    if (Dhcp.Udp4 != NULL)
+    {
+      (VOID) Dhcp.Udp4->Poll(Dhcp.Udp4);
+    }
+    if (Proxy.Udp4 != NULL)
+    {
+      (VOID) Proxy.Udp4->Poll(Proxy.Udp4);
+    }
+    if (TftpListen.Udp4 != NULL)
+    {
+      (VOID) TftpListen.Udp4->Poll(TftpListen.Udp4);
+    }
+
+    // Poll active TFTP sessions (ephemeral ports).
+    for (i = 0; i < (sizeof(Sessions) / sizeof(Sessions[0])); i++)
+    {
+      if (Sessions[i].Active && Sessions[i].Sock.Udp4 != NULL)
+      {
+        (VOID) Sessions[i].Sock.Udp4->Poll(Sessions[i].Sock.Udp4);
+      }
+    }
+
+    HasKey = NetCloneTryReadKey(&K);
+
+    if (HasKey)
+    {
+      if (K.UnicodeChar == L'q' || K.UnicodeChar == L'Q')
+      {
+        break;
+      }
+      if (K.UnicodeChar == L'd' || K.UnicodeChar == L'D')
+      {
+        if (gServerStats != NULL)
+        {
+          gServerStats->DashboardEnabled = (BOOLEAN)!gServerStats->DashboardEnabled;
+          gServerStats->LastRenderTickMs = 0;
+          gServerStats->DashLastClearTickMs = 0;
+
+          if (gST != NULL && gST->ConOut != NULL)
+          {
+            (VOID) gST->ConOut->ClearScreen(gST->ConOut);
+            (VOID) gST->ConOut->SetCursorPosition(gST->ConOut, 0, 0);
+          }
+          Print(L"Dashboard %s\n", gServerStats->DashboardEnabled ? L"ON" : L"OFF");
+        }
+      }
+      if (K.UnicodeChar == L'c' || K.UnicodeChar == L'C')
+      {
+        EFI_HANDLE UdpChild;
+        EFI_UDP4_PROTOCOL *Udp4;
+        NETCLONE_CTRL_SOCKET CtrlSock;
+        BOOLEAN StartReal;
+
+        UdpChild = NULL;
+        Udp4 = NULL;
+        ZeroMem(&CtrlSock, sizeof(CtrlSock));
+        StartReal = FALSE;
+
+        if (!Quiet)
+        {
+          Print(L"\nEntering NACK calibration...\n");
+        }
+
+        Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask, 0, FALSE, &UdpChild, &Udp4);
+        if (EFI_ERROR(Status))
+        {
+          Print(L"UDP4 init failed: %r\n", Status);
+        }
+        else
+        {
+          // Start unicast control listener for NACK requests.
+          Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnCtrlRxComplete, &CtrlSock, &CtrlSock.RxEvent);
+          if (!EFI_ERROR(Status))
+          {
+            Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask, (UINT16)NETCLONE_CTRL_PORT, FALSE, &CtrlSock.Child, &CtrlSock.Udp4);
+            if (!EFI_ERROR(Status))
+            {
+              (VOID) NetCloneCtrlArmReceive(&CtrlSock);
+            }
+          }
+
+          if (CtrlSock.Udp4 == NULL)
+          {
+            Print(L"Control socket init failed; cannot calibrate safely.\n");
+            NetCloneCtrlSockCloseOnController(Controller, &CtrlSock);
+            NetCloneCloseUdp4ChildOnController(Controller, &UdpChild, &Udp4);
+            continue;
+          }
+
+          // Ensure we have a sane starting point.
+          if (FinalDelay < 5u)
+            FinalDelay = 5u;
+          if (FinalBurst < 4u)
+            FinalBurst = 4u;
+
+          (VOID) NetCloneServerRunNackCalibration(Udp4, &CtrlSock, gServerStats, &FinalDelay, &FinalBurst, &StartReal);
+
+          if (StartReal && ImgPath != NULL)
+          {
+            // Flush any calibration-era control traffic by reopening the control socket.
+            // This avoids spending the first seconds of the real stream servicing old calibration NACKs.
+            NetCloneCtrlSockCloseOnController(Controller, &CtrlSock);
+            Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnCtrlRxComplete, &CtrlSock, &CtrlSock.RxEvent);
+            if (!EFI_ERROR(Status))
+            {
+              Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask, (UINT16)NETCLONE_CTRL_PORT, FALSE, &CtrlSock.Child, &CtrlSock.Udp4);
+              if (!EFI_ERROR(Status))
+              {
+                (VOID)NetCloneCtrlArmReceive(&CtrlSock);
+              }
+            }
+            if (CtrlSock.Udp4 == NULL)
+            {
+              Print(L"Control socket reopen failed; aborting real send.\n");
+              NetCloneCtrlSockCloseOnController(Controller, &CtrlSock);
+              NetCloneCloseUdp4ChildOnController(Controller, &UdpChild, &Udp4);
+              continue;
+            }
+
+            if (NETCLONE_PRE_STREAM_DELAY_US != 0)
+            {
+              if (!Quiet)
+              {
+                Print(L"[AUTO] Waiting %u ms for clients to settle...\n", (UINT32)(NETCLONE_PRE_STREAM_DELAY_US / 1000u));
+              }
+              gBS->Stall(NETCLONE_PRE_STREAM_DELAY_US);
+            }
+
+            if (!Quiet)
+            {
+              Print(L"\nStarting real multicast send...\n");
+            }
+            Status = NetCloneSendImageFileMulticast(Udp4, &CtrlSock, Root, ImgPath, FinalDelay, FinalBurst, gServerStats);
+            if (!Quiet)
+            {
+              Print(L"Multicast send finished: %r\n", Status);
+              Print(L"PXE server continues. Press 'S' to resend.\n");
+            }
+          }
+          else if (StartReal && ImgPath == NULL)
+          {
+            Print(L"No image selected; cannot start real send.\n");
+          }
+
+          NetCloneCtrlSockCloseOnController(Controller, &CtrlSock);
+          NetCloneCloseUdp4ChildOnController(Controller, &UdpChild, &Udp4);
+        }
+
+        continue;
+      }
+      if (((K.UnicodeChar == L's' || K.UnicodeChar == L'S') || (K.UnicodeChar == L'\r') || (K.UnicodeChar == L'\n')) && (ImgPath != NULL))
+      {
+        EFI_HANDLE UdpChild;
+        EFI_UDP4_PROTOCOL *Udp4;
+        NETCLONE_CTRL_SOCKET CtrlSock;
+
+        if (!Quiet)
+        {
+          Print(L"\nStarting multicast send using Server IP...\n");
+        }
+
+        // הערה: לא עושים ConnectAllNics כי הרשת כבר עובדת
+
+        UdpChild = NULL;
+        Udp4 = NULL;
+
+        ZeroMem(&CtrlSock, sizeof(CtrlSock));
+        CtrlSock.Child = NULL;
+        CtrlSock.Udp4 = NULL;
+        CtrlSock.RxEvent = NULL;
+
+        // --- תיקון: שימוש ב-IP הסטטי של השרת ---
+        // אנו משתמשים בפונקציית העזר OnController עם הנתונים הידועים (ServerIp).
+        // פורט 0 אומר למערכת לבחור פורט שליחה רנדומלי (Ephemeral).
+        Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask, 0, FALSE, &UdpChild, &Udp4);
+        // ----------------------------------------
+        if (EFI_ERROR(Status))
+        {
+          Print(L"UDP4 init failed: %r\n", Status);
+        }
+        else
+        {
+          // Start unicast control listener for NACK requests.
+          Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnCtrlRxComplete, &CtrlSock, &CtrlSock.RxEvent);
+          if (!EFI_ERROR(Status))
+          {
+            Status = NetCloneOpenUdp4OnController(Controller, ServerIp, Mask, (UINT16)NETCLONE_CTRL_PORT, FALSE, &CtrlSock.Child, &CtrlSock.Udp4);
+            if (!EFI_ERROR(Status))
+            {
+              (VOID) NetCloneCtrlArmReceive(&CtrlSock);
+            }
+          }
+
+          // Step 0: Optional auto-tune hook (currently returns defaults)
+          {
+            UINTN SuggestedDelay = 0;
+            UINTN SuggestedBurst = 0;
+            (VOID) NetCloneServerAutoNegotiate(Udp4, &CtrlSock, gServerStats, &SuggestedDelay, &SuggestedBurst);
+            if (SuggestedDelay != 0)
+              FinalDelay = SuggestedDelay;
+            if (SuggestedBurst != 0)
+              FinalBurst = SuggestedBurst;
+          }
+          if (NETCLONE_PRE_STREAM_DELAY_US != 0)
+          {
+            if (!Quiet)
+            {
+              Print(L"[AUTO] Waiting %u ms for clients to settle...\n", (UINT32)(NETCLONE_PRE_STREAM_DELAY_US / 1000u));
+            }
+            gBS->Stall(NETCLONE_PRE_STREAM_DELAY_US);
+          }
+
+          // Step 1: Real send using the negotiated settings
+          Status = NetCloneSendImageFileMulticast(Udp4, &CtrlSock, Root, ImgPath, FinalDelay, FinalBurst, gServerStats);
+
+          NetCloneCtrlSockCloseOnController(Controller, &CtrlSock);
+          NetCloneCloseUdp4ChildOnController(Controller, &UdpChild, &Udp4);
+        }
+        if (!Quiet)
+        {
+          Print(L"Multicast send finished: %r\n", Status);
+          Print(L"PXE server continues. Press 'S' to resend.\n");
+        }
+      }
+    }
+
+    // DHCP packet ready?
+    if (Dhcp.RxDone)
+    {
+      EFI_UDP4_RECEIVE_DATA *Rx = Dhcp.RxToken.Packet.RxData;
+      Dhcp.RxDone = FALSE;
+
+      if ((Rx != NULL) && (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
+      {
+        UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
+        UINTN Len = Rx->DataLength;
+        NETCLONE_DHCP_HDR *Req = (NETCLONE_DHCP_HDR *)Buf;
+        UINT32 Magic = SwapBytes32(Req->Magic);
+
+        if (Magic == NETCLONE_DHCP_MAGIC_COOKIE)
+        {
+          UINT8 MsgType;
+          UINTN OptOff;
+          UINTN OptLen;
+          NETCLONE_DHCP_LEASE *Lease;
+          UINT8 Reply[600];
+          NETCLONE_DHCP_HDR *Rep;
+          UINT8 Mt;
+          EFI_IPv4_ADDRESS Yi;
+          UINT32 LeaseTime;
+          UINT8 ServerId[4];
+          UINT8 Subnet[4];
+
+          OptOff = (UINTN)((UINT8 *)Req->Options - Buf);
+          OptLen = (Len > OptOff) ? (Len - OptOff) : 0;
+          MsgType = NetCloneDhcpGetMsgType(Req->Options, OptLen);
+
+          Lease = NetCloneFindOrAllocLease(Leases, sizeof(Leases) / sizeof(Leases[0]), Req->Chaddr, Req->Hlen, PoolStart, PoolEnd);
+          if (Lease != NULL)
+          {
+            Yi = Lease->Ip;
+            if (gServerStats != NULL)
+            {
+              gServerStats->DhcpRx++;
+              NetCloneServerStatsTouchClient(Yi, TickMs, TRUE, FALSE, FALSE, FALSE);
+            }
+
+            if (!Quiet)
+            {
+              Print(L"DHCP: type=%u -> %d.%d.%d.%d\n", (UINT32)MsgType, Yi.Addr[0], Yi.Addr[1], Yi.Addr[2], Yi.Addr[3]);
+            }
+
+            ZeroMem(Reply, sizeof(Reply));
+            Rep = (NETCLONE_DHCP_HDR *)Reply;
+            Rep->Op = 2; // BOOTREPLY
+            Rep->Htype = Req->Htype;
+            Rep->Hlen = Req->Hlen;
+            Rep->Hops = 0;
+            Rep->Xid = Req->Xid;
+            Rep->Secs = 0;
+            Rep->Flags = Req->Flags;
+            Rep->Ciaddr = 0;
+            Rep->Yiaddr = SwapBytes32(NetCloneIpv4ToU32(Yi));
+            Rep->Siaddr = SwapBytes32(NetCloneIpv4ToU32(ServerIp));
+            Rep->Giaddr = 0;
+            CopyMem(Rep->Chaddr, Req->Chaddr, sizeof(Rep->Chaddr));
+            // Offer boot filename.
+            {
+              CONST CHAR8 *Boot = "EFI/BOOT/BOOTX64.EFI";
+              UINTN j;
+              for (j = 0; j < 127 && Boot[j] != 0; j++)
+              {
+                Rep->File[j] = (UINT8)Boot[j];
+              }
+              Rep->File[127] = 0;
+            }
+            Rep->Magic = SwapBytes32(NETCLONE_DHCP_MAGIC_COOKIE);
+
+            // Options
+            OptOff = (UINTN)((UINT8 *)Rep->Options - Reply);
+            OptLen = sizeof(Reply);
+
+            if (MsgType == 1)
+            {
+              Mt = 2; // OFFER
+              if (gServerStats != NULL)
+                gServerStats->DhcpOfferTx++;
+            }
+            else if (MsgType == 3)
+            {
+              Mt = 5; // ACK
+              if (gServerStats != NULL)
+                gServerStats->DhcpAckTx++;
+            }
+            else
+            {
+              Mt = 2;
+              if (gServerStats != NULL)
+                gServerStats->DhcpOfferTx++;
+            }
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 53, &Mt, 1);
+
+            // Server identifier
+            ServerId[0] = ServerIp.Addr[0];
+            ServerId[1] = ServerIp.Addr[1];
+            ServerId[2] = ServerIp.Addr[2];
+            ServerId[3] = ServerIp.Addr[3];
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 54, ServerId, 4);
+
+            // Subnet mask
+            Subnet[0] = Mask.Addr[0];
+            Subnet[1] = Mask.Addr[1];
+            Subnet[2] = Mask.Addr[2];
+            Subnet[3] = Mask.Addr[3];
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 1, Subnet, 4);
+
+            // Router (default gateway) -> server itself
+            {
+              UINT8 RouterOpt[4];
+              RouterOpt[0] = ServerIp.Addr[0];
+              RouterOpt[1] = ServerIp.Addr[1];
+              RouterOpt[2] = ServerIp.Addr[2];
+              RouterOpt[3] = ServerIp.Addr[3];
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 3, RouterOpt, 4);
+            }
+
+            // DNS -> server itself
+            {
+              UINT8 DnsOpt[4];
+              DnsOpt[0] = ServerIp.Addr[0];
+              DnsOpt[1] = ServerIp.Addr[1];
+              DnsOpt[2] = ServerIp.Addr[2];
+              DnsOpt[3] = ServerIp.Addr[3];
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 6, DnsOpt, 4);
+            }
+
+            // Broadcast address
+            {
+              UINT8 BcOpt[4];
+              BcOpt[0] = 192;
+              BcOpt[1] = 168;
+              BcOpt[2] = 10;
+              BcOpt[3] = 255;
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 28, BcOpt, 4);
+            }
+
+            // Lease time
+            LeaseTime = SwapBytes32(3600);
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 51, &LeaseTime, 4);
+
+            // Bootfile name (option 67). Many PXE clients also accept the DHCP 'file' field.
+            {
+              CONST CHAR8 *BootName = "EFI/BOOT/BOOTX64.EFI";
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 67, BootName, (UINT8)AsciiStrLen(BootName));
+            }
+
+            // TFTP server name (option 66). Some PXE clients require this even if siaddr/file are set.
+            {
+              CHAR8 TftpName[32];
+              AsciiSPrint(TftpName, sizeof(TftpName), "%u.%u.%u.%u",
+                          (UINT32)ServerIp.Addr[0], (UINT32)ServerIp.Addr[1], (UINT32)ServerIp.Addr[2], (UINT32)ServerIp.Addr[3]);
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 66, TftpName, (UINT8)AsciiStrLen(TftpName));
+            }
+
+            // End
+            if (OptOff < OptLen)
+            {
+              Reply[OptOff++] = 0xFF;
+            }
+
+            (VOID) NetCloneUdp4SendBlockingFrom(Dhcp.Udp4, NETCLONE_DHCP_SERVER_PORT, Broadcast, NETCLONE_DHCP_CLIENT_PORT, Reply, OptOff);
+          }
+        }
+      }
+
+      if (Rx != NULL)
+      {
+        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+      }
+      (VOID) NetCloneUdpArmReceive(&Dhcp);
+    }
+
+    // ProxyDHCP packet ready?
+    if (Proxy.RxDone)
+    {
+      EFI_UDP4_RECEIVE_DATA *Rx = Proxy.RxToken.Packet.RxData;
+      Proxy.RxDone = FALSE;
+
+      if ((Rx != NULL) && (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
+      {
+        UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
+        UINTN Len = Rx->DataLength;
+        NETCLONE_DHCP_HDR *Req = (NETCLONE_DHCP_HDR *)Buf;
+        UINT32 Magic = SwapBytes32(Req->Magic);
+
+        if (Magic == NETCLONE_DHCP_MAGIC_COOKIE)
+        {
+          UINT8 MsgType;
+          UINTN OptOff;
+          UINTN OptLen;
+          UINT8 Reply[600];
+          NETCLONE_DHCP_HDR *Rep;
+          UINT8 Mt;
+          UINT32 LeaseTime;
+          UINT8 ServerId[4];
+          UINT8 Subnet[4];
+
+          OptOff = (UINTN)((UINT8 *)Req->Options - Buf);
+          OptLen = (Len > OptOff) ? (Len - OptOff) : 0;
+          MsgType = NetCloneDhcpGetMsgType(Req->Options, OptLen);
+
+          if (gServerStats != NULL)
+          {
+            gServerStats->ProxyRx++;
+            NetCloneServerStatsTouchClient(Rx->UdpSession.SourceAddress, TickMs, FALSE, TRUE, FALSE, FALSE);
+          }
+
+          if (!Quiet)
+          {
+            Print(L"ProxyDHCP: type=%u\n", (UINT32)MsgType);
+          }
+
+          ZeroMem(Reply, sizeof(Reply));
+          Rep = (NETCLONE_DHCP_HDR *)Reply;
+          Rep->Op = 2; // BOOTREPLY
+          Rep->Htype = Req->Htype;
+          Rep->Hlen = Req->Hlen;
+          Rep->Hops = 0;
+          Rep->Xid = Req->Xid;
+          Rep->Secs = 0;
+          Rep->Flags = Req->Flags;
+          Rep->Ciaddr = 0;
+          Rep->Yiaddr = 0; // ProxyDHCP does not assign an IP
+          Rep->Siaddr = SwapBytes32(NetCloneIpv4ToU32(ServerIp));
+          Rep->Giaddr = 0;
+          CopyMem(Rep->Chaddr, Req->Chaddr, sizeof(Rep->Chaddr));
+          {
+            CONST CHAR8 *Boot = "EFI/BOOT/BOOTX64.EFI";
+            UINTN j;
+            for (j = 0; j < 127 && Boot[j] != 0; j++)
+            {
+              Rep->File[j] = (UINT8)Boot[j];
+            }
+            Rep->File[127] = 0;
+          }
+          Rep->Magic = SwapBytes32(NETCLONE_DHCP_MAGIC_COOKIE);
+
+          OptOff = (UINTN)((UINT8 *)Rep->Options - Reply);
+          OptLen = sizeof(Reply);
+
+          if (MsgType == 1)
+          {
+            Mt = 2; // OFFER
+            if (gServerStats != NULL)
+              gServerStats->ProxyOfferTx++;
+          }
+          else if (MsgType == 3)
+          {
+            Mt = 5; // ACK
+            if (gServerStats != NULL)
+              gServerStats->ProxyAckTx++;
+          }
+          else
+          {
+            Mt = 2;
+            if (gServerStats != NULL)
+              gServerStats->ProxyOfferTx++;
+          }
+          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 53, &Mt, 1);
+
+          ServerId[0] = ServerIp.Addr[0];
+          ServerId[1] = ServerIp.Addr[1];
+          ServerId[2] = ServerIp.Addr[2];
+          ServerId[3] = ServerIp.Addr[3];
+          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 54, ServerId, 4);
+
+          Subnet[0] = Mask.Addr[0];
+          Subnet[1] = Mask.Addr[1];
+          Subnet[2] = Mask.Addr[2];
+          Subnet[3] = Mask.Addr[3];
+          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 1, Subnet, 4);
+
+          LeaseTime = SwapBytes32(3600);
+          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 51, &LeaseTime, 4);
+
+          {
+            CONST CHAR8 *BootName = "EFI/BOOT/BOOTX64.EFI";
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 67, BootName, (UINT8)AsciiStrLen(BootName));
+          }
+          {
+            CHAR8 TftpName[32];
+            AsciiSPrint(TftpName, sizeof(TftpName), "%u.%u.%u.%u",
+                        (UINT32)ServerIp.Addr[0], (UINT32)ServerIp.Addr[1], (UINT32)ServerIp.Addr[2], (UINT32)ServerIp.Addr[3]);
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 66, TftpName, (UINT8)AsciiStrLen(TftpName));
+          }
+
+          if (OptOff < OptLen)
+          {
+            Reply[OptOff++] = 0xFF;
+          }
+
+          (VOID) NetCloneUdp4SendBlockingFrom(Proxy.Udp4, NETCLONE_PXE_PROXY_PORT, Broadcast, NETCLONE_DHCP_CLIENT_PORT, Reply, OptOff);
+        }
+      }
+
+      if (Rx != NULL)
+      {
+        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+      }
+      (VOID) NetCloneUdpArmReceive(&Proxy);
+    }
+
+    // TFTP RRQ packet ready on port 69?
+    if (TftpListen.RxDone)
+    {
+      EFI_UDP4_RECEIVE_DATA *Rx = TftpListen.RxToken.Packet.RxData;
+      TftpListen.RxDone = FALSE;
+
+      if ((Rx != NULL) && (Rx->DataLength >= 4))
+      {
+        UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
+        UINTN Len = Rx->DataLength;
+        UINT16 Op = (UINT16)((Buf[0] << 8) | Buf[1]);
+        if (Op == 1)
+        {
+          // RRQ
+          EFI_IPv4_ADDRESS ClientIp = Rx->UdpSession.SourceAddress;
+          UINT16 ClientPort = Rx->UdpSession.SourcePort;
+          UINT16 BlockSize = 512;
+          BOOLEAN WantsOptions = FALSE;
+          BOOLEAN ReqBlkOpt = FALSE;
+          BOOLEAN ReqTsizeOpt = FALSE;
+          NETCLONE_TFTP_SESSION *S;
+
+          if (gServerStats != NULL)
+          {
+            gServerStats->TftpRrqRx++;
+            NetCloneServerStatsTouchClient(ClientIp, TickMs, FALSE, FALSE, TRUE, FALSE);
+          }
+
+          if (!Quiet)
+          {
+            Print(L"TFTP RRQ from %d.%d.%d.%d:%u (len=%u)\n", ClientIp.Addr[0], ClientIp.Addr[1], ClientIp.Addr[2], ClientIp.Addr[3], (UINT32)ClientPort, (UINT32)Len);
+          }
+
+          // Parse option-extension RRQ (RFC2347). If options are present, we must
+          // respond with OACK and then wait for ACK(0) before sending DATA(1).
+          NetCloneTftpParseRrqOptions(Buf, Len, &WantsOptions, &BlockSize, &ReqBlkOpt, &ReqTsizeOpt);
+
+          S = NetCloneTftpFindSession(Sessions, (sizeof(Sessions) / sizeof(Sessions[0])), ClientIp, ClientPort);
+          if (S != NULL && S->Active)
+          {
+            // Retransmit from the session's server TID.
+            if (!Quiet)
+            {
+              Print(L"TFTP RRQ retransmit (client %u) -> serverport=%u\n", (UINT32)ClientPort, (UINT32)S->ServerPort);
+            }
+            if (S->AwaitAck0)
+            {
+              (VOID) NetCloneTftpSendOack(S->Sock.Udp4, S);
+            }
+            else
+            {
+              (VOID) NetCloneTftpSendData(S->Sock.Udp4, S);
+            }
+            S->LastSendTickMs = TickMs;
+            S->RetryCount = 0;
+          }
+          else
+          {
+            S = NetCloneTftpAllocSession(Sessions, (sizeof(Sessions) / sizeof(Sessions[0])));
+            if (S == NULL)
+            {
+              if (!Quiet)
+              {
+                Print(L"No free TFTP session slots.\n");
+              }
+            }
+            else
+            {
+              Status = NetCloneTftpStartSession(
+                  Controller,
+                  ServerIp,
+                  Mask,
+                  ClientIp,
+                  ClientPort,
+                  (CONST UINT8 *)BootBase,
+                  BootSize,
+                  BlockSize,
+                  S);
+              if (EFI_ERROR(Status))
+              {
+                if (gServerStats != NULL)
+                  gServerStats->TftpErrors++;
+                if (!Quiet)
+                {
+                  Print(L"TFTP session start failed: %r\n", Status);
+                }
+                NetCloneTftpCloseSessionOnController(Controller, S);
+              }
+              else
+              {
+                S->Stats = gServerStats;
+                if (gServerStats != NULL)
+                  gServerStats->TftpSessionsStarted++;
+
+                if (!Quiet)
+                {
+                  Print(L"TFTP session: clientport=%u blksize=%u serverport=%u\n", (UINT32)S->ClientPort, (UINT32)S->BlockSize, (UINT32)S->ServerPort);
+                }
+                // // --- FIX: Disable OACK (Options) to prevent Error Code 4/8 ---
+                // // We ignore the client's option requests and force standard mode.
+                // S->WantsOptions = FALSE;
+                // S->AwaitAck0 = FALSE;
+
+                // // Immediately send the first DATA block (Block 1)
+                // (VOID)NetCloneTftpSendData(S->Sock.Udp4, S);
+                // S->LastSendTickMs = TickMs;
+                // // -------------------------------------------------------------
+                S->WantsOptions = WantsOptions;
+                S->OptReqBlkSize = ReqBlkOpt;
+                S->OptReqTsize = ReqTsizeOpt;
+                if (WantsOptions)
+                {
+                  // מחזירים את ה-OACK לפעולה!
+                  S->AwaitAck0 = TRUE;
+                  (VOID) NetCloneTftpSendOack(S->Sock.Udp4, S);
+                  S->LastSendTickMs = TickMs;
+                }
+                else
+                {
+                  (VOID) NetCloneTftpSendData(S->Sock.Udp4, S);
+                  S->LastSendTickMs = TickMs;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (Rx != NULL)
+      {
+        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+      }
+      (VOID) NetCloneUdpArmReceive(&TftpListen);
+    }
+
+    // Service active TFTP sessions (ACK receive + retransmit).
+    for (i = 0; i < (sizeof(Sessions) / sizeof(Sessions[0])); i++)
+    {
+      NETCLONE_TFTP_SESSION *S = &Sessions[i];
+      if (!S->Active)
+      {
+        continue;
+      }
+
+      // ACK/ERROR ready on the session port?
+      if (S->Sock.RxDone)
+      {
+        EFI_UDP4_RECEIVE_DATA *Rx = S->Sock.RxToken.Packet.RxData;
+        S->Sock.RxDone = FALSE;
+
+        if ((Rx != NULL) && (Rx->DataLength >= 4))
+        {
+          UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
+          UINT16 Op = (UINT16)((Buf[0] << 8) | Buf[1]);
+          EFI_IPv4_ADDRESS SrcIp = Rx->UdpSession.SourceAddress;
+          UINT16 SrcPort = Rx->UdpSession.SourcePort;
+
+          if ((CompareMem(&SrcIp, &S->ClientIp, sizeof(SrcIp)) != 0) || (SrcPort != S->ClientPort))
+          {
+            // Wrong transfer ID/client; ignore.
+          }
+          else if (Op == 4)
+          {
+            UINT16 AckBlock = (UINT16)((Buf[2] << 8) | Buf[3]);
+            NetCloneTftpHandleAck(Controller, S->Sock.Udp4, S, AckBlock, TickMs);
+          }
+          else if (Op == 5)
+          {
+            UINT16 ErrCode = (UINT16)((Buf[2] << 8) | Buf[3]);
+            if (gServerStats != NULL)
+              gServerStats->TftpErrors++;
+            if (!Quiet)
+            {
+              Print(L"TFTP ERROR code=%u from %d.%d.%d.%d:%u (closing)\n",
+                    (UINT32)ErrCode,
+                    SrcIp.Addr[0], SrcIp.Addr[1], SrcIp.Addr[2], SrcIp.Addr[3],
+                    (UINT32)SrcPort);
+            }
+            NetCloneTftpCloseSessionOnController(Controller, S);
+          }
+        }
+
+        if (Rx != NULL)
+        {
+          (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+        }
+
+        if (S->Active)
+        {
+          (VOID) NetCloneUdpArmReceive(&S->Sock);
+        }
+      }
+
+      if (S->Active)
+      {
+        if ((TickMs - S->LastSendTickMs) >= NETCLONE_TFTP_RETX_MS)
+        {
+          if (S->RetryCount >= NETCLONE_TFTP_MAX_RETRIES)
+          {
+            if (gServerStats != NULL)
+              gServerStats->TftpTimeouts++;
+            if (!Quiet)
+            {
+              Print(L"TFTP timeout for %d.%d.%d.%d (closing)\n", S->ClientIp.Addr[0], S->ClientIp.Addr[1], S->ClientIp.Addr[2], S->ClientIp.Addr[3]);
+            }
+            NetCloneTftpCloseSessionOnController(Controller, S);
+          }
+          else
+          {
+            S->RetryCount++;
+            S->LastSendTickMs = TickMs;
+            if (S->AwaitAck0)
+            {
+              (VOID) NetCloneTftpSendOack(S->Sock.Udp4, S);
+            }
+            else
+            {
+              // Resend the current data block.
+              (VOID) NetCloneTftpSendData(S->Sock.Udp4, S);
+            }
+          }
+        }
+      }
+    }
+
+    if (gServerStats != NULL && gServerStats->DashboardEnabled)
+    {
+      UINTN LeaseUsed;
+      UINTN ActiveTftp;
+
+      LeaseUsed = 0;
+      for (i = 0; i < (sizeof(Leases) / sizeof(Leases[0])); i++)
+      {
+        if (Leases[i].InUse)
+          LeaseUsed++;
+      }
+
+      ActiveTftp = 0;
+      for (i = 0; i < (sizeof(Sessions) / sizeof(Sessions[0])); i++)
+      {
+        if (Sessions[i].Active)
+          ActiveTftp++;
+      }
+
+      // Lower refresh rate to reduce flicker on firmwares with slow console.
+      if ((TickMs - gServerStats->LastRenderTickMs) >= 1000u)
+      {
+        gServerStats->LastRenderTickMs = TickMs;
+        gServerStats->DashServerIp = ServerIp;
+        gServerStats->DashMask = Mask;
+        gServerStats->DashPoolStart = PoolStart;
+        gServerStats->DashPoolEnd = PoolEnd;
+        gServerStats->DashImgPath = ImgPath;
+        gServerStats->DashLeaseUsed = LeaseUsed;
+        gServerStats->DashActiveTftp = ActiveTftp;
+
+        NetCloneServerDashboardRender(gServerStats, LeaseUsed, ActiveTftp, ServerIp, Mask, PoolStart, PoolEnd, ImgPath, TickMs);
+      }
+    }
+
+    gBS->Stall(1000);
+    TickMs++;
+  }
+
+  // Cleanup.
+  for (i = 0; i < (sizeof(Sessions) / sizeof(Sessions[0])); i++)
+  {
+    if (Sessions[i].Active)
+    {
+      NetCloneTftpCloseSessionOnController(Controller, &Sessions[i]);
+    }
+  }
+  if (Dhcp.RxEvent != NULL)
+  {
+    gBS->CloseEvent(Dhcp.RxEvent);
+  }
+  if (Dhcp.Udp4 != NULL)
+  {
+    (VOID) Dhcp.Udp4->Configure(Dhcp.Udp4, NULL);
+  }
+  if (Proxy.RxEvent != NULL)
+  {
+    gBS->CloseEvent(Proxy.RxEvent);
+  }
+  if (Proxy.Udp4 != NULL)
+  {
+    (VOID) Proxy.Udp4->Configure(Proxy.Udp4, NULL);
+  }
+
+  gServerStats = NULL;
+  gServerTickMs = 0;
+  if (TftpListen.RxEvent != NULL)
+  {
+    gBS->CloseEvent(TftpListen.RxEvent);
+  }
+  if (TftpListen.Udp4 != NULL)
+  {
+    (VOID) TftpListen.Udp4->Configure(TftpListen.Udp4, NULL);
+  }
+
+  Print(L"Server mode exiting.\n");
+  return EFI_SUCCESS;
+}
+
+STATIC BOOLEAN NetCloneEndsWithInsensitive(IN CONST CHAR16 *Str, IN CONST CHAR16 *Suffix)
+{
+  UINTN LenStr;
+  UINTN LenSuf;
+  UINTN Index;
+
+  if ((Str == NULL) || (Suffix == NULL))
+  {
+    return FALSE;
+  }
+
+  LenStr = StrLen(Str);
+  LenSuf = StrLen(Suffix);
+  if (LenSuf == 0 || LenSuf > LenStr)
+  {
+    return FALSE;
+  }
+
+  for (Index = 0; Index < LenSuf; Index++)
+  {
+    CHAR16 A = Str[LenStr - LenSuf + Index];
+    CHAR16 B = Suffix[Index];
+    if (A >= L'A' && A <= L'Z')
+      A = (CHAR16)(A - L'A' + L'a');
+    if (B >= L'A' && B <= L'Z')
+      B = (CHAR16)(B - L'A' + L'a');
+    if (A != B)
+    {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+STATIC EFI_STATUS NetCloneSelectTargetDisk(OUT EFI_HANDLE *OutHandle, OUT EFI_BLOCK_IO_PROTOCOL **OutBlockIo)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  UINTN Index;
+  EFI_BLOCK_IO_PROTOCOL *BlockIo;
+  EFI_HANDLE Candidates[10];
+  EFI_BLOCK_IO_PROTOCOL *CandidateBios[10];
+  UINTN CandidateCount;
+
+  if ((OutHandle == NULL) || (OutBlockIo == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  *OutHandle = NULL;
+  *OutBlockIo = NULL;
+
+  Handles = NULL;
+  HandleCount = 0;
+  CandidateCount = 0;
+
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  for (Index = 0; Index < HandleCount && CandidateCount < 10; Index++)
+  {
+    BlockIo = NULL;
+    Status = gBS->HandleProtocol(Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
+    if (EFI_ERROR(Status) || (BlockIo == NULL) || (BlockIo->Media == NULL))
+    {
+      continue;
+    }
+    if (BlockIo->Media->RemovableMedia || BlockIo->Media->LogicalPartition)
+    {
+      continue;
+    }
+
+    Candidates[CandidateCount] = Handles[Index];
+    CandidateBios[CandidateCount] = BlockIo;
+    CandidateCount++;
+  }
+
+  if (Handles != NULL)
+  {
+    FreePool(Handles);
+  }
+
+  if (CandidateCount == 0)
+  {
+    return EFI_NOT_FOUND;
+  }
+
+  Print(L"\nSelect target disk (0-%u). Default is the largest.\n", (UINT32)(CandidateCount - 1));
+  {
+    UINTN Best = 0;
+    UINT64 BestLast = 0;
+    for (Index = 0; Index < CandidateCount; Index++)
+    {
+      UINT64 Blocks = CandidateBios[Index]->Media->LastBlock + 1;
+      UINT64 Bytes = Blocks * CandidateBios[Index]->Media->BlockSize;
+      Print(L"  [%u] %lu MiB  BlockSize=%u IoAlign=%u\n",
+            (UINT32)Index,
+            Bytes / (1024ull * 1024ull),
+            CandidateBios[Index]->Media->BlockSize,
+            CandidateBios[Index]->Media->IoAlign);
+      if (CandidateBios[Index]->Media->LastBlock > BestLast)
+      {
+        BestLast = CandidateBios[Index]->Media->LastBlock;
+        Best = Index;
+      }
+    }
+
+    Print(L"Choice (press 0-%u, or Enter for default): ", (UINT32)(CandidateCount - 1));
+    EFI_INPUT_KEY Key = NetCloneReadKey();
+    UINTN Chosen = Best;
+    if (Key.UnicodeChar >= L'0' && Key.UnicodeChar <= (CHAR16)(L'0' + (CandidateCount - 1)))
+    {
+      Chosen = (UINTN)(Key.UnicodeChar - L'0');
+    }
+    Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
+
+    *OutHandle = Candidates[Chosen];
+    *OutBlockIo = CandidateBios[Chosen];
+    return EFI_SUCCESS;
+  }
+}
+
+STATIC EFI_STATUS NetCloneProbeVolumeWritable(IN EFI_FILE_PROTOCOL *Root)
+{
+  EFI_STATUS Status;
+  EFI_FILE_PROTOCOL *Test;
+  UINT8 Byte;
+  UINTN Size;
+
+  if (Root == NULL)
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Test = NULL;
+  Status = Root->Open(
+      Root,
+      &Test,
+      L"\\NETCLONE.WRT",
+      EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
+      0);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  Byte = 0xA5;
+  Size = 1;
+  Status = Test->Write(Test, &Size, &Byte);
+  if (!EFI_ERROR(Status))
+  {
+    (VOID) Test->Flush(Test);
+  }
+
+  // Delete() also closes the handle.
+  {
+    EFI_STATUS DelStatus = Test->Delete(Test);
+    if (EFI_ERROR(Status))
+    {
+      return Status;
+    }
+    return DelStatus;
+  }
+}
+
+STATIC EFI_STATUS NetCloneSelectFileSystem(OUT EFI_HANDLE *OutFsHandle, OUT EFI_FILE_PROTOCOL **OutRoot, IN BOOLEAN RequireWrite)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  UINTN Index;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Sfs;
+  EFI_HANDLE Candidates[10];
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *CandidateSfs[10];
+  UINTN CandidateCount;
+
+  if ((OutFsHandle == NULL) || (OutRoot == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  *OutFsHandle = NULL;
+  *OutRoot = NULL;
+
+  Handles = NULL;
+  HandleCount = 0;
+  CandidateCount = 0;
+
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  for (Index = 0; Index < HandleCount && CandidateCount < 10; Index++)
+  {
+    Sfs = NULL;
+    Status = gBS->HandleProtocol(Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Sfs);
+    if (EFI_ERROR(Status) || (Sfs == NULL))
+    {
+      continue;
+    }
+    Candidates[CandidateCount] = Handles[Index];
+    CandidateSfs[CandidateCount] = Sfs;
+    CandidateCount++;
+  }
+
+  if (Handles != NULL)
+  {
+    FreePool(Handles);
+  }
+
+  if (CandidateCount == 0)
+  {
+    return EFI_NOT_FOUND;
+  }
+
+  Print(L"\nSelect destination volume (0-%u).\n", (UINT32)(CandidateCount - 1));
+  if (RequireWrite)
+  {
+    Print(L"(Create mode requires a writable volume.)\n");
+  }
+  for (Index = 0; Index < CandidateCount; Index++)
+  {
+    EFI_DEVICE_PATH_PROTOCOL *Dp = DevicePathFromHandle(Candidates[Index]);
+    CHAR16 *DpText = (Dp != NULL) ? ConvertDevicePathToText(Dp, TRUE, TRUE) : NULL;
+    Print(L"  [%u] %s\n", (UINT32)Index, (DpText != NULL) ? DpText : L"(unknown)");
+    if (DpText != NULL)
+    {
+      FreePool(DpText);
+    }
+  }
+
+  for (;;)
+  {
+    EFI_INPUT_KEY Key;
+
+    Print(L"Choice (press 0-%u): ", (UINT32)(CandidateCount - 1));
+    Key = NetCloneReadKey();
+    Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
+
+    if (!(Key.UnicodeChar >= L'0' && Key.UnicodeChar <= (CHAR16)(L'0' + (CandidateCount - 1))))
+    {
+      return EFI_INVALID_PARAMETER;
+    }
+
+    Index = (UINTN)(Key.UnicodeChar - L'0');
+    *OutFsHandle = Candidates[Index];
+
+    Status = CandidateSfs[Index]->OpenVolume(CandidateSfs[Index], OutRoot);
+    if (EFI_ERROR(Status))
+    {
+      Print(L"OpenVolume failed: %r\n", Status);
+      return Status;
+    }
+
+    if (RequireWrite)
+    {
+      EFI_STATUS Probe;
+      Probe = NetCloneProbeVolumeWritable(*OutRoot);
+      if (EFI_ERROR(Probe))
+      {
+        if (Probe == EFI_WRITE_PROTECTED)
+        {
+          Print(L"Selected volume is write-protected. Choose another volume.\n");
+        }
+        else
+        {
+          Print(L"Selected volume is not writable: %r\n", Probe);
+        }
+        (VOID)(*OutRoot)->Close(*OutRoot);
+        *OutRoot = NULL;
+        continue;
+      }
+    }
+
+    return EFI_SUCCESS;
+  }
+}
+
+STATIC EFI_STATUS NetCloneGetFileSize(IN EFI_FILE_PROTOCOL *File, OUT UINT64 *OutSize)
+{
+  EFI_STATUS Status;
+  EFI_FILE_INFO *Info;
+  UINTN InfoSize;
+
+  if ((File == NULL) || (OutSize == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  *OutSize = 0;
+  Info = NULL;
+  InfoSize = 0;
+
+  Status = File->GetInfo(File, &gEfiFileInfoGuid, &InfoSize, NULL);
+  if (Status != EFI_BUFFER_TOO_SMALL || InfoSize == 0)
+  {
+    return Status;
+  }
+
+  Info = AllocateZeroPool(InfoSize);
+  if (Info == NULL)
+  {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = File->GetInfo(File, &gEfiFileInfoGuid, &InfoSize, Info);
+  if (!EFI_ERROR(Status))
+  {
+    *OutSize = Info->FileSize;
+  }
+
+  FreePool(Info);
+  return Status;
+}
+
+STATIC EFI_STATUS NetCloneCreateImageToFile(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN EFI_FILE_PROTOCOL *Root,
+    IN CONST CHAR16 *Path)
+{
+  EFI_STATUS Status;
+  NETCLONE_MP_WRITER Mp;
+  NETCLONE_BUFFER Buf;
+  UINT64 TotalBytes;
+  UINT64 DoneBytes;
+  UINT64 Lba;
+  UINTN BlockSize;
+  UINT64 TotalBlocks;
+  UINT64 ReportAt;
+  NETCLONE_SPARSE_HEADER Hdr;
+  NETCLONE_PARTITION_MAP PartMap;
+  BOOLEAN HaveNtfsMap;
+  UINTN PartIndex;
+  UINT64 EstImageBytes;
+  BOOLEAN UseNtfsShrink;
+
+  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || (Root == NULL) || (Path == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  BlockSize = BlockIo->Media->BlockSize;
+  TotalBlocks = BlockIo->Media->LastBlock + 1;
+  TotalBytes = TotalBlocks * (UINT64)BlockSize;
+  DoneBytes = 0;
+  Lba = 0;
+  ReportAt = 256ull * 1024ull * 1024ull;
+
+  ZeroMem(&PartMap, sizeof(PartMap));
+  HaveNtfsMap = FALSE;
+  PartIndex = 0;
+  UseNtfsShrink = FALSE;
+
+  Print(L"\nCreating disk image: %s\n", Path);
+  Print(L"Disk size: %lu MiB\n", TotalBytes / (1024ull * 1024ull));
+  Print(L"Format: sparse\n");
+
+  Print(L"\nCreate options:\n");
+  Print(L"  [1] Exact sector-by-sector (do NOT interpret filesystem)\n");
+  Print(L"  [2] Shrink using NTFS $Bitmap (treat free clusters as zero)\n");
+  Print(L"Choice (1-2, default 1): ");
+  {
+    EFI_INPUT_KEY K = NetCloneReadKey();
+    if (K.UnicodeChar == L'2')
+    {
+      UseNtfsShrink = TRUE;
+    }
+    Print(L"%c\n", (K.UnicodeChar == 0) ? L'\n' : K.UnicodeChar);
+  }
+
+  if (UseNtfsShrink)
+  {
+    Status = NetCloneBuildPartitionMap(BlockIo, &PartMap);
+    if (!EFI_ERROR(Status))
+    {
+      // Best-effort: load NTFS bitmap for each NTFS partition.
+      for (PartIndex = 0; PartIndex < PartMap.PartCount; PartIndex++)
+      {
+        if (PartMap.Parts[PartIndex].Fs == NetCloneFsNtfs)
+        {
+          EFI_STATUS S2 = NetCloneNtfsLoadClusterBitmap(BlockIo, &PartMap.Parts[PartIndex]);
+          if (!EFI_ERROR(S2) && PartMap.Parts[PartIndex].ClusterBitmap != NULL)
+          {
+            HaveNtfsMap = TRUE;
+          }
+        }
+      }
+    }
+  }
+
+  if (UseNtfsShrink && HaveNtfsMap)
+  {
+    Print(L"Shrink mode: NTFS $Bitmap (skip free clusters)\n");
+  }
+  else
+  {
+    Print(L"Shrink mode: zero-scan (skip all-zero ranges)\n");
+  }
+
+  // Best-effort estimate of resulting image size when NTFS maps are available.
+  // This helps users pick a destination volume with sufficient free space.
+  EstImageBytes = sizeof(Hdr) + sizeof(NETCLONE_SPARSE_REC); // header + EOF
+  if (HaveNtfsMap)
+  {
+    for (PartIndex = 0; PartIndex < PartMap.PartCount; PartIndex++)
+    {
+      NETCLONE_PARTITION *P = &PartMap.Parts[PartIndex];
+      if ((P->Fs != NetCloneFsNtfs) || (P->ClusterBitmap == NULL) || (P->ClusterBytes == 0) || (P->TotalClusters == 0))
+      {
+        continue;
+      }
+
+      // Scan bitmap to count used clusters and estimate run headers.
+      {
+        UINT64 Clusters = P->TotalClusters;
+        UINT64 UsedClusters = 0;
+        UINT64 Runs = 0;
+        UINT64 c;
+        INTN Prev = -1;
+
+        for (c = 0; c < Clusters; c++)
+        {
+          UINT64 ByteIndex = c / 8;
+          UINT8 BitMask = (UINT8)(((UINTN)1) << (UINTN)(c % 8));
+          INTN Used;
+
+          if (ByteIndex >= P->ClusterBitmapBytes)
+          {
+            // Unknown => treat as used.
+            Used = 1;
+          }
+          else
+          {
+            Used = ((P->ClusterBitmap[(UINTN)ByteIndex] & BitMask) != 0) ? 1 : 0;
+          }
+
+          if (Used)
+          {
+            UsedClusters++;
+          }
+          if (Prev != Used)
+          {
+            Runs++;
+            Prev = Used;
+          }
+        }
+
+        EstImageBytes += UsedClusters * (UINT64)P->ClusterBytes;
+        EstImageBytes += Runs * sizeof(NETCLONE_SPARSE_REC);
+      }
+    }
+
+    Print(L"Estimated image size (NTFS-only estimate): %lu MiB\n", EstImageBytes / (1024ull * 1024ull));
+    Print(L"(Non-NTFS / unallocated areas may add a bit more.)\n");
+  }
+
+  ZeroMem(&Mp, sizeof(Mp));
+  Status = NetCloneMpWriterInit(&Mp, Root, Path);
+  if (EFI_ERROR(Status))
+  {
+    Print(L"Open image (multipart) failed: %r\n", Status);
+    return Status;
+  }
+
+  // Write sparse header.
+  ZeroMem(&Hdr, sizeof(Hdr));
+  NetCloneInitSparseMagic(Hdr.Magic);
+  Hdr.Version = NETCLONE_SPARSE_VERSION;
+  Hdr.BlockSize = (UINT32)BlockSize;
+  Hdr.DiskBytes = TotalBytes;
+  {
+    Status = NetCloneMpWriterWrite(&Mp, &Hdr, sizeof(Hdr));
+    if (EFI_ERROR(Status))
+    {
+      Print(L"Write header failed: %r\n", Status);
+      NetCloneMpWriterClose(&Mp);
+      return Status;
+    }
+  }
+
+  Status = NetCloneAllocAlignedPages(4u * 1024u * 1024u, BlockIo->Media->IoAlign, &Buf);
+  if (EFI_ERROR(Status))
+  {
+    NetCloneMpWriterClose(&Mp);
+    return Status;
+  }
+
+  while (Lba <= BlockIo->Media->LastBlock)
+  {
+    UINT64 RemainingBlocks = (BlockIo->Media->LastBlock + 1) - Lba;
+    UINTN MaxBlocksInBuf = (UINTN)(Buf.Size / BlockSize);
+    UINTN BlocksThis = (RemainingBlocks > MaxBlocksInBuf) ? MaxBlocksInBuf : (UINTN)RemainingBlocks;
+    UINTN BytesThis = BlocksThis * BlockSize;
+
+    // If we have an NTFS map, avoid spanning partition boundaries and prefer cluster-aligned chunks.
+    if (HaveNtfsMap)
+    {
+      UINTN p;
+      NETCLONE_PARTITION *CurPart = NULL;
+      for (p = 0; p < PartMap.PartCount; p++)
+      {
+        if ((Lba >= PartMap.Parts[p].StartLba) && (Lba <= PartMap.Parts[p].EndLba))
+        {
+          CurPart = &PartMap.Parts[p];
+          break;
+        }
+      }
+
+      if (CurPart != NULL)
+      {
+        UINT64 PartRemainBlocks = (CurPart->EndLba + 1) - Lba;
+        if (PartRemainBlocks < BlocksThis)
+        {
+          BlocksThis = (UINTN)PartRemainBlocks;
+          BytesThis = BlocksThis * BlockSize;
+        }
+
+        if ((CurPart->Fs == NetCloneFsNtfs) && (CurPart->ClusterBytes != 0) && (BytesThis > CurPart->ClusterBytes))
+        {
+          UINTN MaxClustersInBuf = (UINTN)(Buf.Size / CurPart->ClusterBytes);
+          UINTN ClustersThis;
+          UINTN NewBytes;
+
+          if (MaxClustersInBuf == 0)
+          {
+            MaxClustersInBuf = 1;
+          }
+          ClustersThis = (UINTN)(BytesThis / CurPart->ClusterBytes);
+          if (ClustersThis > MaxClustersInBuf)
+          {
+            ClustersThis = MaxClustersInBuf;
+          }
+          if (ClustersThis == 0)
+          {
+            ClustersThis = 1;
+          }
+          NewBytes = ClustersThis * CurPart->ClusterBytes;
+          NewBytes = (NewBytes / BlockSize) * BlockSize;
+          if (NewBytes != 0 && NewBytes <= BytesThis)
+          {
+            BytesThis = NewBytes;
+            BlocksThis = BytesThis / BlockSize;
+          }
+        }
+      }
+    }
+
+    {
+      NETCLONE_PARTITION *CurPart = NULL;
+      UINTN p;
+      BOOLEAN DidNtfsOptimized = FALSE;
+
+      if (HaveNtfsMap)
+      {
+        for (p = 0; p < PartMap.PartCount; p++)
+        {
+          if ((Lba >= PartMap.Parts[p].StartLba) && (Lba <= PartMap.Parts[p].EndLba))
+          {
+            CurPart = &PartMap.Parts[p];
+            break;
+          }
+        }
+      }
+
+      if ((CurPart != NULL) && (CurPart->Fs == NetCloneFsNtfs) && (CurPart->ClusterBitmap != NULL) && (CurPart->ClusterBytes != 0))
+      {
+        UINT64 PartOffsetBytes = (Lba - CurPart->StartLba) * (UINT64)BlockSize;
+        if ((PartOffsetBytes % CurPart->ClusterBytes) == 0 && ((UINT64)BytesThis % CurPart->ClusterBytes) == 0)
+        {
+          UINT64 ClusterStart = PartOffsetBytes / CurPart->ClusterBytes;
+          UINT64 ClusterCount = (UINT64)BytesThis / CurPart->ClusterBytes;
+          UINT64 ci = 0;
+
+          while (ci < ClusterCount)
+          {
+            UINT64 GlobalCluster = ClusterStart + ci;
+            UINT64 ByteIndex = GlobalCluster / 8;
+            UINT8 BitMask = (UINT8)(((UINTN)1) << (UINTN)(GlobalCluster % 8));
+            BOOLEAN Used;
+            UINT64 RunStart = ci;
+            UINT64 RunClusters;
+            UINT64 RunBytes;
+            NETCLONE_SPARSE_REC Rec;
+            UINTN RecWriteSize;
+
+            if (ByteIndex >= CurPart->ClusterBitmapBytes)
+            {
+              Used = TRUE;
+            }
+            else
+            {
+              Used = (BOOLEAN)((CurPart->ClusterBitmap[(UINTN)ByteIndex] & BitMask) != 0);
+            }
+
+            // Extend run.
+            while (ci < ClusterCount)
+            {
+              UINT64 C2 = ClusterStart + ci;
+              UINT64 B2 = C2 / 8;
+              UINT8 M2 = (UINT8)(((UINTN)1) << (UINTN)(C2 % 8));
+              BOOLEAN U2;
+              if (B2 >= CurPart->ClusterBitmapBytes)
+              {
+                U2 = TRUE;
+              }
+              else
+              {
+                U2 = (BOOLEAN)((CurPart->ClusterBitmap[(UINTN)B2] & M2) != 0);
+              }
+              if (U2 != Used)
+              {
+                break;
+              }
+              ci++;
+            }
+
+            RunClusters = ci - RunStart;
+            RunBytes = RunClusters * (UINT64)CurPart->ClusterBytes;
+            if (RunBytes == 0 || RunBytes > 0xFFFFFFFFull)
+            {
+              Status = EFI_BAD_BUFFER_SIZE;
+              break;
+            }
+
+            Rec.Kind = Used ? NETCLONE_REC_DATA : NETCLONE_REC_ZERO;
+            Rec.Length = (UINT32)RunBytes;
+            RecWriteSize = sizeof(Rec);
+            Status = NetCloneMpWriterWrite(&Mp, &Rec, sizeof(Rec));
+            if (EFI_ERROR(Status))
+            {
+              Print(L"File write failed (rec hdr) at disk offset %lu: %r\n", DoneBytes, Status);
+              break;
+            }
+
+            if (Used)
+            {
+              UINT64 RunDiskOffsetBytes = (RunStart * (UINT64)CurPart->ClusterBytes);
+              UINT64 RunLba = Lba + (RunDiskOffsetBytes / BlockSize);
+              UINT64 RemainingBytes = RunBytes;
+
+              while (RemainingBytes != 0)
+              {
+                UINTN ThisBytes = (RemainingBytes > (UINT64)Buf.Size) ? Buf.Size : (UINTN)RemainingBytes;
+                Status = BlockIo->ReadBlocks(BlockIo, BlockIo->Media->MediaId, RunLba, ThisBytes, Buf.Aligned);
+                if (EFI_ERROR(Status))
+                {
+                  Print(L"Disk read failed at LBA %lu: %r\n", RunLba, Status);
+                  break;
+                }
+
+                Status = NetCloneMpWriterWrite(&Mp, Buf.Aligned, ThisBytes);
+                if (EFI_ERROR(Status))
+                {
+                  Print(L"File write failed (data) at disk offset %lu: %r\n", DoneBytes, Status);
+                  break;
+                }
+
+                RunLba += (ThisBytes / BlockSize);
+                RemainingBytes -= ThisBytes;
+              }
+
+              if (EFI_ERROR(Status))
+              {
+                break;
+              }
+            }
+
+            // Advance disk offset tracking (outer loop uses DoneBytes/Lba).
+            // (DoneBytes is updated outside this block.)
+          }
+
+          if (EFI_ERROR(Status))
+          {
+            break;
+          }
+
+          DidNtfsOptimized = TRUE;
+        }
+      }
+
+      if (!DidNtfsOptimized)
+      {
+        // Fallback: zero-scan (or non-NTFS areas).
+        BOOLEAN TreatAsZero;
+        NETCLONE_SPARSE_REC Rec;
+        UINTN RecWriteSize;
+
+        Status = BlockIo->ReadBlocks(BlockIo, BlockIo->Media->MediaId, Lba, BytesThis, Buf.Aligned);
+        if (EFI_ERROR(Status))
+        {
+          Print(L"Disk read failed at LBA %lu: %r\n", Lba, Status);
+          break;
+        }
+        TreatAsZero = NetCloneIsAllZero(Buf.Aligned, BytesThis);
+
+        Rec.Kind = TreatAsZero ? NETCLONE_REC_ZERO : NETCLONE_REC_DATA;
+        Rec.Length = (UINT32)BytesThis;
+        RecWriteSize = sizeof(Rec);
+        Status = NetCloneMpWriterWrite(&Mp, &Rec, sizeof(Rec));
+        if (EFI_ERROR(Status))
+        {
+          Print(L"File write failed (rec hdr) at disk offset %lu: %r\n", DoneBytes, Status);
+          break;
+        }
+
+        if (!TreatAsZero)
+        {
+          Status = NetCloneMpWriterWrite(&Mp, Buf.Aligned, BytesThis);
+          if (EFI_ERROR(Status))
+          {
+            Print(L"File write failed (data) at disk offset %lu: %r\n", DoneBytes, Status);
+            break;
+          }
+        }
+      }
+    }
+
+    DoneBytes += BytesThis;
+    Lba += BlocksThis;
+
+    if (DoneBytes >= ReportAt)
+    {
+      Print(L"Progress: %lu MiB / %lu MiB\n", DoneBytes / (1024ull * 1024ull), TotalBytes / (1024ull * 1024ull));
+      ReportAt += 256ull * 1024ull * 1024ull;
+    }
+  }
+
+  if (!EFI_ERROR(Status))
+  {
+    // EOF record.
+    NETCLONE_SPARSE_REC Eof;
+    Eof.Kind = NETCLONE_REC_EOF;
+    Eof.Length = 0;
+    Status = NetCloneMpWriterWrite(&Mp, &Eof, sizeof(Eof));
+    if (EFI_ERROR(Status))
+    {
+      Print(L"Write EOF record failed: %r\n", Status);
+    }
+  }
+
+  if (!EFI_ERROR(Status))
+  {
+    Print(L"Image creation complete: %lu MiB\n", DoneBytes / (1024ull * 1024ull));
+  }
+
+  NetCloneFreeBuffer(&Buf);
+  NetCloneMpWriterClose(&Mp);
+
+  // Free partition bitmaps.
+  for (PartIndex = 0; PartIndex < PartMap.PartCount; PartIndex++)
+  {
+    if (PartMap.Parts[PartIndex].ClusterBitmap != NULL)
+    {
+      FreePool(PartMap.Parts[PartIndex].ClusterBitmap);
+      PartMap.Parts[PartIndex].ClusterBitmap = NULL;
+      PartMap.Parts[PartIndex].ClusterBitmapBytes = 0;
+    }
+  }
+  return Status;
+}
+
+STATIC EFI_STATUS NetClonePickImageFileFromRoot(IN EFI_FILE_PROTOCOL *Root, OUT CHAR16 **OutPath)
+{
+  EFI_STATUS Status;
+  EFI_FILE_INFO *Info;
+  UINTN InfoSize;
+  CHAR16 *Names[10];
+  UINTN NameCount;
+  UINTN Index;
+
+  if ((Root == NULL) || (OutPath == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  *OutPath = NULL;
+  for (Index = 0; Index < 10; Index++)
+  {
+    Names[Index] = NULL;
+  }
+  NameCount = 0;
+
+  Status = Root->SetPosition(Root, 0);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  InfoSize = 2048;
+  Info = AllocateZeroPool(InfoSize);
+  if (Info == NULL)
+  {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  for (;;)
+  {
+    UINTN ReadSize = InfoSize;
+    Status = Root->Read(Root, &ReadSize, Info);
+    if (EFI_ERROR(Status))
+    {
+      break;
+    }
+    if (ReadSize == 0)
+    {
+      Status = EFI_SUCCESS;
+      break;
+    }
+
+    if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0)
+    {
+      continue;
+    }
+    if (Info->FileName[0] == 0)
+    {
+      continue;
+    }
+
+    if (NetCloneEndsWithInsensitive(Info->FileName, L".img"))
+    {
+      if (NameCount < 10)
+      {
+        Names[NameCount] = AllocateCopyPool(StrSize(Info->FileName), Info->FileName);
+        if (Names[NameCount] != NULL)
+        {
+          NameCount++;
+        }
+      }
+    }
+  }
+
+  FreePool(Info);
+
+  if (EFI_ERROR(Status))
+  {
+    for (Index = 0; Index < NameCount; Index++)
+    {
+      if (Names[Index] != NULL)
+        FreePool(Names[Index]);
+    }
+    return Status;
+  }
+
+  if (NameCount == 0)
+  {
+    Print(L"No .img files found in the volume root.\n");
+    return EFI_NOT_FOUND;
+  }
+
+  Print(L"\nSelect image file (0-%u):\n", (UINT32)(NameCount - 1));
+  for (Index = 0; Index < NameCount; Index++)
+  {
+    Print(L"  [%u] %s\n", (UINT32)Index, Names[Index]);
+  }
+
+  Print(L"Choice (press 0-%u): ", (UINT32)(NameCount - 1));
+  EFI_INPUT_KEY Key = NetCloneReadKey();
+  Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
+
+  if (!(Key.UnicodeChar >= L'0' && Key.UnicodeChar <= (CHAR16)(L'0' + (NameCount - 1))))
+  {
+    for (Index = 0; Index < NameCount; Index++)
+    {
+      if (Names[Index] != NULL)
+        FreePool(Names[Index]);
+    }
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Index = (UINTN)(Key.UnicodeChar - L'0');
+  *OutPath = AllocateZeroPool(StrSize(Names[Index]) + sizeof(CHAR16));
+  if (*OutPath == NULL)
+  {
+    for (Index = 0; Index < NameCount; Index++)
+    {
+      if (Names[Index] != NULL)
+        FreePool(Names[Index]);
+    }
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  // Root relative path: "\\<name>"
+  (*OutPath)[0] = L'\\';
+  CopyMem(*OutPath + 1, Names[Index], StrSize(Names[Index]));
+
+  for (Index = 0; Index < NameCount; Index++)
+  {
+    if (Names[Index] != NULL)
+      FreePool(Names[Index]);
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneRestoreFromImageFile(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN EFI_FILE_PROTOCOL *Root,
+    IN CONST CHAR16 *Path)
+{
+  EFI_STATUS Status;
+  NETCLONE_MP_READER Mp;
+  NETCLONE_BUFFER Buf;
+  UINT64 FileSize;
+  UINT64 DoneBytes;
+  UINT64 BytesWritten;
+  UINTN BlockSize;
+  UINT64 ReportAt;
+  NETCLONE_SPARSE_HEADER Hdr;
+  BOOLEAN IsSparse;
+  UINT64 DiskBytes;
+
+  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || (Root == NULL) || (Path == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  BlockSize = BlockIo->Media->BlockSize;
+  BytesWritten = 0;
+  DoneBytes = 0;
+  ReportAt = 256ull * 1024ull * 1024ull;
+
+  Print(L"\nRestoring image to disk: %s\n", Path);
+
+  ZeroMem(&Mp, sizeof(Mp));
+  Status = NetCloneMpReaderInit(&Mp, Root, Path);
+  if (EFI_ERROR(Status))
+  {
+    Print(L"Open image (multipart) failed: %r\n", Status);
+    return Status;
+  }
+
+  // Detect sparse image header.
+  ZeroMem(&Hdr, sizeof(Hdr));
+  {
+    UINTN ReadSize = sizeof(Hdr);
+    Status = NetCloneMpReaderRead(&Mp, &ReadSize, &Hdr);
+    if (EFI_ERROR(Status))
+    {
+      Print(L"Read header failed: %r\n", Status);
+      NetCloneMpReaderClose(&Mp);
+      return Status;
+    }
+    IsSparse = (BOOLEAN)((ReadSize == sizeof(Hdr)) && NetCloneIsSparseMagic(Hdr.Magic) && (Hdr.Version == NETCLONE_SPARSE_VERSION));
+  }
+
+  if (!IsSparse)
+  {
+    // Legacy raw image: rewind multipart reader.
+    Status = NetCloneMpReaderReset(&Mp);
+    if (EFI_ERROR(Status))
+    {
+      Print(L"Rewind image failed: %r\n", Status);
+      NetCloneMpReaderClose(&Mp);
+      return Status;
+    }
+  }
+
+  if (IsSparse)
+  {
+    if (Hdr.BlockSize != (UINT32)BlockSize)
+    {
+      Print(L"Sparse image BlockSize mismatch: img=%u disk=%u\n", Hdr.BlockSize, (UINT32)BlockSize);
+      NetCloneMpReaderClose(&Mp);
+      return EFI_UNSUPPORTED;
+    }
+    DiskBytes = Hdr.DiskBytes;
+    if ((DiskBytes == 0) || ((DiskBytes % BlockSize) != 0))
+    {
+      Print(L"Sparse image DiskBytes not sector-aligned: %lu (BlockSize=%u)\n", DiskBytes, (UINT32)BlockSize);
+      NetCloneMpReaderClose(&Mp);
+      return EFI_BAD_BUFFER_SIZE;
+    }
+    Print(L"Format: sparse\n");
+    Print(L"Disk bytes in image: %lu MiB\n", DiskBytes / (1024ull * 1024ull));
+  }
+  else
+  {
+    Print(L"Format: raw (multipart supported)\n");
+    Print(L"Note: raw restore from multipart does not precompute total size.\n");
+    FileSize = 0;
+  }
+
+  Status = NetCloneAllocAlignedPages(4u * 1024u * 1024u, BlockIo->Media->IoAlign, &Buf);
+  if (EFI_ERROR(Status))
+  {
+    NetCloneMpReaderClose(&Mp);
+    return Status;
+  }
+
+  if (!IsSparse)
+  {
+    // Stream until EOF. Requires sector-aligned file sizes.
+    for (;;)
+    {
+      UINTN ReadSize = Buf.Size;
+      Status = NetCloneMpReaderRead(&Mp, &ReadSize, Buf.Aligned);
+      if (EFI_ERROR(Status))
+      {
+        Print(L"File read failed: %r\n", Status);
+        break;
+      }
+      if (ReadSize == 0)
+      {
+        Status = EFI_SUCCESS;
+        break;
+      }
+      if ((ReadSize % BlockSize) != 0)
+      {
+        Print(L"Raw image chunk not sector-aligned: %u bytes (BlockSize=%u)\n", (UINT32)ReadSize, (UINT32)BlockSize);
+        Status = EFI_BAD_BUFFER_SIZE;
+        break;
+      }
+      Status = NetCloneWriteBlocks(BlockIo, &BytesWritten, Buf.Aligned, ReadSize);
+      if (EFI_ERROR(Status))
+      {
+        Print(L"Disk write failed: %r\n", Status);
+        break;
+      }
+      DoneBytes += ReadSize;
+      if (DoneBytes >= ReportAt)
+      {
+        Print(L"Progress: %lu MiB\n", DoneBytes / (1024ull * 1024ull));
+        ReportAt += 256ull * 1024ull * 1024ull;
+      }
+    }
+  }
+  else
+  {
+    // Restore sparse stream.
+    UINT64 RestoredBytes = 0;
+    ZeroMem(Buf.Aligned, Buf.Size);
+
+    while (RestoredBytes < DiskBytes)
+    {
+      NETCLONE_SPARSE_REC Rec;
+      UINTN ReadSize;
+      UINT64 Remaining;
+
+      ReadSize = sizeof(Rec);
+      Status = NetCloneMpReaderRead(&Mp, &ReadSize, &Rec);
+      if (EFI_ERROR(Status) || (ReadSize != sizeof(Rec)))
+      {
+        Print(L"Sparse record read failed at restored=%lu: %r\n", RestoredBytes, Status);
+        if (!EFI_ERROR(Status))
+        {
+          Status = EFI_DEVICE_ERROR;
+        }
+        break;
+      }
+
+      if (Rec.Kind == NETCLONE_REC_EOF)
+      {
+        if (RestoredBytes != DiskBytes)
+        {
+          Print(L"Sparse EOF early: restored=%lu expected=%lu\n", RestoredBytes, DiskBytes);
+          Status = EFI_VOLUME_CORRUPTED;
+        }
+        break;
+      }
+
+      if ((Rec.Length == 0) || ((Rec.Length % BlockSize) != 0))
+      {
+        Print(L"Sparse record length invalid: %u (BlockSize=%u)\n", Rec.Length, (UINT32)BlockSize);
+        Status = EFI_VOLUME_CORRUPTED;
+        break;
+      }
+
+      Remaining = DiskBytes - RestoredBytes;
+      if ((UINT64)Rec.Length > Remaining)
+      {
+        Print(L"Sparse record overruns disk bytes: len=%u remaining=%lu\n", Rec.Length, Remaining);
+        Status = EFI_VOLUME_CORRUPTED;
+        break;
+      }
+
+      if (Rec.Kind == NETCLONE_REC_ZERO)
+      {
+        UINT64 ZeroDone = 0;
+        while (ZeroDone < Rec.Length)
+        {
+          UINTN BytesThis = (UINTN)(((UINT64)Rec.Length - ZeroDone) > Buf.Size ? Buf.Size : ((UINT64)Rec.Length - ZeroDone));
+          Status = NetCloneWriteBlocks(BlockIo, &BytesWritten, Buf.Aligned, BytesThis);
+          if (EFI_ERROR(Status))
+          {
+            Print(L"Disk write failed (zero run): %r\n", Status);
+            break;
+          }
+          ZeroDone += BytesThis;
+        }
+        if (EFI_ERROR(Status))
+        {
+          break;
+        }
+      }
+      else if (Rec.Kind == NETCLONE_REC_DATA)
+      {
+        UINT64 DataDone = 0;
+        while (DataDone < Rec.Length)
+        {
+          UINTN BytesThis = (UINTN)(((UINT64)Rec.Length - DataDone) > Buf.Size ? Buf.Size : ((UINT64)Rec.Length - DataDone));
+          UINTN LocalRead = BytesThis;
+          Status = NetCloneMpReaderRead(&Mp, &LocalRead, Buf.Aligned);
+          if (EFI_ERROR(Status) || (LocalRead != BytesThis))
+          {
+            Print(L"Sparse data read failed: %r (read %u/%u)\n", Status, (UINT32)LocalRead, (UINT32)BytesThis);
+            if (!EFI_ERROR(Status))
+            {
+              Status = EFI_DEVICE_ERROR;
+            }
+            break;
+          }
+          Status = NetCloneWriteBlocks(BlockIo, &BytesWritten, Buf.Aligned, BytesThis);
+          if (EFI_ERROR(Status))
+          {
+            Print(L"Disk write failed (data run): %r\n", Status);
+            break;
+          }
+          DataDone += BytesThis;
+        }
+        if (EFI_ERROR(Status))
+        {
+          break;
+        }
+      }
+      else
+      {
+        Print(L"Sparse record kind invalid: %u\n", Rec.Kind);
+        Status = EFI_VOLUME_CORRUPTED;
+        break;
+      }
+
+      RestoredBytes += Rec.Length;
+      DoneBytes = RestoredBytes;
+      if (DoneBytes >= ReportAt)
+      {
+        Print(L"Progress: %lu MiB / %lu MiB\n", DoneBytes / (1024ull * 1024ull), DiskBytes / (1024ull * 1024ull));
+        ReportAt += 256ull * 1024ull * 1024ull;
+      }
+    }
+  }
+
+  if (!EFI_ERROR(Status))
+  {
+    (VOID) BlockIo->FlushBlocks(BlockIo);
+    Print(L"RESTORE COMPLETE. Total written: %lu MiB\n", BytesWritten / (1024ull * 1024ull));
+  }
+
+  NetCloneFreeBuffer(&Buf);
+  NetCloneMpReaderClose(&Mp);
+  return Status;
+}
+
+STATIC BOOLEAN NetCloneIsZeroIp(IN EFI_IPv4_ADDRESS *Ip)
+{
+  if (Ip == NULL)
+  {
+    return TRUE;
+  }
+  return (BOOLEAN)((Ip->Addr[0] == 0) && (Ip->Addr[1] == 0) && (Ip->Addr[2] == 0) && (Ip->Addr[3] == 0));
+}
+
+STATIC EFI_STATUS NetCloneGetPxeStationIp(OUT EFI_IPv4_ADDRESS *OutIp, OUT EFI_IPv4_ADDRESS *OutMask)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  UINTN Index;
+  EFI_PXE_BASE_CODE_PROTOCOL *Pxe;
+
+  if ((OutIp == NULL) || (OutMask == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem(OutIp, sizeof(*OutIp));
+  ZeroMem(OutMask, sizeof(*OutMask));
+
+  Handles = NULL;
+  HandleCount = 0;
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiPxeBaseCodeProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  for (Index = 0; Index < HandleCount; Index++)
+  {
+    Pxe = NULL;
+    Status = gBS->HandleProtocol(Handles[Index], &gEfiPxeBaseCodeProtocolGuid, (VOID **)&Pxe);
+    if (EFI_ERROR(Status) || (Pxe == NULL) || (Pxe->Mode == NULL))
+    {
+      continue;
+    }
+
+    if (!Pxe->Mode->Started)
+    {
+      // Best-effort: start PXE and request DHCP to obtain an IPv4 address.
+      Status = Pxe->Start(Pxe, FALSE);
+      Print(L"PXE: Start(IPv4) -> %r\n", Status);
+      if (EFI_ERROR(Status) && (Status != EFI_ALREADY_STARTED))
+      {
+        continue;
+      }
+
+      Status = Pxe->Dhcp(Pxe, TRUE);
+      Print(L"PXE: Dhcp() -> %r\n", Status);
+      if (EFI_ERROR(Status))
+      {
+        continue;
+      }
+    }
+
+    if (Pxe->Mode->UsingIpv6)
+    {
+      Print(L"PXE: using IPv6, skipping\n");
+      continue;
+    }
+
+    *OutIp = Pxe->Mode->StationIp.v4;
+    *OutMask = Pxe->Mode->SubnetMask.v4;
+
+    Print(L"PXE: StationIp=%d.%d.%d.%d Mask=%d.%d.%d.%d\n",
+          OutIp->Addr[0], OutIp->Addr[1], OutIp->Addr[2], OutIp->Addr[3],
+          OutMask->Addr[0], OutMask->Addr[1], OutMask->Addr[2], OutMask->Addr[3]);
+    if (!NetCloneIsZeroIp(OutIp))
+    {
+      FreePool(Handles);
+      return EFI_SUCCESS;
+    }
+  }
+
+  FreePool(Handles);
+  return EFI_NOT_FOUND;
+}
+
+STATIC EFI_STATUS NetCloneGetIp4Config2InterfaceInfo(
+    IN EFI_IP4_CONFIG2_PROTOCOL *Ip4Cfg2,
+    OUT EFI_IP4_CONFIG2_INTERFACE_INFO **OutInfo,
+    OUT UINTN *OutInfoSize)
+{
+  EFI_STATUS Status;
+  EFI_IP4_CONFIG2_INTERFACE_INFO *Info;
+  UINTN Size;
+
+  if ((Ip4Cfg2 == NULL) || (OutInfo == NULL) || (OutInfoSize == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  *OutInfo = NULL;
+  *OutInfoSize = 0;
+
+  Size = 0;
+  Status = Ip4Cfg2->GetData(Ip4Cfg2, Ip4Config2DataTypeInterfaceInfo, &Size, NULL);
+  if (Status != EFI_BUFFER_TOO_SMALL || Size == 0)
+  {
+    return Status;
+  }
+
+  Info = AllocateZeroPool(Size);
+  if (Info == NULL)
+  {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = Ip4Cfg2->GetData(Ip4Cfg2, Ip4Config2DataTypeInterfaceInfo, &Size, Info);
+  if (EFI_ERROR(Status))
+  {
+    FreePool(Info);
+    return Status;
+  }
+
+  *OutInfo = Info;
+  *OutInfoSize = Size;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneDhcp4AcquireOnController(
+    IN EFI_HANDLE Controller,
+    OUT EFI_IPv4_ADDRESS *OutIp,
+    OUT EFI_IPv4_ADDRESS *OutMask)
+{
+  EFI_STATUS Status;
+  EFI_SERVICE_BINDING_PROTOCOL *Dhcp4Sb;
+  EFI_HANDLE DhcpChild;
+  EFI_DHCP4_PROTOCOL *Dhcp4;
+  EFI_DHCP4_CONFIG_DATA Cfg;
+  EFI_DHCP4_MODE_DATA Mode;
+  UINT32 DiscoverTimeouts[4];
+  UINT32 RequestTimeouts[4];
+
+  if ((Controller == NULL) || (OutIp == NULL) || (OutMask == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem(OutIp, sizeof(*OutIp));
+  ZeroMem(OutMask, sizeof(*OutMask));
+
+  Dhcp4Sb = NULL;
+  Status = gBS->HandleProtocol(Controller, &gEfiDhcp4ServiceBindingProtocolGuid, (VOID **)&Dhcp4Sb);
+  if (EFI_ERROR(Status) || (Dhcp4Sb == NULL))
+  {
+    return EFI_NOT_FOUND;
+  }
+
+  DhcpChild = NULL;
+  Status = Dhcp4Sb->CreateChild(Dhcp4Sb, &DhcpChild);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  Dhcp4 = NULL;
+  Status = gBS->HandleProtocol(DhcpChild, &gEfiDhcp4ProtocolGuid, (VOID **)&Dhcp4);
+  if (EFI_ERROR(Status) || (Dhcp4 == NULL))
+  {
+    (VOID) Dhcp4Sb->DestroyChild(Dhcp4Sb, DhcpChild);
+    return EFI_NOT_FOUND;
+  }
+
+  ZeroMem(&Cfg, sizeof(Cfg));
+  DiscoverTimeouts[0] = 1;
+  DiscoverTimeouts[1] = 2;
+  DiscoverTimeouts[2] = 4;
+  DiscoverTimeouts[3] = 8;
+  RequestTimeouts[0] = 1;
+  RequestTimeouts[1] = 2;
+  RequestTimeouts[2] = 4;
+  RequestTimeouts[3] = 8;
+  Cfg.DiscoverTryCount = 4;
+  Cfg.DiscoverTimeout = DiscoverTimeouts;
+  Cfg.RequestTryCount = 4;
+  Cfg.RequestTimeout = RequestTimeouts;
+  ZeroMem(&Cfg.ClientAddress, sizeof(Cfg.ClientAddress));
+  Cfg.Dhcp4Callback = NULL;
+  Cfg.CallbackContext = NULL;
+  Cfg.OptionCount = 0;
+  Cfg.OptionList = NULL;
+
+  Status = Dhcp4->Configure(Dhcp4, &Cfg);
+  if (EFI_ERROR(Status))
+  {
+    (VOID) Dhcp4Sb->DestroyChild(Dhcp4Sb, DhcpChild);
+    return Status;
+  }
+
+  Status = Dhcp4->Start(Dhcp4, NULL);
+  if (EFI_ERROR(Status))
+  {
+    (VOID) Dhcp4->Configure(Dhcp4, NULL);
+    (VOID) Dhcp4Sb->DestroyChild(Dhcp4Sb, DhcpChild);
+    return Status;
+  }
+
+  ZeroMem(&Mode, sizeof(Mode));
+  Status = Dhcp4->GetModeData(Dhcp4, &Mode);
+  if (EFI_ERROR(Status))
+  {
+    (VOID) Dhcp4->Configure(Dhcp4, NULL);
+    (VOID) Dhcp4Sb->DestroyChild(Dhcp4Sb, DhcpChild);
+    return Status;
+  }
+
+  *OutIp = Mode.ClientAddress;
+  *OutMask = Mode.SubnetMask;
+
+  (VOID) Dhcp4->Configure(Dhcp4, NULL);
+  (VOID) Dhcp4Sb->DestroyChild(Dhcp4Sb, DhcpChild);
+
+  if (NetCloneIsZeroIp(OutIp))
+  {
+    return EFI_NO_MAPPING;
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NetCloneConnectAllNics(VOID)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  UINTN Index;
+  EFI_SIMPLE_NETWORK_PROTOCOL *Snp;
+
+  Handles = NULL;
+  HandleCount = 0;
+
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiSimpleNetworkProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status))
+  {
+    return;
+  }
+
+  for (Index = 0; Index < HandleCount; Index++)
+  {
+    (VOID) gBS->ConnectController(Handles[Index], NULL, NULL, TRUE);
+
+    // Best-effort: ensure the NIC is actually started/initialized so IP stack can get a mapping.
+    Snp = NULL;
+    Status = gBS->HandleProtocol(Handles[Index], &gEfiSimpleNetworkProtocolGuid, (VOID **)&Snp);
+    if (!EFI_ERROR(Status) && (Snp != NULL))
+    {
+      if (Snp->Mode != NULL)
+      {
+        Print(L"NIC: State=%d MediaPresent=%d\n", Snp->Mode->State, Snp->Mode->MediaPresent ? 1 : 0);
+        if (Snp->Mode->State == EfiSimpleNetworkStopped)
+        {
+          (VOID) Snp->Start(Snp);
+        }
+        if (Snp->Mode->State == EfiSimpleNetworkStarted)
+        {
+          (VOID) Snp->Initialize(Snp, 0, 0);
+        }
+      }
+    }
+  }
+
+  if (Handles != NULL)
+  {
+    FreePool(Handles);
+  }
+}
+
+STATIC EFI_STATUS NetCloneOpenUdp4(OUT EFI_HANDLE *OutChildHandle, OUT EFI_UDP4_PROTOCOL **OutUdp4)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  EFI_SERVICE_BINDING_PROTOCOL *Udp4Sb;
+  EFI_HANDLE Controller;
+  EFI_HANDLE Child;
+  EFI_UDP4_PROTOCOL *Udp4;
+  EFI_UDP4_CONFIG_DATA Cfg;
+  EFI_IPv4_ADDRESS PxeIp;
+  EFI_IPv4_ADDRESS PxeMask;
+  BOOLEAN FoundPxe;
+
+  if ((OutChildHandle == NULL) || (OutUdp4 == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  *OutChildHandle = NULL;
+  *OutUdp4 = NULL;
+
+  // 1. איתור ה-Service Binding
+  Handles = NULL;
+  HandleCount = 0;
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiUdp4ServiceBindingProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status) || (HandleCount == 0))
+  {
+    if (Handles != NULL)
+    {
+      FreePool(Handles);
+      Handles = NULL;
+    }
+
+    // Best-effort: connect NICs and retry once.
+    NetCloneConnectAllNics();
+    gBS->Stall(300000);
+
+    HandleCount = 0;
+    Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiUdp4ServiceBindingProtocolGuid, NULL, &HandleCount, &Handles);
+    if (EFI_ERROR(Status))
+    {
+      return Status;
+    }
+    if (HandleCount == 0)
+    {
+      return EFI_NOT_FOUND;
+    }
+  }
+
+  Controller = Handles[0];
+  Udp4Sb = NULL;
+  Status = gBS->HandleProtocol(Controller, &gEfiUdp4ServiceBindingProtocolGuid, (VOID **)&Udp4Sb);
+  FreePool(Handles);
+  if (EFI_ERROR(Status) || (Udp4Sb == NULL))
+    return EFI_NOT_FOUND;
+
+  // 2. יצירת Child (עדיין לא מוגדר)
+  Child = NULL;
+  Status = Udp4Sb->CreateChild(Udp4Sb, &Child);
+  if (EFI_ERROR(Status))
+    return Status;
+
+  Udp4 = NULL;
+  Status = gBS->HandleProtocol(Child, &gEfiUdp4ProtocolGuid, (VOID **)&Udp4);
+  if (EFI_ERROR(Status) || (Udp4 == NULL))
+  {
+    (VOID) Udp4Sb->DestroyChild(Udp4Sb, Child);
+    return EFI_NOT_FOUND;
+  }
+
+  // 3. הכנת ההגדרות הבסיסיות
+  ZeroMem(&Cfg, sizeof(Cfg));
+  Cfg.AcceptBroadcast = FALSE;
+  Cfg.AcceptPromiscuous = FALSE;
+  Cfg.AcceptAnyPort = TRUE;
+  Cfg.AllowDuplicatePort = TRUE;
+  Cfg.TimeToLive = 16;
+  Cfg.DoNotFragment = FALSE;
+  Cfg.StationPort = NETCLONE_UDP_PORT;
+  Cfg.RemotePort = 0; // <--- תיקון: קבל מכל פורט מרוחק שהוא
+
+  // --- השינוי הגדול: בדיקה מקדימה ---
+  // אנחנו בודקים אם יש IP מ-PXE *לפני* שאנחנו נוגעים ב-Configure של ה-UDP4.
+  FoundPxe = FALSE;
+  if (!EFI_ERROR(NetCloneGetPxeStationIp(&PxeIp, &PxeMask)))
+  {
+    // מצאנו! נשתמש בזה מיד.
+    Print(L"UDP4: Found active PXE IP: %d.%d.%d.%d. Configuring directly.\n",
+          PxeIp.Addr[0], PxeIp.Addr[1], PxeIp.Addr[2], PxeIp.Addr[3]);
+
+    Cfg.UseDefaultAddress = FALSE;
+    Cfg.StationAddress = PxeIp;
+    Cfg.SubnetMask = PxeMask;
+    FoundPxe = TRUE;
+  }
+  else
+  {
+    // לא מצאנו PXE, נלך על ברירת מחדל
+    Print(L"UDP4: No PXE IP found. Attempting default config.\n");
+    Cfg.UseDefaultAddress = TRUE;
+  }
+
+  // 4. ביצוע Configure (פעם אחת בלבד!)
+  Status = Udp4->Configure(Udp4, &Cfg);
+
+  // 5. טיפול במקרה קצה: לא היה PXE, והדיפולט נכשל (ננסה DHCP כמוצא אחרון)
+  if (EFI_ERROR(Status) && (Status == EFI_NO_MAPPING) && !FoundPxe)
+  {
+    Print(L"UDP4: Default config failed. Trying explicit DHCP4...\n");
+    // כאן אנחנו חייבים לאפס כי הניסיון הראשון נכשל
+    Udp4->Configure(Udp4, NULL);
+
+    Status = NetCloneDhcp4AcquireOnController(Controller, &PxeIp, &PxeMask);
+    if (!EFI_ERROR(Status) && !NetCloneIsZeroIp(&PxeIp))
+    {
+      Cfg.UseDefaultAddress = FALSE;
+      Cfg.StationAddress = PxeIp;
+      Cfg.SubnetMask = PxeMask;
+      Status = Udp4->Configure(Udp4, &Cfg);
+    }
+  }
+
+  if (EFI_ERROR(Status))
+  {
+    Print(L"UDP4 Final Configuration Failed: %r\n", Status);
+    (VOID) Udp4->Configure(Udp4, NULL);
+    (VOID) Udp4Sb->DestroyChild(Udp4Sb, Child);
+    return Status;
+  }
+
+  // 6. הצטרפות ל-Multicast
+  Status = Udp4->Groups(Udp4, TRUE, (EFI_IPv4_ADDRESS *)&mMulticastIp);
+  if (EFI_ERROR(Status) && (Status != EFI_ALREADY_STARTED))
+  {
+    (VOID) Udp4->Configure(Udp4, NULL);
+    (VOID) Udp4Sb->DestroyChild(Udp4Sb, Child);
+    return Status;
+  }
+
+  *OutChildHandle = Child;
+  *OutUdp4 = Udp4;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NetCloneWriteBlocks(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN UINT64 *InOutBytesWritten,
+    IN VOID *Buffer,
+    IN UINTN BufferSize)
+{
+  EFI_STATUS Status;
+  UINTN BlockSize;
+  UINT64 Lba;
+
+  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || (InOutBytesWritten == NULL) || (Buffer == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  BlockSize = BlockIo->Media->BlockSize;
+  if ((BlockSize == 0) || ((BufferSize % BlockSize) != 0))
+  {
+    return EFI_BAD_BUFFER_SIZE;
+  }
+
+  Lba = (*InOutBytesWritten) / BlockSize;
+  Status = BlockIo->WriteBlocks(BlockIo, BlockIo->Media->MediaId, Lba, BufferSize, Buffer);
+  if (!EFI_ERROR(Status))
+  {
+    *InOutBytesWritten += BufferSize;
+  }
+  return Status;
+}
+
+// =============================================================
+// Fast NVMe (polled, bare-metal) write path
+// =============================================================
+
+// NOTE:
+// - This is a minimal NVMe 1.x implementation intended to bypass slow firmware BlockIo paths.
+// - Single-threaded, polled-mode only (no MSI-X / interrupts).
+// - Uses EFI_PCI_IO_PROTOCOL for discovery + DMA mapping.
+// - Safe-by-default: it is NOT wired into NetCloneRun automatically.
+
+#define NVME_REG_CAP 0x0000u
+#define NVME_REG_VS 0x0008u
+#define NVME_REG_CC 0x0014u
+#define NVME_REG_CSTS 0x001Cu
+#define NVME_REG_AQA 0x0024u
+#define NVME_REG_ASQ 0x0028u
+#define NVME_REG_ACQ 0x0030u
+#define NVME_REG_DBS 0x1000u
+
+#define NVME_CC_EN (1u << 0)
+#define NVME_CSTS_RDY (1u << 0)
+
+#define NVME_ADMIN_OPC_DELETE_IO_SQ 0x00u
+#define NVME_ADMIN_OPC_CREATE_IO_SQ 0x01u
+#define NVME_ADMIN_OPC_GET_LOG_PAGE 0x02u
+#define NVME_ADMIN_OPC_DELETE_IO_CQ 0x04u
+#define NVME_ADMIN_OPC_CREATE_IO_CQ 0x05u
+#define NVME_ADMIN_OPC_IDENTIFY 0x06u
+
+#define NVME_NVM_OPC_FLUSH 0x00u
+#define NVME_NVM_OPC_WRITE 0x01u
+
+#define NVME_ADMIN_QID 0u
+#define NVME_IO_QID 1u
+
+#define NVME_PAGE_SIZE 4096ull
+
+typedef struct
+{
+  UINT32 Cd0;
+  UINT32 NsId;
+  UINT32 Rsvd2;
+  UINT32 Rsvd3;
+  UINT64 Mptr;
+  UINT64 Prp1;
+  UINT64 Prp2;
+  UINT32 Cdw10;
+  UINT32 Cdw11;
+  UINT32 Cdw12;
+  UINT32 Cdw13;
+  UINT32 Cdw14;
+  UINT32 Cdw15;
+} NVME_SQ_ENTRY;
+
+typedef struct
+{
+  UINT32 Dw0;
+  UINT32 Dw1;
+  UINT16 SqHead;
+  UINT16 SqId;
+  UINT16 Cid;
+  UINT16 StatusP;
+} NVME_CQ_ENTRY;
+
+STATIC UINT32 NvmeCqeStatusCode(IN UINT16 StatusP)
+{
+  // Status Field is bits 15:1 (bit0 is Phase).
+  return (UINT32)((StatusP >> 1) & 0x7FFFu);
+}
+
+STATIC BOOLEAN NvmeCqePhase(IN UINT16 StatusP)
+{
+  return (BOOLEAN)(StatusP & 1u);
+}
+
+typedef struct
+{
+  EFI_PCI_IO_PROTOCOL *PciIo;
+  EFI_PHYSICAL_ADDRESS Bar0;
+  UINT32 Dstrd;
+
+  // Optional poll hook (used to keep NetClone's Pump/Tank progressing while we spin on NVMe).
+  VOID (*PollHook)(VOID *Ctx);
+  VOID *PollHookCtx;
+
+  // Admin queues (QID 0)
+  volatile NVME_SQ_ENTRY *Asq;
+  volatile NVME_CQ_ENTRY *Acq;
+  EFI_PHYSICAL_ADDRESS AsqPa;
+  EFI_PHYSICAL_ADDRESS AcqPa;
+  UINT16 AdminQDepth;
+  UINT16 AdminSqTail;
+  UINT16 AdminCqHead;
+  BOOLEAN AdminCqPhase;
+
+  // IO queues (QID 1)
+  volatile NVME_SQ_ENTRY *IoSq;
+  volatile NVME_CQ_ENTRY *IoCq;
+  EFI_PHYSICAL_ADDRESS IoSqPa;
+  EFI_PHYSICAL_ADDRESS IoCqPa;
+  UINT16 IoQDepth;
+  UINT16 IoSqTail;
+  UINT16 IoCqHead;
+  BOOLEAN IoCqPhase;
+
+  // Namespace
+  UINT32 NsId;
+  UINT32 LbaSize;
+} FAST_NVME_CONTEXT;
+
+STATIC VOID FastNvmeClose(IN OUT FAST_NVME_CONTEXT *C);
+
+STATIC FAST_NVME_CONTEXT gFastNvme;
+STATIC BOOLEAN gFastNvmeReady = FALSE;
+
+#define NETCLONE_DP_TYPE_MESSAGING 0x03u
+#define NETCLONE_DP_SUBTYPE_NVME_NAMESPACE 0x17u
+
+#pragma pack(push, 1)
+typedef struct
+{
+  EFI_DEVICE_PATH_PROTOCOL Header;
+  UINT32 NamespaceId;
+  UINT64 NamespaceEui;
+} NETCLONE_NVME_NAMESPACE_DEVICE_PATH;
+#pragma pack(pop)
+
+STATIC BOOLEAN NetCloneDevicePathGetNvmeNsId(IN EFI_DEVICE_PATH_PROTOCOL *Dp, OUT UINT32 *OutNsId)
+{
+  if (OutNsId != NULL)
+  {
+    *OutNsId = 0;
+  }
+  if (Dp == NULL)
+  {
+    return FALSE;
+  }
+
+  while (!IsDevicePathEnd(Dp))
+  {
+    if ((DevicePathType(Dp) == NETCLONE_DP_TYPE_MESSAGING) && (DevicePathSubType(Dp) == NETCLONE_DP_SUBTYPE_NVME_NAMESPACE))
+    {
+      const NETCLONE_NVME_NAMESPACE_DEVICE_PATH *Nv = (const NETCLONE_NVME_NAMESPACE_DEVICE_PATH *)Dp;
+      if (OutNsId != NULL)
+      {
+        *OutNsId = Nv->NamespaceId;
+      }
+      return TRUE;
+    }
+    Dp = NextDevicePathNode(Dp);
+  }
+  return FALSE;
+}
+
+STATIC EFI_PCI_IO_PROTOCOL *NetCloneFindPciIoForDevicePath(IN EFI_DEVICE_PATH_PROTOCOL *DiskDp)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  UINTN i;
+  UINTN DiskPathSize;
+  EFI_PCI_IO_PROTOCOL *Best;
+  UINTN BestPrefixSize;
+
+  if (DiskDp == NULL)
+  {
+    return NULL;
+  }
+
+  Handles = NULL;
+  HandleCount = 0;
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiPciIoProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status) || Handles == NULL || HandleCount == 0)
+  {
+    if (Handles != NULL)
+    {
+      FreePool(Handles);
+    }
+    return NULL;
+  }
+
+  DiskPathSize = GetDevicePathSize(DiskDp);
+
+  Best = NULL;
+  BestPrefixSize = 0;
+
+  for (i = 0; i < HandleCount; i++)
+  {
+    EFI_DEVICE_PATH_PROTOCOL *PciDp;
+    EFI_PCI_IO_PROTOCOL *PciIo;
+    UINTN PciPathSize;
+    UINTN PrefixSize;
+    UINT8 Class[3];
+
+    PciDp = DevicePathFromHandle(Handles[i]);
+    if (PciDp == NULL)
+    {
+      continue;
+    }
+    PciPathSize = GetDevicePathSize(PciDp);
+    if (PciPathSize < END_DEVICE_PATH_LENGTH)
+    {
+      continue;
+    }
+
+    PrefixSize = PciPathSize - END_DEVICE_PATH_LENGTH;
+    if ((DiskPathSize >= PrefixSize) && (CompareMem(DiskDp, PciDp, PrefixSize) == 0))
+    {
+      PciIo = NULL;
+      Status = gBS->HandleProtocol(Handles[i], &gEfiPciIoProtocolGuid, (VOID **)&PciIo);
+      if (EFI_ERROR(Status) || (PciIo == NULL))
+      {
+        continue;
+      }
+
+      // Only accept real NVMe controllers (BaseClass=0x01, SubClass=0x08, ProgIf=0x02).
+      ZeroMem(Class, sizeof(Class));
+      (VOID) PciIo->Pci.Read(PciIo, EfiPciIoWidthUint8, 0x09, 3, Class);
+      if (!((Class[2] == 0x01u) && (Class[1] == 0x08u) && (Class[0] == 0x02u)))
+      {
+        continue;
+      }
+
+      // Prefer the longest prefix match (closest to the disk handle), to avoid selecting
+      // upstream PCI bridges (e.g. 06.04.00) that also match as a prefix.
+      if (PrefixSize > BestPrefixSize)
+      {
+        Best = PciIo;
+        BestPrefixSize = PrefixSize;
+      }
+    }
+  }
+
+  FreePool(Handles);
+  return Best;
+}
+
+STATIC UINT32 NvmeMmioRead32(IN CONST FAST_NVME_CONTEXT *C, IN UINT32 Off)
+{
+  return *(volatile UINT32 *)(UINTN)(C->Bar0 + (EFI_PHYSICAL_ADDRESS)Off);
+}
+
+STATIC VOID NvmeMmioWrite32(IN CONST FAST_NVME_CONTEXT *C, IN UINT32 Off, IN UINT32 Val)
+{
+  *(volatile UINT32 *)(UINTN)(C->Bar0 + (EFI_PHYSICAL_ADDRESS)Off) = Val;
+}
+
+STATIC UINT64 NvmeMmioRead64(IN CONST FAST_NVME_CONTEXT *C, IN UINT32 Off)
+{
+  return *(volatile UINT64 *)(UINTN)(C->Bar0 + (EFI_PHYSICAL_ADDRESS)Off);
+}
+
+STATIC VOID NvmeMmioWrite64(IN CONST FAST_NVME_CONTEXT *C, IN UINT32 Off, IN UINT64 Val)
+{
+  *(volatile UINT64 *)(UINTN)(C->Bar0 + (EFI_PHYSICAL_ADDRESS)Off) = Val;
+}
+
+STATIC UINT32 NvmeDoorbellStrideBytes(IN CONST FAST_NVME_CONTEXT *C)
+{
+  // 4 << DSTRD (DSTRD is CAP.DSTRD)
+  return (UINT32)(4u << C->Dstrd);
+}
+
+STATIC UINT32 NvmeSqTailDbOff(IN CONST FAST_NVME_CONTEXT *C, IN UINT16 Qid)
+{
+  return (UINT32)(NVME_REG_DBS + ((UINT32)(2u * (UINT32)Qid) * NvmeDoorbellStrideBytes(C)));
+}
+
+STATIC UINT32 NvmeCqHeadDbOff(IN CONST FAST_NVME_CONTEXT *C, IN UINT16 Qid)
+{
+  return (UINT32)(NVME_REG_DBS + ((UINT32)((2u * (UINT32)Qid) + 1u) * NvmeDoorbellStrideBytes(C)));
+}
+
+STATIC EFI_STATUS NvmeAllocQueuePages(
+    OUT EFI_PHYSICAL_ADDRESS *OutPa,
+    OUT VOID **OutVa,
+    IN UINTN Bytes)
+{
+  EFI_STATUS Status;
+  EFI_PHYSICAL_ADDRESS Base;
+  UINTN Pages;
+
+  if ((OutPa == NULL) || (OutVa == NULL) || (Bytes == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Pages = EFI_SIZE_TO_PAGES(Bytes);
+  Base = 0;
+  Status = gBS->AllocatePages(AllocateAnyPages, EfiBootServicesData, Pages, &Base);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  ZeroMem((VOID *)(UINTN)Base, Pages * 4096u);
+  *OutPa = Base;
+  *OutVa = (VOID *)(UINTN)Base;
+  return EFI_SUCCESS;
+}
+
+typedef struct
+{
+  VOID *Mapping;
+  EFI_PHYSICAL_ADDRESS DevAddr;
+  UINTN MappedLen;
+} NVME_DMA_MAP;
+
+STATIC EFI_STATUS NvmeMapDma(
+    IN EFI_PCI_IO_PROTOCOL *PciIo,
+    IN EFI_PCI_IO_PROTOCOL_OPERATION Op,
+    IN VOID *Host,
+    IN UINTN Len,
+    OUT NVME_DMA_MAP *Out)
+{
+  EFI_STATUS Status;
+  EFI_PHYSICAL_ADDRESS Dev;
+  VOID *Mapping;
+  UINTN MappedLen;
+
+  if ((PciIo == NULL) || (Host == NULL) || (Len == 0) || (Out == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Mapping = NULL;
+  Dev = 0;
+  MappedLen = Len;
+  Status = PciIo->Map(PciIo, Op, Host, &MappedLen, &Dev, &Mapping);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  Out->Mapping = Mapping;
+  Out->DevAddr = Dev;
+  Out->MappedLen = MappedLen;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NvmeUnmapDma(IN EFI_PCI_IO_PROTOCOL *PciIo, IN NVME_DMA_MAP *Map)
+{
+  if ((PciIo == NULL) || (Map == NULL) || (Map->Mapping == NULL))
+  {
+    return;
+  }
+  (VOID) PciIo->Unmap(PciIo, Map->Mapping);
+  Map->Mapping = NULL;
+  Map->DevAddr = 0;
+  Map->MappedLen = 0;
+}
+
+typedef struct
+{
+  UINT64 Prp1;
+  UINT64 Prp2;
+  VOID *PrpListVa;
+  EFI_PHYSICAL_ADDRESS PrpListPa;
+  UINTN PrpListPages;
+} NVME_PRP_MAP;
+
+STATIC EFI_STATUS NvmeMapPrp(
+    IN EFI_PHYSICAL_ADDRESS DmaAddr,
+    IN UINTN Bytes,
+    OUT NVME_PRP_MAP *Out)
+{
+  EFI_STATUS Status;
+  EFI_PHYSICAL_ADDRESS First;
+  EFI_PHYSICAL_ADDRESS Second;
+  UINTN FirstPageRemain;
+  UINTN Remaining;
+  UINTN PageCountAfterFirst;
+  UINTN NeededEntries;
+
+  if ((Out == NULL) || (Bytes == 0))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem(Out, sizeof(*Out));
+
+  First = DmaAddr;
+  Out->Prp1 = (UINT64)First;
+
+  FirstPageRemain = (UINTN)(NVME_PAGE_SIZE - (First & (NVME_PAGE_SIZE - 1ull)));
+  Remaining = (Bytes > FirstPageRemain) ? (Bytes - FirstPageRemain) : 0;
+  if (Remaining == 0)
+  {
+    Out->Prp2 = 0;
+    return EFI_SUCCESS;
+  }
+
+  Second = (First + (EFI_PHYSICAL_ADDRESS)FirstPageRemain);
+  if (Remaining <= NVME_PAGE_SIZE)
+  {
+    // Fits in exactly 2 pages: PRP2 is the second page base.
+    Out->Prp2 = (UINT64)(Second & ~(NVME_PAGE_SIZE - 1ull));
+    return EFI_SUCCESS;
+  }
+
+  // More than 2 pages: PRP2 points to a PRP list.
+  PageCountAfterFirst = (Remaining + (UINTN)NVME_PAGE_SIZE - 1u) / (UINTN)NVME_PAGE_SIZE;
+  // PRP list contains addresses for page 2..N
+  NeededEntries = PageCountAfterFirst;
+  // One PRP list page holds 512 x 8-byte entries.
+  Out->PrpListPages = (NeededEntries + 511u) / 512u;
+  if (Out->PrpListPages == 0)
+  {
+    Out->PrpListPages = 1;
+  }
+  if (Out->PrpListPages > 4)
+  {
+    // Keep bounded for now; higher layers should chunk large writes.
+    return EFI_BAD_BUFFER_SIZE;
+  }
+
+  Status = NvmeAllocQueuePages(&Out->PrpListPa, &Out->PrpListVa, Out->PrpListPages * (UINTN)NVME_PAGE_SIZE);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  {
+    UINT64 *List = (UINT64 *)Out->PrpListVa;
+    UINTN i;
+    EFI_PHYSICAL_ADDRESS PageBase;
+    PageBase = Second & ~(NVME_PAGE_SIZE - 1ull);
+    for (i = 0; i < NeededEntries; i++)
+    {
+      List[i] = (UINT64)(PageBase + (EFI_PHYSICAL_ADDRESS)i * (EFI_PHYSICAL_ADDRESS)NVME_PAGE_SIZE);
+    }
+
+    // If multiple PRP list pages are needed, chain by placing the next list page address
+    // in the last entry of the previous page.
+    if (Out->PrpListPages > 1)
+    {
+      UINTN PageIdx;
+      for (PageIdx = 0; PageIdx < (Out->PrpListPages - 1u); PageIdx++)
+      {
+        UINTN LastEntry = (PageIdx * 512u) + 511u;
+        EFI_PHYSICAL_ADDRESS NextListPa = Out->PrpListPa + (EFI_PHYSICAL_ADDRESS)((PageIdx + 1u) * (UINTN)NVME_PAGE_SIZE);
+        List[LastEntry] = (UINT64)NextListPa;
+      }
+    }
+  }
+
+  Out->Prp2 = (UINT64)Out->PrpListPa;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NvmeFreePrpMap(IN OUT NVME_PRP_MAP *M)
+{
+  if (M == NULL)
+  {
+    return;
+  }
+  if ((M->PrpListPa != 0) && (M->PrpListPages != 0))
+  {
+    (VOID) gBS->FreePages(M->PrpListPa, M->PrpListPages);
+  }
+  ZeroMem(M, sizeof(*M));
+}
+
+STATIC EFI_STATUS NvmeWaitRdy(
+    IN CONST FAST_NVME_CONTEXT *C,
+    IN BOOLEAN WantRdy,
+    IN UINT64 TimeoutUs)
+{
+  UINT64 Start;
+  if (C == NULL)
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Start = NetCloneGetTimeUs();
+  for (;;)
+  {
+    UINT32 Csts = NvmeMmioRead32(C, NVME_REG_CSTS);
+    BOOLEAN Rdy = (BOOLEAN)((Csts & NVME_CSTS_RDY) != 0);
+    if (Rdy == WantRdy)
+    {
+      return EFI_SUCCESS;
+    }
+    if ((NetCloneGetTimeUs() - Start) >= TimeoutUs)
+    {
+      return EFI_TIMEOUT;
+    }
+
+    if ((C->PollHook != NULL) && (C->PollHookCtx != NULL))
+    {
+      C->PollHook(C->PollHookCtx);
+    }
+    gBS->Stall(50);
+  }
+}
+
+STATIC EFI_STATUS NvmeSubmitAndWaitAdmin(
+    IN OUT FAST_NVME_CONTEXT *C,
+    IN CONST NVME_SQ_ENTRY *Cmd,
+    OUT NVME_CQ_ENTRY *OutCqe)
+{
+  UINT16 Tail;
+  UINT64 Start;
+
+  if ((C == NULL) || (Cmd == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Tail = C->AdminSqTail;
+  CopyMem((VOID *)&C->Asq[Tail], Cmd, sizeof(*Cmd));
+  C->AdminSqTail = (UINT16)((Tail + 1u) % C->AdminQDepth);
+
+  // Ring admin SQ tail doorbell.
+  NvmeMmioWrite32(C, NvmeSqTailDbOff(C, NVME_ADMIN_QID), (UINT32)C->AdminSqTail);
+
+  // Poll admin CQ for completion.
+  Start = NetCloneGetTimeUs();
+  for (;;)
+  {
+    NVME_CQ_ENTRY Cqe;
+    CopyMem(&Cqe, (VOID *)&C->Acq[C->AdminCqHead], sizeof(Cqe));
+    if (NvmeCqePhase(Cqe.StatusP) == C->AdminCqPhase)
+    {
+      // Consume.
+      if (OutCqe != NULL)
+      {
+        *OutCqe = Cqe;
+      }
+
+      C->AdminCqHead++;
+      if (C->AdminCqHead == C->AdminQDepth)
+      {
+        C->AdminCqHead = 0;
+        C->AdminCqPhase = (BOOLEAN)!C->AdminCqPhase;
+      }
+      // Ring admin CQ head doorbell.
+      NvmeMmioWrite32(C, NvmeCqHeadDbOff(C, NVME_ADMIN_QID), (UINT32)C->AdminCqHead);
+      return (NvmeCqeStatusCode(Cqe.StatusP) == 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+    }
+
+    if ((NetCloneGetTimeUs() - Start) >= 5000000ull)
+    {
+      return EFI_TIMEOUT;
+    }
+  }
+}
+
+STATIC EFI_STATUS NvmeAdminIdentify(
+    IN OUT FAST_NVME_CONTEXT *C,
+    IN UINT32 NsId,
+    IN UINT32 Cns,
+    OUT VOID **OutBuf,
+    OUT NVME_DMA_MAP *OutDma)
+{
+  EFI_STATUS Status;
+  VOID *Buf;
+  EFI_PHYSICAL_ADDRESS BufPa;
+  NVME_SQ_ENTRY Cmd;
+  NVME_CQ_ENTRY Cqe;
+  NVME_DMA_MAP Dma;
+
+  if ((C == NULL) || (OutBuf == NULL) || (OutDma == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Buf = NULL;
+  BufPa = 0;
+  Status = NvmeAllocQueuePages(&BufPa, &Buf, (UINTN)NVME_PAGE_SIZE);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  ZeroMem(&Dma, sizeof(Dma));
+  // Identify returns data from device to host => BusMasterWrite.
+  Status = NvmeMapDma(C->PciIo, EfiPciIoOperationBusMasterWrite, Buf, (UINTN)NVME_PAGE_SIZE, &Dma);
+  if (EFI_ERROR(Status))
+  {
+    (VOID) gBS->FreePages(BufPa, EFI_SIZE_TO_PAGES((UINTN)NVME_PAGE_SIZE));
+    return Status;
+  }
+
+  ZeroMem(&Cmd, sizeof(Cmd));
+  Cmd.Cd0 = (UINT32)(NVME_ADMIN_OPC_IDENTIFY);
+  Cmd.NsId = NsId;
+  Cmd.Prp1 = (UINT64)Dma.DevAddr;
+  Cmd.Prp2 = 0;
+  Cmd.Cdw10 = (UINT32)(Cns & 0xFFu);
+  Cmd.Cdw11 = 0;
+
+  ZeroMem(&Cqe, sizeof(Cqe));
+  Status = NvmeSubmitAndWaitAdmin(C, &Cmd, &Cqe);
+  if (EFI_ERROR(Status))
+  {
+    NvmeUnmapDma(C->PciIo, &Dma);
+    (VOID) gBS->FreePages(BufPa, EFI_SIZE_TO_PAGES((UINTN)NVME_PAGE_SIZE));
+    return Status;
+  }
+
+  *OutBuf = Buf;
+  *OutDma = Dma;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS NvmeAdminCreateIoCq(IN OUT FAST_NVME_CONTEXT *C)
+{
+  NVME_SQ_ENTRY Cmd;
+  NVME_CQ_ENTRY Cqe;
+  UINT16 Qsize0;
+
+  if (C == NULL)
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Qsize0 = (UINT16)(C->IoQDepth - 1u);
+  ZeroMem(&Cmd, sizeof(Cmd));
+  Cmd.Cd0 = (UINT32)(NVME_ADMIN_OPC_CREATE_IO_CQ);
+  Cmd.Prp1 = (UINT64)C->IoCqPa;
+  Cmd.Prp2 = 0;
+  // CDW10: QID (15:0), QSIZE (31:16)
+  Cmd.Cdw10 = (UINT32)NVME_IO_QID | ((UINT32)Qsize0 << 16);
+  // CDW11: PC=1 (bit0), IEN=0 (bit1), IV=0
+  Cmd.Cdw11 = 1u;
+
+  return NvmeSubmitAndWaitAdmin(C, &Cmd, &Cqe);
+}
+
+STATIC EFI_STATUS NvmeAdminCreateIoSq(IN OUT FAST_NVME_CONTEXT *C)
+{
+  NVME_SQ_ENTRY Cmd;
+  NVME_CQ_ENTRY Cqe;
+  UINT16 Qsize0;
+
+  if (C == NULL)
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Qsize0 = (UINT16)(C->IoQDepth - 1u);
+  ZeroMem(&Cmd, sizeof(Cmd));
+  Cmd.Cd0 = (UINT32)(NVME_ADMIN_OPC_CREATE_IO_SQ);
+  Cmd.Prp1 = (UINT64)C->IoSqPa;
+  Cmd.Prp2 = 0;
+  // CDW10: QID (15:0), QSIZE (31:16)
+  Cmd.Cdw10 = (UINT32)NVME_IO_QID | ((UINT32)Qsize0 << 16);
+  // CDW11: PC=1 (bit0), QPRIO=0 (bits 2:1), CQID in bits 31:16
+  Cmd.Cdw11 = 1u | ((UINT32)NVME_IO_QID << 16);
+
+  return NvmeSubmitAndWaitAdmin(C, &Cmd, &Cqe);
+}
+
+STATIC EFI_STATUS FastNvmeInitFromPciIo(
+    IN EFI_PCI_IO_PROTOCOL *PciIo,
+    IN UINT32 NsId,
+    OUT FAST_NVME_CONTEXT *Out)
+{
+  EFI_STATUS Status;
+  UINT8 Class[3];
+  EFI_PHYSICAL_ADDRESS Bar0;
+  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Desc;
+  VOID *Res;
+  UINT64 Cap;
+  UINT32 Cc;
+  VOID *IdBuf;
+  NVME_DMA_MAP IdDma;
+  UINT32 Nn;
+  UINT32 LbaSize;
+  UINTN Seg, Bus, Dev, Func;
+  BOOLEAN HasLoc;
+
+  if ((PciIo == NULL) || (Out == NULL))
+  {
+    NC_LOG_ERR(NC_E_NVME_BAD_PARAM, EFI_INVALID_PARAMETER, L"FastNvmeInitFromPciIo: bad param");
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem(Out, sizeof(*Out));
+
+  Seg = Bus = Dev = Func = 0;
+  HasLoc = FALSE;
+  Status = PciIo->GetLocation(PciIo, &Seg, &Bus, &Dev, &Func);
+  if (!EFI_ERROR(Status))
+  {
+    HasLoc = TRUE;
+  }
+
+  ZeroMem(Class, sizeof(Class));
+  (VOID) PciIo->Pci.Read(PciIo, EfiPciIoWidthUint8, 0x09, 3, Class);
+  if (!((Class[2] == 0x01u) && (Class[1] == 0x08u) && (Class[0] == 0x02u)))
+  {
+    NC_LOG_ERRF(NC_E_NVME_CLASS_MISMATCH, EFI_NOT_FOUND, L"Not NVMe class: %02x.%02x.%02x", (UINT32)Class[2], (UINT32)Class[1], (UINT32)Class[0]);
+    return EFI_NOT_FOUND;
+  }
+
+  Bar0 = 0;
+  Res = NULL;
+  Desc = NULL;
+  Status = PciIo->GetBarAttributes(PciIo, 0, NULL, &Res);
+  if (EFI_ERROR(Status) || Res == NULL)
+  {
+    if (HasLoc)
+    {
+      NC_LOG_ERRF(NC_E_NVME_BAR_ATTR_FAIL, Status, L"GetBarAttributes BAR0 failed at %u:%u:%u.%u", (UINT32)Seg, (UINT32)Bus, (UINT32)Dev, (UINT32)Func);
+    }
+    else
+    {
+      NC_LOG_ERR(NC_E_NVME_BAR_ATTR_FAIL, Status, L"GetBarAttributes BAR0 failed");
+    }
+    return EFI_NOT_FOUND;
+  }
+  Desc = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Res;
+  while (Desc->Desc == ACPI_ADDRESS_SPACE_DESCRIPTOR)
+  {
+    if (Desc->ResType == ACPI_ADDRESS_SPACE_TYPE_MEM)
+    {
+      Bar0 = (EFI_PHYSICAL_ADDRESS)Desc->AddrRangeMin;
+      break;
+    }
+    Desc++;
+  }
+  FreePool(Res);
+  if (Bar0 == 0)
+  {
+    if (HasLoc)
+    {
+      NC_LOG_ERRF(NC_E_NVME_BAR0_MISSING, EFI_NOT_FOUND, L"BAR0 MEM missing at %u:%u:%u.%u", (UINT32)Seg, (UINT32)Bus, (UINT32)Dev, (UINT32)Func);
+    }
+    else
+    {
+      NC_LOG_ERR(NC_E_NVME_BAR0_MISSING, EFI_NOT_FOUND, L"BAR0 MEM missing");
+    }
+    return EFI_NOT_FOUND;
+  }
+
+  // Enable MMIO + Bus Master.
+  (VOID) PciIo->Attributes(PciIo, EfiPciIoAttributeOperationEnable,
+                           EFI_PCI_DEVICE_ENABLE | EFI_PCI_IO_ATTRIBUTE_BUS_MASTER,
+                           NULL);
+
+  Out->PciIo = PciIo;
+  Out->Bar0 = Bar0;
+  Out->NsId = (NsId == 0) ? 1u : NsId;
+
+  // Read CAP and derive doorbell stride.
+  Cap = NvmeMmioRead64(Out, NVME_REG_CAP);
+  Out->Dstrd = (UINT32)((Cap >> 32) & 0xFu);
+
+  // Reset controller (take ownership).
+  Cc = NvmeMmioRead32(Out, NVME_REG_CC);
+  Cc &= ~NVME_CC_EN;
+  NvmeMmioWrite32(Out, NVME_REG_CC, Cc);
+  (VOID) NvmeWaitRdy(Out, FALSE, 5000000ull);
+
+  // Admin queues: depth 32.
+  Out->AdminQDepth = 32u;
+  Status = NvmeAllocQueuePages(&Out->AsqPa, (VOID **)&Out->Asq, Out->AdminQDepth * sizeof(NVME_SQ_ENTRY));
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  Status = NvmeAllocQueuePages(&Out->AcqPa, (VOID **)&Out->Acq, Out->AdminQDepth * sizeof(NVME_CQ_ENTRY));
+  if (EFI_ERROR(Status))
+  {
+    FastNvmeClose(Out);
+    return Status;
+  }
+  Out->AdminSqTail = 0;
+  Out->AdminCqHead = 0;
+  Out->AdminCqPhase = TRUE;
+
+  // Program AQA/ASQ/ACQ.
+  NvmeMmioWrite32(Out, NVME_REG_AQA, (UINT32)(((Out->AdminQDepth - 1u) << 16) | (Out->AdminQDepth - 1u)));
+  NvmeMmioWrite64(Out, NVME_REG_ASQ, (UINT64)Out->AsqPa);
+  NvmeMmioWrite64(Out, NVME_REG_ACQ, (UINT64)Out->AcqPa);
+
+  // Configure CC:
+  // - IOSQES = 6 (64 bytes)
+  // - IOCQES = 4 (16 bytes)
+  // - MPS = 0 (4KB)
+  // - CSS = 0 (NVM)
+  Cc = 0;
+  Cc |= (6u << 16); // IOSQES
+  Cc |= (4u << 20); // IOCQES
+  Cc |= NVME_CC_EN;
+  NvmeMmioWrite32(Out, NVME_REG_CC, Cc);
+
+  Status = NvmeWaitRdy(Out, TRUE, 5000000ull);
+  if (EFI_ERROR(Status))
+  {
+    NC_LOG_ERR(NC_E_NVME_READY_TIMEOUT, Status, L"NVMe controller did not become ready");
+    FastNvmeClose(Out);
+    return Status;
+  }
+
+  // Identify controller to find NN.
+  IdBuf = NULL;
+  ZeroMem(&IdDma, sizeof(IdDma));
+  Status = NvmeAdminIdentify(Out, 0u, 1u /* Identify Controller */, &IdBuf, &IdDma);
+  if (EFI_ERROR(Status))
+  {
+    NC_LOG_ERR(NC_E_NVME_ID_CTRL_FAIL, Status, L"Identify controller failed");
+    FastNvmeClose(Out);
+    return Status;
+  }
+  CopyMem(&Nn, (UINT8 *)IdBuf + 516u, sizeof(Nn));
+  NvmeUnmapDma(Out->PciIo, &IdDma);
+  (VOID) gBS->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)IdBuf, EFI_SIZE_TO_PAGES((UINTN)NVME_PAGE_SIZE));
+  if ((Nn == 0) || (Out->NsId > Nn))
+  {
+    NC_LOG_ERRF(NC_E_NVME_NS_OUT_OF_RANGE, EFI_NOT_FOUND, L"Namespace invalid ns=%u nn=%u", Out->NsId, Nn);
+    FastNvmeClose(Out);
+    return EFI_NOT_FOUND;
+  }
+
+  // Identify namespace for LBA size.
+  IdBuf = NULL;
+  ZeroMem(&IdDma, sizeof(IdDma));
+  Status = NvmeAdminIdentify(Out, Out->NsId, 0u /* Identify Namespace */, &IdBuf, &IdDma);
+  if (EFI_ERROR(Status))
+  {
+    NC_LOG_ERRF(NC_E_NVME_ID_NS_FAIL, Status, L"Identify namespace failed ns=%u", Out->NsId);
+    FastNvmeClose(Out);
+    return Status;
+  }
+  {
+    UINT8 Flbas;
+    UINT8 Lbads;
+    UINTN LbafOff;
+    Flbas = *((UINT8 *)IdBuf + 26u);
+    LbafOff = 128u + ((UINTN)(Flbas & 0x0Fu) * 4u);
+    Lbads = *((UINT8 *)IdBuf + LbafOff + 2u);
+    LbaSize = 1u << Lbads;
+  }
+  NvmeUnmapDma(Out->PciIo, &IdDma);
+  (VOID) gBS->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)IdBuf, EFI_SIZE_TO_PAGES((UINTN)NVME_PAGE_SIZE));
+
+  if ((LbaSize == 0) || (LbaSize > (1024u * 1024u)))
+  {
+    FastNvmeClose(Out);
+    return EFI_DEVICE_ERROR;
+  }
+  Out->LbaSize = LbaSize;
+
+  // Create IO queues: depth 128.
+  Out->IoQDepth = 128u;
+  Status = NvmeAllocQueuePages(&Out->IoCqPa, (VOID **)&Out->IoCq, Out->IoQDepth * sizeof(NVME_CQ_ENTRY));
+  if (EFI_ERROR(Status))
+  {
+    FastNvmeClose(Out);
+    return Status;
+  }
+  Status = NvmeAllocQueuePages(&Out->IoSqPa, (VOID **)&Out->IoSq, Out->IoQDepth * sizeof(NVME_SQ_ENTRY));
+  if (EFI_ERROR(Status))
+  {
+    FastNvmeClose(Out);
+    return Status;
+  }
+  Out->IoSqTail = 0;
+  Out->IoCqHead = 0;
+  Out->IoCqPhase = TRUE;
+
+  Status = NvmeAdminCreateIoCq(Out);
+  if (EFI_ERROR(Status))
+  {
+    FastNvmeClose(Out);
+    return Status;
+  }
+  Status = NvmeAdminCreateIoSq(Out);
+  if (EFI_ERROR(Status))
+  {
+    FastNvmeClose(Out);
+    return Status;
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS FastNvmeInit(OUT FAST_NVME_CONTEXT *Out)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE *Handles;
+  UINTN HandleCount;
+  UINTN i;
+  EFI_PCI_IO_PROTOCOL *PciIo;
+  UINT8 Class[3];
+  EFI_PHYSICAL_ADDRESS Bar0;
+  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Desc;
+  VOID *Res;
+  UINT64 Cap;
+  UINT32 Cc;
+  VOID *IdBuf;
+  NVME_DMA_MAP IdDma;
+  UINT32 Nn;
+  UINT32 LbaSize;
+
+  if (Out == NULL)
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem(Out, sizeof(*Out));
+
+  Handles = NULL;
+  HandleCount = 0;
+  Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiPciIoProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR(Status) || Handles == NULL || HandleCount == 0)
+  {
+    if (Handles != NULL)
+      FreePool(Handles);
+    return EFI_NOT_FOUND;
+  }
+
+  PciIo = NULL;
+  Bar0 = 0;
+  for (i = 0; i < HandleCount; i++)
+  {
+    PciIo = NULL;
+    Status = gBS->HandleProtocol(Handles[i], &gEfiPciIoProtocolGuid, (VOID **)&PciIo);
+    if (EFI_ERROR(Status) || PciIo == NULL)
+    {
+      continue;
+    }
+
+    // Class code is at PCI config offset 0x09..0x0B (ProgIf, SubClass, BaseClass)
+    ZeroMem(Class, sizeof(Class));
+    (VOID) PciIo->Pci.Read(PciIo, EfiPciIoWidthUint8, 0x09, 3, Class);
+    if ((Class[2] == 0x01u) && (Class[1] == 0x08u) && (Class[0] == 0x02u))
+    {
+      // NVMe controller found.
+      Res = NULL;
+      Desc = NULL;
+      Status = PciIo->GetBarAttributes(PciIo, 0, NULL, &Res);
+      if (EFI_ERROR(Status) || Res == NULL)
+      {
+        continue;
+      }
+      Desc = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Res;
+      // Find the first memory range descriptor.
+      while (Desc->Desc == ACPI_ADDRESS_SPACE_DESCRIPTOR)
+      {
+        if (Desc->ResType == ACPI_ADDRESS_SPACE_TYPE_MEM)
+        {
+          Bar0 = (EFI_PHYSICAL_ADDRESS)Desc->AddrRangeMin;
+          break;
+        }
+        Desc++;
+      }
+      FreePool(Res);
+      if (Bar0 == 0)
+      {
+        continue;
+      }
+
+      // Enable MMIO + Bus Master.
+      (VOID) PciIo->Attributes(PciIo, EfiPciIoAttributeOperationEnable,
+                               EFI_PCI_DEVICE_ENABLE | EFI_PCI_IO_ATTRIBUTE_BUS_MASTER,
+                               NULL);
+      break;
+    }
+  }
+
+  FreePool(Handles);
+  if ((PciIo == NULL) || (Bar0 == 0))
+  {
+    return EFI_NOT_FOUND;
+  }
+
+  Out->PciIo = PciIo;
+  Out->Bar0 = Bar0;
+
+  // Read CAP and derive doorbell stride.
+  Cap = NvmeMmioRead64(Out, NVME_REG_CAP);
+  Out->Dstrd = (UINT32)((Cap >> 32) & 0xFu);
+
+  // Reset controller (take ownership).
+  Cc = NvmeMmioRead32(Out, NVME_REG_CC);
+  Cc &= ~NVME_CC_EN;
+  NvmeMmioWrite32(Out, NVME_REG_CC, Cc);
+  (VOID) NvmeWaitRdy(Out, FALSE, 5000000ull);
+
+  // Admin queues: depth 32.
+  Out->AdminQDepth = 32u;
+  Status = NvmeAllocQueuePages(&Out->AsqPa, (VOID **)&Out->Asq, Out->AdminQDepth * sizeof(NVME_SQ_ENTRY));
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  Status = NvmeAllocQueuePages(&Out->AcqPa, (VOID **)&Out->Acq, Out->AdminQDepth * sizeof(NVME_CQ_ENTRY));
+  if (EFI_ERROR(Status))
+  {
+    (VOID) gBS->FreePages(Out->AsqPa, EFI_SIZE_TO_PAGES(Out->AdminQDepth * sizeof(NVME_SQ_ENTRY)));
+    ZeroMem(Out, sizeof(*Out));
+    return Status;
+  }
+  Out->AdminSqTail = 0;
+  Out->AdminCqHead = 0;
+  Out->AdminCqPhase = TRUE;
+
+  // Program AQA/ASQ/ACQ.
+  NvmeMmioWrite32(Out, NVME_REG_AQA, (UINT32)(((Out->AdminQDepth - 1u) << 16) | (Out->AdminQDepth - 1u)));
+  NvmeMmioWrite64(Out, NVME_REG_ASQ, (UINT64)Out->AsqPa);
+  NvmeMmioWrite64(Out, NVME_REG_ACQ, (UINT64)Out->AcqPa);
+
+  // Configure CC:
+  // - IOSQES = 6 (64 bytes)
+  // - IOCQES = 4 (16 bytes)
+  // - MPS = 0 (4KB)
+  // - CSS = 0 (NVM)
+  Cc = 0;
+  Cc |= (6u << 16); // IOSQES
+  Cc |= (4u << 20); // IOCQES
+  Cc |= NVME_CC_EN;
+  NvmeMmioWrite32(Out, NVME_REG_CC, Cc);
+
+  Status = NvmeWaitRdy(Out, TRUE, 5000000ull);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  // Identify controller to find NN.
+  IdBuf = NULL;
+  ZeroMem(&IdDma, sizeof(IdDma));
+  Status = NvmeAdminIdentify(Out, 0u, 1u /* Identify Controller */, &IdBuf, &IdDma);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  // NN is dword at offset 516.
+  CopyMem(&Nn, (UINT8 *)IdBuf + 516u, sizeof(Nn));
+  NvmeUnmapDma(Out->PciIo, &IdDma);
+  (VOID) gBS->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)IdBuf, EFI_SIZE_TO_PAGES((UINTN)NVME_PAGE_SIZE));
+
+  if (Nn == 0)
+  {
+    return EFI_NOT_FOUND;
+  }
+  Out->NsId = 1u;
+
+  // Identify namespace for LBA size.
+  IdBuf = NULL;
+  ZeroMem(&IdDma, sizeof(IdDma));
+  Status = NvmeAdminIdentify(Out, Out->NsId, 0u /* Identify Namespace */, &IdBuf, &IdDma);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  {
+    UINT8 Flbas;
+    UINT8 Lbads;
+    UINTN LbafOff;
+    // FLBAS at offset 26; LBAF array at offset 128; each LBAF is 4 bytes; LBADS is byte 2.
+    Flbas = *((UINT8 *)IdBuf + 26u);
+    LbafOff = 128u + ((UINTN)(Flbas & 0x0Fu) * 4u);
+    Lbads = *((UINT8 *)IdBuf + LbafOff + 2u);
+    LbaSize = 1u << Lbads;
+  }
+  NvmeUnmapDma(Out->PciIo, &IdDma);
+  (VOID) gBS->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)IdBuf, EFI_SIZE_TO_PAGES((UINTN)NVME_PAGE_SIZE));
+
+  if ((LbaSize == 0) || (LbaSize > (1024u * 1024u)))
+  {
+    return EFI_DEVICE_ERROR;
+  }
+  Out->LbaSize = LbaSize;
+
+  // Create IO queues: depth 128.
+  Out->IoQDepth = 128u;
+  Status = NvmeAllocQueuePages(&Out->IoCqPa, (VOID **)&Out->IoCq, Out->IoQDepth * sizeof(NVME_CQ_ENTRY));
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  Status = NvmeAllocQueuePages(&Out->IoSqPa, (VOID **)&Out->IoSq, Out->IoQDepth * sizeof(NVME_SQ_ENTRY));
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  Out->IoSqTail = 0;
+  Out->IoCqHead = 0;
+  Out->IoCqPhase = TRUE;
+
+  Status = NvmeAdminCreateIoCq(Out);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+  Status = NvmeAdminCreateIoSq(Out);
+  if (EFI_ERROR(Status))
+  {
+    return Status;
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS FastNvmeWrite(
+    IN FAST_NVME_CONTEXT *C,
+    IN UINT64 Lba,
+    IN VOID *Buffer,
+    IN UINT64 Bytes)
+{
+  EFI_STATUS Status;
+  UINT64 Offset;
+
+  if ((C == NULL) || (C->PciIo == NULL) || (C->IoSq == NULL) || (C->IoCq == NULL) || (Buffer == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+  if ((C->LbaSize == 0) || ((Bytes % (UINT64)C->LbaSize) != 0))
+  {
+    return EFI_BAD_BUFFER_SIZE;
+  }
+
+  // Keep per-command mapping bounded (PRP list max 4 pages here).
+  // 4 PRP list pages -> 4*512 pages beyond first => ~8 MiB max, but we keep it smaller for safety.
+  // Choose 2 MiB chunks.
+  for (Offset = 0; Offset < Bytes;)
+  {
+    UINT64 ThisBytes = Bytes - Offset;
+    if (ThisBytes > (2ull * 1024ull * 1024ull))
+    {
+      ThisBytes = (2ull * 1024ull * 1024ull);
+    }
+
+    // Must be LBA-aligned.
+    ThisBytes = (ThisBytes / (UINT64)C->LbaSize) * (UINT64)C->LbaSize;
+    if (ThisBytes == 0)
+    {
+      break;
+    }
+
+    NVME_DMA_MAP Dma;
+    NVME_PRP_MAP Prp;
+    NVME_SQ_ENTRY Cmd;
+    UINT16 Tail;
+    UINT16 Cid;
+    UINT64 Start;
+
+    ZeroMem(&Dma, sizeof(Dma));
+    ZeroMem(&Prp, sizeof(Prp));
+    // Write command: device reads from host memory => BusMasterRead.
+    Status = NvmeMapDma(C->PciIo, EfiPciIoOperationBusMasterRead, (UINT8 *)Buffer + (UINTN)Offset, (UINTN)ThisBytes, &Dma);
+    if (EFI_ERROR(Status))
+    {
+      return Status;
+    }
+
+    Status = NvmeMapPrp(Dma.DevAddr, (UINTN)ThisBytes, &Prp);
+    if (EFI_ERROR(Status))
+    {
+      NvmeUnmapDma(C->PciIo, &Dma);
+      return Status;
+    }
+
+    Tail = C->IoSqTail;
+    Cid = Tail;
+    ZeroMem(&Cmd, sizeof(Cmd));
+    Cmd.Cd0 = (UINT32)(NVME_NVM_OPC_WRITE) | ((UINT32)Cid << 16);
+    Cmd.NsId = C->NsId;
+    Cmd.Prp1 = Prp.Prp1;
+    Cmd.Prp2 = Prp.Prp2;
+    // CDW10/11 = SLBA
+    Cmd.Cdw10 = (UINT32)(Lba & 0xFFFFFFFFu);
+    Cmd.Cdw11 = (UINT32)((Lba >> 32) & 0xFFFFFFFFu);
+    // CDW12 bits 15:0 = NLB (0-based)
+    {
+      UINT64 Nlb = (ThisBytes / (UINT64)C->LbaSize);
+      if (Nlb == 0)
+      {
+        NvmeFreePrpMap(&Prp);
+        NvmeUnmapDma(C->PciIo, &Dma);
+        return EFI_BAD_BUFFER_SIZE;
+      }
+      Cmd.Cdw12 = (UINT32)((UINT32)(Nlb - 1u) & 0xFFFFu);
+    }
+
+    // Submit to IO SQ.
+    CopyMem((VOID *)&C->IoSq[Tail], &Cmd, sizeof(Cmd));
+    C->IoSqTail = (UINT16)((Tail + 1u) % C->IoQDepth);
+    NvmeMmioWrite32(C, NvmeSqTailDbOff(C, NVME_IO_QID), (UINT32)C->IoSqTail);
+
+    // Poll IO CQ for completion.
+    Start = NetCloneGetTimeUs();
+    for (;;)
+    {
+      NVME_CQ_ENTRY Cqe;
+      CopyMem(&Cqe, (VOID *)&C->IoCq[C->IoCqHead], sizeof(Cqe));
+      if (NvmeCqePhase(Cqe.StatusP) == C->IoCqPhase)
+      {
+        // Consume.
+        C->IoCqHead++;
+        if (C->IoCqHead == C->IoQDepth)
+        {
+          C->IoCqHead = 0;
+          C->IoCqPhase = (BOOLEAN)!C->IoCqPhase;
+        }
+        NvmeMmioWrite32(C, NvmeCqHeadDbOff(C, NVME_IO_QID), (UINT32)C->IoCqHead);
+
+        Status = (NvmeCqeStatusCode(Cqe.StatusP) == 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+        break;
+      }
+
+      if ((C->PollHook != NULL) && (C->PollHookCtx != NULL))
+      {
+        C->PollHook(C->PollHookCtx);
+      }
+      if ((NetCloneGetTimeUs() - Start) >= 5000000ull)
+      {
+        Status = EFI_TIMEOUT;
+        break;
+      }
+    }
+
+    NvmeFreePrpMap(&Prp);
+    NvmeUnmapDma(C->PciIo, &Dma);
+    if (EFI_ERROR(Status))
+    {
+      return Status;
+    }
+
+    Offset += ThisBytes;
+    Lba += (ThisBytes / (UINT64)C->LbaSize);
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS FastNvmeFlush(IN FAST_NVME_CONTEXT *C)
+{
+  EFI_STATUS Status;
+  NVME_SQ_ENTRY Cmd;
+  UINT16 Tail;
+  UINT16 Cid;
+  UINT64 Start;
+
+  if ((C == NULL) || (C->PciIo == NULL) || (C->IoSq == NULL) || (C->IoCq == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Tail = C->IoSqTail;
+  Cid = Tail;
+  ZeroMem(&Cmd, sizeof(Cmd));
+  Cmd.Cd0 = (UINT32)(NVME_NVM_OPC_FLUSH) | ((UINT32)Cid << 16);
+  Cmd.NsId = C->NsId;
+
+  CopyMem((VOID *)&C->IoSq[Tail], &Cmd, sizeof(Cmd));
+  C->IoSqTail = (UINT16)((Tail + 1u) % C->IoQDepth);
+  NvmeMmioWrite32(C, NvmeSqTailDbOff(C, NVME_IO_QID), (UINT32)C->IoSqTail);
+
+  Start = NetCloneGetTimeUs();
+  for (;;)
+  {
+    NVME_CQ_ENTRY Cqe;
+    CopyMem(&Cqe, (VOID *)&C->IoCq[C->IoCqHead], sizeof(Cqe));
+    if (NvmeCqePhase(Cqe.StatusP) == C->IoCqPhase)
+    {
+      C->IoCqHead++;
+      if (C->IoCqHead == C->IoQDepth)
+      {
+        C->IoCqHead = 0;
+        C->IoCqPhase = (BOOLEAN)!C->IoCqPhase;
+      }
+      NvmeMmioWrite32(C, NvmeCqHeadDbOff(C, NVME_IO_QID), (UINT32)C->IoCqHead);
+      Status = (NvmeCqeStatusCode(Cqe.StatusP) == 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+      break;
+    }
+
+    if ((C->PollHook != NULL) && (C->PollHookCtx != NULL))
+    {
+      C->PollHook(C->PollHookCtx);
+    }
+
+    if ((NetCloneGetTimeUs() - Start) >= 5000000ull)
+    {
+      Status = EFI_TIMEOUT;
+      break;
+    }
+  }
+
+  return Status;
+}
+
+STATIC VOID FastNvmeClose(IN OUT FAST_NVME_CONTEXT *C)
+{
+  if (C == NULL)
+  {
+    return;
+  }
+
+  if (C->AsqPa != 0)
+  {
+    (VOID) gBS->FreePages(C->AsqPa, EFI_SIZE_TO_PAGES(C->AdminQDepth * sizeof(NVME_SQ_ENTRY)));
+  }
+  if (C->AcqPa != 0)
+  {
+    (VOID) gBS->FreePages(C->AcqPa, EFI_SIZE_TO_PAGES(C->AdminQDepth * sizeof(NVME_CQ_ENTRY)));
+  }
+  if (C->IoSqPa != 0)
+  {
+    (VOID) gBS->FreePages(C->IoSqPa, EFI_SIZE_TO_PAGES(C->IoQDepth * sizeof(NVME_SQ_ENTRY)));
+  }
+  if (C->IoCqPa != 0)
+  {
+    (VOID) gBS->FreePages(C->IoCqPa, EFI_SIZE_TO_PAGES(C->IoQDepth * sizeof(NVME_CQ_ENTRY)));
+  }
+
+  ZeroMem(C, sizeof(*C));
+}
+
+STATIC VOID NetCloneNvmePollHook(IN VOID *Ctx)
+{
+  NETCLONE_PUMP_CONTEXT *P;
+  P = (NETCLONE_PUMP_CONTEXT *)Ctx;
+  if (P != NULL)
+  {
+    NetClonePumpTimerHandler(NULL, P);
+  }
+}
+
+STATIC EFI_STATUS NetCloneDiskWrite(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN UINT64 *InOutBytesWritten,
+    IN VOID *Buffer,
+    IN UINTN BufferSize)
+{
+  EFI_STATUS Status;
+  UINTN BlockSize;
+  UINT64 Lba;
+
+  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || (InOutBytesWritten == NULL) || (Buffer == NULL))
+  {
+    NC_LOG_ERR(NC_E_ASYNC_DISK_WRITE_FAIL, EFI_INVALID_PARAMETER, L"NetCloneDiskWrite: invalid parameter");
+    return EFI_INVALID_PARAMETER;
+  }
+
+  BlockSize = BlockIo->Media->BlockSize;
+  if ((BlockSize == 0) || ((BufferSize % BlockSize) != 0))
+  {
+    NC_LOG_ERRF(NC_E_ASYNC_DISK_WRITE_FAIL, EFI_BAD_BUFFER_SIZE, L"NetCloneDiskWrite: bad buffer size=%u block=%u", (UINT32)BufferSize, (UINT32)BlockSize);
+    return EFI_BAD_BUFFER_SIZE;
+  }
+
+  if (gFastNvmeReady)
+  {
+    if (gFastNvme.LbaSize != (UINT32)BlockSize)
+    {
+      NC_LOG_ERRF(NC_E_NVME_LBA_MISMATCH, EFI_BAD_BUFFER_SIZE, L"NVMe LBA mismatch nvme=%u block=%u", gFastNvme.LbaSize, (UINT32)BlockSize);
+      return EFI_BAD_BUFFER_SIZE;
+    }
+    Lba = (*InOutBytesWritten) / (UINT64)BlockSize;
+    Status = FastNvmeWrite(&gFastNvme, Lba, Buffer, (UINT64)BufferSize);
+    if (!EFI_ERROR(Status))
+    {
+      *InOutBytesWritten += (UINT64)BufferSize;
+    }
+    else
+    {
+      NC_LOG_ERRF(NC_E_NVME_WRITE_FAIL, Status, L"FastNvmeWrite failed lba=%lu bytes=%u", Lba, (UINT32)BufferSize);
+    }
+    return Status;
+  }
+
+  return NetCloneWriteBlocks(BlockIo, InOutBytesWritten, Buffer, BufferSize);
+}
+
+STATIC EFI_STATUS NetCloneDiskFlush(IN EFI_BLOCK_IO_PROTOCOL *BlockIo)
+{
+  if (gFastNvmeReady)
+  {
+    EFI_STATUS Fs = FastNvmeFlush(&gFastNvme);
+    if (EFI_ERROR(Fs))
+    {
+      NC_LOG_ERR(NC_E_NVME_FLUSH_FAIL, Fs, L"FastNvmeFlush failed");
+    }
+    return Fs;
+  }
+  if (BlockIo != NULL)
+  {
+    EFI_STATUS Fs = BlockIo->FlushBlocks(BlockIo);
+    if (EFI_ERROR(Fs))
+    {
+      NC_LOG_ERR(NC_E_ASYNC_DISK_WRITE_FAIL, Fs, L"BlockIo FlushBlocks failed");
+    }
+    return Fs;
+  }
+  NC_LOG_ERR(NC_E_ASYNC_DISK_WRITE_FAIL, EFI_INVALID_PARAMETER, L"NetCloneDiskFlush: BlockIo NULL");
+  return EFI_INVALID_PARAMETER;
+}
+
+STATIC EFI_STATUS NetCloneWriteBlocksSliced(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN UINT64 *InOutBytesWritten,
+    IN VOID *Buffer,
+    IN UINTN BufferSize,
+    IN EFI_UDP4_PROTOCOL *Udp4)
+{
+  EFI_STATUS Status;
+  UINTN BlockSize;
+  UINTN Slice;
+  UINTN Offset;
+
+  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || (InOutBytesWritten == NULL) || (Buffer == NULL))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  BlockSize = BlockIo->Media->BlockSize;
+  if ((BlockSize == 0) || ((BufferSize % BlockSize) != 0))
+  {
+    return EFI_BAD_BUFFER_SIZE;
+  }
+
+  Slice = (UINTN)NETCLONE_DISK_WRITE_SLICE_BYTES;
+  if (Slice < BlockSize)
+  {
+    Slice = BlockSize;
+  }
+  Slice = (Slice / BlockSize) * BlockSize;
+
+  Offset = 0;
+  while (Offset < BufferSize)
+  {
+    UINTN ThisSize = BufferSize - Offset;
+    if (ThisSize > Slice)
+    {
+      ThisSize = Slice;
+    }
+
+    Status = NetCloneDiskWrite(BlockIo, InOutBytesWritten, (UINT8 *)Buffer + Offset, ThisSize);
+    if (EFI_ERROR(Status))
+    {
+      return Status;
+    }
+    Offset += ThisSize;
+
+    if (Udp4 != NULL)
+    {
+      (VOID) Udp4->Poll(Udp4);
+    }
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 MissingSeq)
+{
+  EFI_IPv4_ADDRESS ServerIp;
+  NETCLONE_NACK_MSG Msg;
+
+  if (Udp4 == NULL)
+  {
+    return;
+  }
+
+  // Server mode uses a fixed IP by design.
+  ZeroMem(&ServerIp, sizeof(ServerIp));
+  ServerIp.Addr[0] = 192;
+  ServerIp.Addr[1] = 168;
+  ServerIp.Addr[2] = 10;
+  ServerIp.Addr[3] = 1;
+
+  Msg.MagicBe = SwapBytes32((UINT32)NETCLONE_NACK_MAGIC);
+  Msg.SeqBe = SwapBytes64(MissingSeq);
+
+  (VOID) NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT, ServerIp, (UINT16)NETCLONE_CTRL_PORT, &Msg, sizeof(Msg));
+}
+
+STATIC VOID NetCloneClientSendNackBurst(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 FirstMissingSeq, IN UINTN Count)
+{
+  UINTN i;
+
+  if (Udp4 == NULL)
+  {
+    return;
+  }
+  if (Count == 0)
+  {
+    return;
+  }
+
+  for (i = 0; i < Count; i++)
+  {
+    NetCloneClientSendNack(Udp4, FirstMissingSeq + (UINT64)i);
+  }
+}
+
+STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL *BlockIo, IN EFI_UDP4_PROTOCOL *Udp4)
+{
+  EFI_STATUS Status;
+  NETCLONE_BUFFER BufA;
+  NETCLONE_BUFFER BufB;
+  NETCLONE_BUFFER BufC;
+  NETCLONE_BUFFER *NetBuf;
+  NETCLONE_BUFFER *DiskBuf;
+  NETCLONE_BUFFER *ExtraBuf;
+  NETCLONE_BUFFER *WriteHoldBuf;
+  UINTN DiskOffset;
+  UINTN FlushThresholdBytes;
+  UINT64 BytesWritten;
+  UINT64 BytesScheduled;
+  UINT64 DiskTotalBytes;
+  UINT64 ExpectedSeq;
+  typedef struct
+  {
+    EFI_EVENT Event;
+    EFI_UDP4_COMPLETION_TOKEN Token;
+    NETCLONE_RX_CONTEXT Ctx;
+  } NETCLONE_RX_SLOT;
+
+  NETCLONE_RX_SLOT *RxRing;
+  UINTN RxRingCount;
+  UINTN RxRingIndex;
+
+  // Reordering window state (for real stream; protects against UDP reorder)
+  UINT8 *ReorderPayload;
+  UINT64 *ReorderSeq;
+  UINT32 *ReorderSize;
+  BOOLEAN *ReorderValid;
+  UINTN ReorderBaseIndex;
+  UINT64 HighestSeqSeen;
+  UINTN GapNoProgressCount;
+  BOOLEAN StreamActive;
+
+  // משתנים למצב כיול (Calibration Mode)
+  UINT64 CalibTotal = 0;
+  UINT64 CalibLoss = 0;
+
+  // Reliability/NACK state
+  UINT64 RxPacketCount = 0;
+  UINT64 LastNackAtRx = 0;
+  UINT64 LastNackSeq = (UINT64)(~0ULL);
+  UINTN LastNackAtGap = 0;
+
+  NETCLONE_ASYNC_DISK AsyncDisk;
+  NETCLONE_TANK Tank;
+  NETCLONE_PUMP_CONTEXT Pump;
+  EFI_EVENT PumpEvent;
+  BOOLEAN OverflowAborted;
+
+  if ((DiskHandle == NULL) || (BlockIo == NULL) || (BlockIo->Media == NULL) || (Udp4 == NULL))
+  {
+    NC_LOG_ERR(NC_E_RUN_BAD_PARAMS, EFI_INVALID_PARAMETER, L"NetCloneRun: invalid parameter(s)");
+    return EFI_INVALID_PARAMETER;
+  }
+
+  BytesWritten = 0;
+  BytesScheduled = 0;
+  DiskTotalBytes = (BlockIo->Media->LastBlock + 1) * (UINT64)BlockIo->Media->BlockSize;
+  ExpectedSeq = 0;
+  DiskOffset = 0;
+  FlushThresholdBytes = 0;
+  RxRing = NULL;
+  RxRingCount = 0;
+  RxRingIndex = 0;
+
+  ZeroMem(&BufA, sizeof(BufA));
+  ZeroMem(&BufB, sizeof(BufB));
+  ZeroMem(&BufC, sizeof(BufC));
+  NetBuf = NULL;
+  DiskBuf = NULL;
+  ExtraBuf = NULL;
+  WriteHoldBuf = NULL;
+  DiskOffset = 0;
+  BytesWritten = 0;
+  BytesScheduled = 0;
+  ZeroMem(&AsyncDisk, sizeof(AsyncDisk));
+  ReorderPayload = NULL;
+  ReorderSeq = NULL;
+  ReorderSize = NULL;
+  ReorderValid = NULL;
+  ReorderBaseIndex = 0;
+  HighestSeqSeen = 0;
+  GapNoProgressCount = 0;
+  StreamActive = FALSE;
+
+  ZeroMem(&Tank, sizeof(Tank));
+  ZeroMem(&Pump, sizeof(Pump));
+  PumpEvent = NULL;
+  OverflowAborted = FALSE;
+
+  ReorderPayload = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * (UINTN)NETCLONE_MAX_PAYLOAD);
+  ReorderSeq = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(UINT64));
+  ReorderSize = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(UINT32));
+  ReorderValid = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(BOOLEAN));
+  if ((ReorderPayload == NULL) || (ReorderSeq == NULL) || (ReorderSize == NULL) || (ReorderValid == NULL))
+  {
+    if (ReorderPayload != NULL)
+      FreePool(ReorderPayload);
+    if (ReorderSeq != NULL)
+      FreePool(ReorderSeq);
+    if (ReorderSize != NULL)
+      FreePool(ReorderSize);
+    if (ReorderValid != NULL)
+      FreePool(ReorderValid);
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  // RX ring: post multiple outstanding Receive tokens to survive disk-write “blindness”.
+  RxRing = AllocateZeroPool(sizeof(NETCLONE_RX_SLOT) * (UINTN)NETCLONE_RX_RING);
+  if (RxRing == NULL)
+  {
+    FreePool(ReorderValid);
+    FreePool(ReorderSize);
+    FreePool(ReorderSeq);
+    FreePool(ReorderPayload);
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  for (RxRingIndex = 0; RxRingIndex < (UINTN)NETCLONE_RX_RING; RxRingIndex++)
+  {
+    NETCLONE_RX_SLOT *Slot = &RxRing[RxRingIndex];
+    Slot->Event = NULL;
+    ZeroMem(&Slot->Token, sizeof(Slot->Token));
+    ZeroMem(&Slot->Ctx, sizeof(Slot->Ctx));
+    Slot->Ctx.Done = FALSE;
+    Slot->Ctx.Token = &Slot->Token;
+
+    Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnRxComplete, (VOID *)&Slot->Ctx, &Slot->Event);
+    if (EFI_ERROR(Status))
+    {
+      break;
+    }
+    Slot->Token.Event = Slot->Event;
+    Status = Udp4->Receive(Udp4, &Slot->Token);
+    if (EFI_ERROR(Status))
+    {
+      break;
+    }
+    RxRingCount++;
+  }
+
+  if (EFI_ERROR(Status) || (RxRingCount == 0))
+  {
+    if (RxRing != NULL)
+    {
+      for (RxRingIndex = 0; RxRingIndex < RxRingCount; RxRingIndex++)
+      {
+        if (RxRing[RxRingIndex].Event != NULL)
+        {
+          gBS->CloseEvent(RxRing[RxRingIndex].Event);
+        }
+      }
+      FreePool(RxRing);
+    }
+    FreePool(ReorderValid);
+    FreePool(ReorderSize);
+    FreePool(ReorderSeq);
+    FreePool(ReorderPayload);
+    return EFI_DEVICE_ERROR;
+  }
+
+  // Start the high-priority RX Pump and allocate the huge Tank.
+  Status = NetCloneInitPump(Udp4, (VOID *)RxRing, RxRingCount, &Tank, &Pump, &PumpEvent);
+  if (EFI_ERROR(Status))
+  {
+    NC_LOG_ERR(NC_E_PUMP_INIT_FAIL, Status, L"NetCloneInitPump failed");
+    goto ExitRun;
+  }
+
+  // If the selected target disk is NVMe, bring up the fast MMIO NVMe path bound to THAT disk.
+  // This avoids accidentally writing to the wrong NVMe controller in multi-disk systems.
+  gFastNvmeReady = FALSE;
+  ZeroMem(&gFastNvme, sizeof(gFastNvme));
+  {
+    EFI_DEVICE_PATH_PROTOCOL *DiskDp;
+    UINT32 NsId;
+    EFI_PCI_IO_PROTOCOL *PciIo;
+    EFI_STATUS Ns;
+
+    DiskDp = DevicePathFromHandle(DiskHandle);
+    NsId = 0;
+    if ((DiskDp != NULL) && NetCloneDevicePathGetNvmeNsId(DiskDp, &NsId))
+    {
+      PciIo = NetCloneFindPciIoForDevicePath(DiskDp);
+      if (PciIo != NULL)
+      {
+        Ns = FastNvmeInitFromPciIo(PciIo, NsId, &gFastNvme);
+        if (!EFI_ERROR(Ns) && (BlockIo != NULL) && (BlockIo->Media != NULL) && (gFastNvme.LbaSize == (UINT32)BlockIo->Media->BlockSize))
+        {
+          gFastNvme.PollHook = NetCloneNvmePollHook;
+          gFastNvme.PollHookCtx = &Pump;
+          gFastNvmeReady = TRUE;
+          Print(L"[NVME] Fast path enabled (ns=%u, lba=%u)\n", gFastNvme.NsId, gFastNvme.LbaSize);
+        }
+        else
+        {
+          if (EFI_ERROR(Ns))
+          {
+            if (Ns == EFI_NOT_FOUND)
+            {
+              // Not fatal: just fall back to firmware BlockIo path.
+              NC_LOG_ERRF(NC_E_NVME_NOT_FOUND, Ns, L"NVMe fast path unavailable for ns=%u (fallback to BlockIo)", NsId);
+            }
+            else
+            {
+              NC_LOG_ERRF(NC_E_NVME_BIND_FAIL, Ns, L"FastNvmeInitFromPciIo failed ns=%u", NsId);
+            }
+          }
+          else if ((BlockIo != NULL) && (BlockIo->Media != NULL) && (gFastNvme.LbaSize != (UINT32)BlockIo->Media->BlockSize))
+          {
+            NC_LOG_ERRF(NC_E_NVME_LBA_MISMATCH, EFI_BAD_BUFFER_SIZE, L"NVMe bind LBA mismatch nvme=%u block=%u", gFastNvme.LbaSize, (UINT32)BlockIo->Media->BlockSize);
+          }
+          FastNvmeClose(&gFastNvme);
+        }
+      }
+    }
+  }
+
+  {
+    UINTN BufBytes = NETCLONE_BUF_MB * 1024u * 1024u;
+    UINTN MinBytes = 4u * 1024u * 1024u;
+
+    // Allocate 3 rotating buffers (network fill, disk write, spare). Fall back if needed.
+    for (;;)
+    {
+      Status = NetCloneAllocAlignedPages(BufBytes, BlockIo->Media->IoAlign, &BufA);
+      if (EFI_ERROR(Status))
+      {
+        if (BufBytes <= MinBytes)
+        {
+          goto ExitRun;
+        }
+        BufBytes >>= 1;
+        continue;
+      }
+
+      Status = NetCloneAllocAlignedPages(BufBytes, BlockIo->Media->IoAlign, &BufB);
+      if (EFI_ERROR(Status))
+      {
+        NetCloneFreeBuffer(&BufA);
+        ZeroMem(&BufA, sizeof(BufA));
+        if (BufBytes <= MinBytes)
+        {
+          goto ExitRun;
+        }
+        BufBytes >>= 1;
+        continue;
+      }
+
+      Status = NetCloneAllocAlignedPages(BufBytes, BlockIo->Media->IoAlign, &BufC);
+      if (EFI_ERROR(Status))
+      {
+        NetCloneFreeBuffer(&BufB);
+        NetCloneFreeBuffer(&BufA);
+        ZeroMem(&BufB, sizeof(BufB));
+        ZeroMem(&BufA, sizeof(BufA));
+        if (BufBytes <= MinBytes)
+        {
+          goto ExitRun;
+        }
+        BufBytes >>= 1;
+        continue;
+      }
+
+      // Success.
+      break;
+    }
+  }
+
+  (VOID) NetCloneAsyncDiskInit(&AsyncDisk, DiskHandle, BlockIo);
+
+  if (gFastNvmeReady)
+  {
+    AsyncDisk.BlockIo2 = NULL;
+    AsyncDisk.InFlight = FALSE;
+  }
+
+  NetBuf = &BufA;
+  DiskBuf = &BufB;
+  ExtraBuf = &BufC;
+  WriteHoldBuf = NULL;
+
+  // Flush threshold: larger than 4MiB to reduce write-call overhead, but not so large
+  // that we accumulate too much unwritten data.
+  FlushThresholdBytes = NetBuf->Size / 2u;
+  if (FlushThresholdBytes < (4u * 1024u * 1024u))
+  {
+    FlushThresholdBytes = (4u * 1024u * 1024u);
+  }
+  if (BlockIo->Media->BlockSize != 0)
+  {
+    FlushThresholdBytes = (FlushThresholdBytes / BlockIo->Media->BlockSize) * BlockIo->Media->BlockSize;
+  }
+
+  Print(L"Waiting for stream (Calibration Mode or Real Stream)...\n");
+
+  for (;;)
+  {
+    BOOLEAN DidWork = FALSE;
+    NETCLONE_TANK_REC_HDR TankHdr;
+    UINT8 *TankPayload;
+
+    // Hard safety: if the Pump had to drop anything due to Tank full, abort.
+    if (!OverflowAborted && Tank.CriticalOverflow != 0)
+    {
+      OverflowAborted = TRUE;
+      Status = EFI_BUFFER_TOO_SMALL;
+      NC_LOG_ERRF(NC_E_TANK_OVERFLOW_ABORT, Status, L"RX Tank overflow drops=%lu (abort to prevent corruption)", (UINT64)Tank.CriticalOverflow);
+      goto ExitRun;
+    }
+
+    // The Pump owns network polling at high priority; the Worker focuses on disk I/O.
+
+    // If an async write completed, commit its bytes and free the write buffer.
+    if (AsyncDisk.InFlight)
+    {
+      EFI_STATUS Ds = NetCloneAsyncDiskPollComplete(&AsyncDisk, Udp4, &BytesWritten);
+      if (!EFI_ERROR(Ds))
+      {
+        if (WriteHoldBuf != NULL)
+        {
+          if (ExtraBuf == NULL)
+          {
+            ExtraBuf = WriteHoldBuf;
+          }
+          else
+          {
+            // Keep one spare buffer in DiskBuf; park the freed one as the extra.
+            ExtraBuf = WriteHoldBuf;
+          }
+          WriteHoldBuf = NULL;
+        }
+      }
+      else if (Ds != EFI_NOT_READY)
+      {
+        Status = Ds;
+        NC_LOG_ERR(NC_E_ASYNC_DISK_WRITE_FAIL, Status, L"Disk async write failed");
+        goto ExitRun;
+      }
+    }
+
+    // Consume from the Tank (RAM ring) - no blocking operations in the Pump.
+    if (!NetCloneTankTryPop(&Tank, &TankHdr, &TankPayload))
+    {
+      // No data available right now.
+    }
+    else
+    {
+      UINT32 DataSize = TankHdr.Size;
+      UINT64 Seq = TankHdr.Seq;
+      UINTN PayloadOffset = 0;
+
+      DidWork = TRUE;
+      RxPacketCount++;
+
+      // --- Calibration Mode ---
+      if (DataSize == 0xFFFFFFFF)
+      {
+        StreamActive = TRUE;
+        CalibTotal++;
+
+        // Treat calibration as a "no-write" stream that still exercises NACK/gap behavior.
+        // No payload is stored; we only track sequence ordering.
+        {
+          UINTN Mask = (UINTN)NETCLONE_RX_REORDER_WINDOW - 1u;
+
+          if (Seq < ExpectedSeq)
+          {
+            NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+            continue;
+          }
+
+          if (Seq - ExpectedSeq >= (UINT64)NETCLONE_RX_REORDER_WINDOW)
+          {
+            if (Seq > HighestSeqSeen)
+            {
+              HighestSeqSeen = Seq;
+            }
+            GapNoProgressCount++;
+            if ((LastNackSeq != ExpectedSeq) ||
+                ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
+                ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
+            {
+              NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+              LastNackSeq = ExpectedSeq;
+              LastNackAtRx = RxPacketCount;
+              LastNackAtGap = GapNoProgressCount;
+            }
+            CalibLoss++;
+            NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+            continue;
+          }
+
+          {
+            UINTN WSlot = (ReorderBaseIndex + (UINTN)(Seq - ExpectedSeq)) & Mask;
+            ReorderSeq[WSlot] = Seq;
+            ReorderValid[WSlot] = TRUE;
+            if (Seq > HighestSeqSeen)
+            {
+              HighestSeqSeen = Seq;
+            }
+          }
+
+          for (;;)
+          {
+            UINTN RSlot = ReorderBaseIndex & Mask;
+            if (!ReorderValid[RSlot] || (ReorderSeq[RSlot] != ExpectedSeq))
+            {
+              if (HighestSeqSeen > ExpectedSeq)
+              {
+                GapNoProgressCount++;
+                if ((LastNackSeq != ExpectedSeq) ||
+                    ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
+                    ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
+                {
+                  NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+                  LastNackSeq = ExpectedSeq;
+                  LastNackAtRx = RxPacketCount;
+                  LastNackAtGap = GapNoProgressCount;
+                }
+                CalibLoss++;
+              }
+              break;
+            }
+
+            ReorderValid[RSlot] = FALSE;
+            ExpectedSeq++;
+            ReorderBaseIndex = (ReorderBaseIndex + 1u) & Mask;
+          }
+
+          NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+          continue;
+        }
+      }
+
+      // --- Real Stream start marker ---
+      if (Seq == 0 && ExpectedSeq != 0)
+      {
+        // Keep this short; console printing during the transition can drop early packets.
+        Print(L"\nREAL STREAM STARTED\n");
+
+        while (AsyncDisk.InFlight)
+        {
+          EFI_STATUS Ds = NetCloneAsyncDiskPollComplete(&AsyncDisk, Udp4, &BytesWritten);
+          if (Ds == EFI_NOT_READY)
+          {
+            gBS->Stall(0);
+            continue;
+          }
+          if (EFI_ERROR(Ds))
+          {
+            Print(L"Disk async write failed: %r\n", Ds);
+            Status = Ds;
+            goto ExitRun;
+          }
+          if (WriteHoldBuf != NULL)
+          {
+            ExtraBuf = WriteHoldBuf;
+            WriteHoldBuf = NULL;
+          }
+        }
+        BytesScheduled = BytesWritten;
+
+        ExpectedSeq = 0;
+        BytesWritten = 0;
+        BytesScheduled = 0;
+        DiskOffset = 0;
+        ReorderBaseIndex = 0;
+        HighestSeqSeen = 0;
+        GapNoProgressCount = 0;
+        LastNackAtRx = RxPacketCount;
+        LastNackSeq = (UINT64)(~0ULL);
+        LastNackAtGap = 0;
+        StreamActive = TRUE;
+        ZeroMem(ReorderValid, (UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(BOOLEAN));
+      }
+      if (!StreamActive)
+      {
+        StreamActive = TRUE;
+      }
+
+      // --- Reorder window (real stream) ---
+      PayloadOffset = NETCLONE_HEADER_SIZE;
+      PayloadOffset = 0;
+      // Ignore unknown header-only markers (out-of-range payload size).
+      if (DataSize > NETCLONE_MAX_PAYLOAD)
+      {
+        NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+        continue;
+      }
+
+      if (Seq < ExpectedSeq)
+      {
+        // Old/duplicate packet; drop and consume.
+        NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+        continue;
+      }
+
+      if (Seq - ExpectedSeq >= (UINT64)NETCLONE_RX_REORDER_WINDOW)
+      {
+        // We are receiving packets far ahead of the missing one. Do NOT resync forward (would corrupt disk).
+        // Instead, request the missing packet via unicast NACK and ignore out-of-window packets.
+        if (Seq > HighestSeqSeen)
+        {
+          HighestSeqSeen = Seq;
+        }
+        if ((LastNackSeq != ExpectedSeq) ||
+            ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
+            ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
+        {
+          NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+          LastNackSeq = ExpectedSeq;
+          LastNackAtRx = RxPacketCount;
+          LastNackAtGap = GapNoProgressCount;
+        }
+
+        // Out-of-window packet ignored; consume the Tank record.
+        NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+        continue;
+      }
+
+      {
+        UINTN Mask = (UINTN)NETCLONE_RX_REORDER_WINDOW - 1u;
+        UINTN WSlot = (ReorderBaseIndex + (UINTN)(Seq - ExpectedSeq)) & Mask;
+        CopyMem(ReorderPayload + (WSlot * (UINTN)NETCLONE_MAX_PAYLOAD), TankPayload + PayloadOffset, DataSize);
+        ReorderSeq[WSlot] = Seq;
+        ReorderSize[WSlot] = DataSize;
+        ReorderValid[WSlot] = TRUE;
+        if (Seq > HighestSeqSeen)
+        {
+          HighestSeqSeen = Seq;
+        }
+      }
+
+      for (;;)
+      {
+        UINTN Mask = (UINTN)NETCLONE_RX_REORDER_WINDOW - 1u;
+        UINTN RSlot = ReorderBaseIndex & Mask;
+        UINT32 ThisSize;
+        UINT8 *ThisPayload;
+
+        if (!ReorderValid[RSlot] || (ReorderSeq[RSlot] != ExpectedSeq))
+        {
+          if (HighestSeqSeen > ExpectedSeq)
+          {
+            GapNoProgressCount++;
+            if ((LastNackSeq != ExpectedSeq) ||
+                ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
+                ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
+            {
+              NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+              LastNackSeq = ExpectedSeq;
+              LastNackAtRx = RxPacketCount;
+              LastNackAtGap = GapNoProgressCount;
+            }
+            // if (GapNoProgressCount == NETCLONE_RX_GAP_TIMEOUT_PKTS)
+            // {
+            //   //Print(L"\nMissing seq=%lu (highest seen=%lu). Waiting for retransmit...\n", ExpectedSeq, HighestSeqSeen);
+            // }
+            if (GapNoProgressCount > NETCLONE_RX_GAP_ABORT_PKTS)
+            {
+              // Status = EFI_TIMEOUT;
+              // Print(L"\nPACKET GAP ABORT. Missing seq=%lu (highest seen=%lu).\n", ExpectedSeq, HighestSeqSeen);
+              GapNoProgressCount = 0;
+            }
+          }
+          break;
+        }
+        GapNoProgressCount = 0;
+
+        ThisSize = ReorderSize[RSlot];
+        ThisPayload = ReorderPayload + (RSlot * (UINTN)NETCLONE_MAX_PAYLOAD);
+        ReorderValid[RSlot] = FALSE;
+
+        if (ThisSize == 0)
+        {
+          Print(L"\nEnd of stream received.\n");
+          Status = EFI_SUCCESS;
+          goto ExitRun;
+        }
+
+        if (BlockIo->Media->BlockSize == 0)
+        {
+          Status = EFI_BAD_BUFFER_SIZE;
+          Print(L"Invalid disk BlockSize=0\n");
+          goto ExitRun;
+        }
+        if ((BytesScheduled + (UINT64)DiskOffset + (UINT64)ThisSize) > DiskTotalBytes)
+        {
+          Status = EFI_VOLUME_FULL;
+          Print(L"Incoming stream exceeds disk size. written=%lu pending=%u data=%u disk=%lu\n",
+                BytesScheduled, (UINT32)DiskOffset, ThisSize, DiskTotalBytes);
+          goto ExitRun;
+        }
+
+        if (DiskOffset + (UINTN)ThisSize > NetBuf->Size)
+        {
+          UINTN BlockSize = BlockIo->Media->BlockSize;
+          UINTN FlushSize = (DiskOffset / BlockSize) * BlockSize;
+          UINTN TailBytes = DiskOffset - FlushSize;
+
+          if (FlushSize != 0)
+          {
+            if ((AsyncDisk.BlockIo2 != NULL) && (DiskBuf != NULL) && (ExtraBuf != NULL) && !AsyncDisk.InFlight)
+            {
+              Status = NetCloneAsyncDiskSubmit(&AsyncDisk, Udp4, BytesScheduled, NetBuf->Aligned, FlushSize);
+              if (EFI_ERROR(Status))
+              {
+                Status = NetCloneWriteBlocksSliced(BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
+                if (EFI_ERROR(Status))
+                {
+                  Print(L"Disk write failed: %r\n", Status);
+                  goto ExitRun;
+                }
+                BytesScheduled = BytesWritten;
+              }
+              else
+              {
+                BytesScheduled += (UINT64)FlushSize;
+                WriteHoldBuf = NetBuf;
+              }
+            }
+            else if ((AsyncDisk.BlockIo2 != NULL) && AsyncDisk.InFlight)
+            {
+              // Disk is busy; stop consuming in-order payloads until it completes.
+              break;
+            }
+            else
+            {
+              Status = NetCloneWriteBlocksSliced(BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
+              if (EFI_ERROR(Status))
+              {
+                Print(L"Disk write failed: %r\n", Status);
+                goto ExitRun;
+              }
+              BytesScheduled = BytesWritten;
+            }
+          }
+          if (TailBytes != 0)
+          {
+            CopyMem(DiskBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, TailBytes);
+          }
+          if ((WriteHoldBuf == NetBuf) && (AsyncDisk.BlockIo2 != NULL))
+          {
+            // Async path: NetBuf is in-flight. Swap in DiskBuf as the new fill buffer,
+            // and keep a third buffer as the next spare.
+            NetBuf = DiskBuf;
+            DiskBuf = ExtraBuf;
+            ExtraBuf = NULL;
+          }
+          else
+          {
+            NETCLONE_BUFFER *Tmp = NetBuf;
+            NetBuf = DiskBuf;
+            DiskBuf = Tmp;
+          }
+          DiskOffset = TailBytes;
+        }
+
+        CopyMem((UINT8 *)NetBuf->Aligned + DiskOffset, ThisPayload, ThisSize);
+        DiskOffset += (UINTN)ThisSize;
+
+        {
+          UINTN BlockSize = BlockIo->Media->BlockSize;
+          UINTN FlushSize = (DiskOffset / BlockSize) * BlockSize;
+          if (FlushSize >= FlushThresholdBytes)
+          {
+            UINTN TailBytes = DiskOffset - FlushSize;
+
+            if ((AsyncDisk.BlockIo2 != NULL) && (DiskBuf != NULL) && (ExtraBuf != NULL) && !AsyncDisk.InFlight)
+            {
+              Status = NetCloneAsyncDiskSubmit(&AsyncDisk, Udp4, BytesScheduled, NetBuf->Aligned, FlushSize);
+              if (EFI_ERROR(Status))
+              {
+                Status = NetCloneWriteBlocksSliced(BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
+                if (EFI_ERROR(Status))
+                {
+                  Print(L"Disk write failed: %r\n", Status);
+                  goto ExitRun;
+                }
+                BytesScheduled = BytesWritten;
+
+                if (TailBytes != 0)
+                {
+                  CopyMem(NetBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, TailBytes);
+                }
+                DiskOffset = TailBytes;
+              }
+              else
+              {
+                BytesScheduled += (UINT64)FlushSize;
+                WriteHoldBuf = NetBuf;
+
+                if (TailBytes != 0)
+                {
+                  CopyMem(DiskBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, TailBytes);
+                }
+
+                NetBuf = DiskBuf;
+                DiskBuf = ExtraBuf;
+                ExtraBuf = NULL;
+                DiskOffset = TailBytes;
+              }
+            }
+            else if ((AsyncDisk.BlockIo2 != NULL) && AsyncDisk.InFlight)
+            {
+              // Disk is busy; let the outer loop keep receiving while we wait.
+              // Stop consuming in-order payloads for now.
+              break;
+            }
+            else
+            {
+              Status = NetCloneWriteBlocksSliced(BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
+              if (EFI_ERROR(Status))
+              {
+                Print(L"Disk write failed: %r\n", Status);
+                goto ExitRun;
+              }
+              BytesScheduled = BytesWritten;
+
+              if (TailBytes != 0)
+              {
+                CopyMem(NetBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, TailBytes);
+              }
+              DiskOffset = TailBytes;
+            }
+
+            if (DiskOffset < NetBuf->Size)
+            {
+              ZeroMem((UINT8 *)NetBuf->Aligned + DiskOffset, NetBuf->Size - DiskOffset);
+            }
+
+            Print(L"\rWritten %lu MiB   ", BytesWritten / (1024ull * 1024ull));
+          }
+        }
+
+        ExpectedSeq++;
+        ReorderBaseIndex = (ReorderBaseIndex + 1u) & Mask;
+      }
+
+      // Consume the Tank record only after we've copied it into the reorder window.
+      NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+    }
+
+    if (!DidWork)
+    {
+      // If the stream is active but we are stalled behind a gap, keep resending NACKs even when
+      // no packets arrive (otherwise we can appear to "freeze" if the network goes quiet).
+      if (StreamActive && (HighestSeqSeen > ExpectedSeq))
+      {
+        GapNoProgressCount++;
+        if ((LastNackSeq != ExpectedSeq) ||
+            ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
+        {
+          NetCloneClientSendNackBurst(Udp4, ExpectedSeq, 8);
+          LastNackSeq = ExpectedSeq;
+          LastNackAtGap = GapNoProgressCount;
+        }
+        // if (GapNoProgressCount == NETCLONE_RX_GAP_TIMEOUT_PKTS)
+        // {
+        //   //Print(L"\nMissing seq=%lu (highest seen=%lu). Waiting for retransmit...\n", ExpectedSeq, HighestSeqSeen);
+        // }
+        if (GapNoProgressCount > NETCLONE_RX_GAP_ABORT_PKTS)
+        {
+          // Status = EFI_TIMEOUT;
+          // Print(L"\nPACKET GAP ABORT. Missing seq=%lu (highest seen=%lu).\n", ExpectedSeq, HighestSeqSeen);
+          GapNoProgressCount = 0;
+        }
+      }
+      gBS->Stall(100);
+    }
+  }
+
+ExitRun:
+  if (PumpEvent != NULL)
+  {
+    (VOID) gBS->SetTimer(PumpEvent, TimerCancel, 0);
+    gBS->CloseEvent(PumpEvent);
+    PumpEvent = NULL;
+  }
+  if (Tank.AllocBase != 0 && Tank.AllocPages != 0)
+  {
+    (VOID) gBS->FreePages(Tank.AllocBase, Tank.AllocPages);
+    ZeroMem(&Tank, sizeof(Tank));
+  };
+
+  // If an async disk write is in-flight, wait for it to complete while polling the network.
+  while (!EFI_ERROR(Status) && AsyncDisk.InFlight)
+  {
+    EFI_STATUS Ds = NetCloneAsyncDiskPollComplete(&AsyncDisk, Udp4, &BytesWritten);
+    if (Ds == EFI_NOT_READY)
+    {
+      gBS->Stall(0);
+      continue;
+    }
+    if (EFI_ERROR(Ds))
+    {
+      Print(L"Disk async write failed: %r\n", Ds);
+      Status = Ds;
+      break;
+    }
+    if (WriteHoldBuf != NULL)
+    {
+      ExtraBuf = WriteHoldBuf;
+      WriteHoldBuf = NULL;
+    }
+  }
+
+  // At this point, committed and scheduled bytes should match.
+  BytesScheduled = BytesWritten;
+
+  // Flush final buffer: write full blocks, then pad tail (if any) to a block.
+  if (!EFI_ERROR(Status) && (DiskOffset != 0))
+  {
+    UINTN BlockSize = BlockIo->Media->BlockSize;
+    UINTN FlushSize = (DiskOffset / BlockSize) * BlockSize;
+    UINTN TailBytes = DiskOffset - FlushSize;
+
+    if (FlushSize != 0)
+    {
+      EFI_STATUS FlushStatus;
+      FlushStatus = NetCloneDiskWrite(BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize);
+      if (EFI_ERROR(FlushStatus))
+      {
+        Print(L"Final flush write failed: %r\n", FlushStatus);
+        Status = FlushStatus;
+      }
+      else
+      {
+        BytesScheduled = BytesWritten;
+      }
+    }
+
+    if (!EFI_ERROR(Status) && (TailBytes != 0))
+    {
+      // Pad tail with zeros and write one final block.
+      if ((BytesWritten + BlockSize) <= DiskTotalBytes)
+      {
+        EFI_STATUS TailStatus;
+        ZeroMem((UINT8 *)NetBuf->Aligned + FlushSize + TailBytes, BlockSize - TailBytes);
+        TailStatus = NetCloneDiskWrite(BlockIo, &BytesWritten, (UINT8 *)NetBuf->Aligned + FlushSize, BlockSize);
+        if (EFI_ERROR(TailStatus))
+        {
+          Print(L"Final tail write failed: %r\n", TailStatus);
+          Status = TailStatus;
+        }
+      }
+      else
+      {
+        Status = EFI_VOLUME_FULL;
+        Print(L"Tail write would exceed disk size.\n");
+      }
+    }
+  }
+
+  if (!EFI_ERROR(Status))
+  {
+    (VOID) NetCloneDiskFlush(BlockIo);
+    Print(L"\nCLONING COMPLETE. Total written: %lu MiB\n", BytesWritten / (1024ull * 1024ull));
+  }
+
+  NetCloneFreeBuffer(&BufA);
+  NetCloneFreeBuffer(&BufB);
+  NetCloneFreeBuffer(&BufC);
+  NetCloneAsyncDiskClose(&AsyncDisk);
+  if (gFastNvmeReady)
+  {
+    FastNvmeClose(&gFastNvme);
+    gFastNvmeReady = FALSE;
+  }
+  if (RxRing != NULL)
+  {
+    UINTN I;
+    for (I = 0; I < RxRingCount; I++)
+    {
+      if (RxRing[I].Event != NULL)
+      {
+        gBS->CloseEvent(RxRing[I].Event);
+      }
+    }
+    FreePool(RxRing);
+  }
+  if (ReorderValid != NULL)
+    FreePool(ReorderValid);
+  if (ReorderSize != NULL)
+    FreePool(ReorderSize);
+  if (ReorderSeq != NULL)
+    FreePool(ReorderSeq);
+  if (ReorderPayload != NULL)
+    FreePool(ReorderPayload);
+  return Status;
+}
+
+EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+{
+  EFI_STATUS Status;
+  EFI_HANDLE FsHandle;
+  EFI_FILE_PROTOCOL *Root;
+  EFI_HANDLE UdpChild;
+  EFI_UDP4_PROTOCOL *Udp4;
+
+  // Best-effort: load optional filesystem driver (e.g., NTFS) from boot device.
+  NetCloneTryLoadFileSystemDriver(ImageHandle);
+
+  (void)SystemTable;
+
+  // Avoid firmware watchdog resets during long network/disk operations.
+  (VOID) gBS->SetWatchdogTimer(0, 0, 0, NULL);
+
+  Print(L"NetClone v1.1\n");
+  NetCloneInitGop();
+
+  Print(L"\nSelect mode:\n");
+  Print(L"  [1] Create image file from disk (offline)\n");
+  Print(L"  [2] Restore disk from image file (offline)\n");
+  Print(L"  [3] Restore disk from network stream (multicast)\n");
+  Print(L"  [4] Server mode: PXE (DHCP+TFTP) + multicast image send\n");
+  Print(L"Choice (1-4): ");
+
+  EFI_INPUT_KEY Key = NetCloneReadKey();
+  Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
+
+  if (!(Key.UnicodeChar == L'1' || Key.UnicodeChar == L'2' || Key.UnicodeChar == L'3' || Key.UnicodeChar == L'4'))
+  {
+    Status = EFI_INVALID_PARAMETER;
+    NC_LOG_ERR(NC_E_MAIN_INVALID_CHOICE, Status, L"Invalid menu choice");
+    Print(L"Invalid choice.\n");
+    NetClonePause();
+    return Status;
+  }
+
+  if (Key.UnicodeChar == L'1')
+  {
+    EFI_HANDLE DiskHandle;
+    EFI_BLOCK_IO_PROTOCOL *BlockIo;
+    DiskHandle = NULL;
+    BlockIo = NULL;
+    Status = NetCloneSelectTargetDisk(&DiskHandle, &BlockIo);
+    if (EFI_ERROR(Status))
+    {
+      NC_LOG_ERR(NC_E_DISK_SELECT_FAILED, Status, L"Disk selection failed");
+      Print(L"Disk selection failed: %r\n", Status);
+      NetClonePause();
+      return Status;
+    }
+    NetClonePrintDiskInfo(DiskHandle, BlockIo);
+
+    FsHandle = NULL;
+    Root = NULL;
+    Status = NetCloneSelectFileSystem(&FsHandle, &Root, TRUE);
+    if (EFI_ERROR(Status))
+    {
+      NC_LOG_ERR(NC_E_FS_SELECT_FAILED, Status, L"Volume selection failed");
+      Print(L"Volume selection failed: %r\n", Status);
+      NetClonePause();
+      return Status;
+    }
+    Status = NetCloneCreateImageToFile(BlockIo, Root, NETCLONE_DEFAULT_IMG_PATH);
+    (VOID) Root->Close(Root);
+  }
+  else if (Key.UnicodeChar == L'2')
+  {
+    EFI_HANDLE DiskHandle;
+    EFI_BLOCK_IO_PROTOCOL *BlockIo;
+    DiskHandle = NULL;
+    BlockIo = NULL;
+    Status = NetCloneSelectTargetDisk(&DiskHandle, &BlockIo);
+    if (EFI_ERROR(Status))
+    {
+      NC_LOG_ERR(NC_E_DISK_SELECT_FAILED, Status, L"Disk selection failed");
+      Print(L"Disk selection failed: %r\n", Status);
+      NetClonePause();
+      return Status;
+    }
+    NetClonePrintDiskInfo(DiskHandle, BlockIo);
+
+    CHAR16 *ImgPath;
+    FsHandle = NULL;
+    Root = NULL;
+    ImgPath = NULL;
+
+    Status = NetCloneSelectFileSystem(&FsHandle, &Root, FALSE);
+    if (EFI_ERROR(Status))
+    {
+      NC_LOG_ERR(NC_E_FS_SELECT_FAILED, Status, L"Volume selection failed");
+      Print(L"Volume selection failed: %r\n", Status);
+      NetClonePause();
+      return Status;
+    }
+
+    Status = NetClonePickImageFileFromRoot(Root, &ImgPath);
+    if (!EFI_ERROR(Status) && ImgPath != NULL)
+    {
+      Status = NetCloneRestoreFromImageFile(BlockIo, Root, ImgPath);
+    }
+    if (ImgPath != NULL)
+    {
+      FreePool(ImgPath);
+    }
+    (VOID) Root->Close(Root);
+  }
+  else if (Key.UnicodeChar == L'3')
+  {
+    EFI_HANDLE DiskHandle;
+    EFI_BLOCK_IO_PROTOCOL *BlockIo;
+    DiskHandle = NULL;
+    BlockIo = NULL;
+    Status = NetCloneSelectTargetDisk(&DiskHandle, &BlockIo);
+    if (EFI_ERROR(Status))
+    {
+      NC_LOG_ERR(NC_E_DISK_SELECT_FAILED, Status, L"Disk selection failed");
+      Print(L"Disk selection failed: %r\n", Status);
+      NetClonePause();
+      return Status;
+    }
+    NetClonePrintDiskInfo(DiskHandle, BlockIo);
+
+    NetCloneConnectAllNics();
+    UdpChild = NULL;
+    Udp4 = NULL;
+    Status = NetCloneOpenUdp4(&UdpChild, &Udp4);
+    if (EFI_ERROR(Status))
+    {
+      NC_LOG_ERR(NC_E_UDP_OPEN_FAIL, Status, L"UDP4 init failed");
+      Print(L"UDP4 init failed: %r\n", Status);
+      Print(L"Hint: enable UEFI Network Stack and ensure link is up.\n");
+      NetClonePause();
+      return Status;
+    }
+
+    Print(L"Listening on multicast %d.%d.%d.%d:%u\n", mMulticastIp.Addr[0], mMulticastIp.Addr[1], mMulticastIp.Addr[2], mMulticastIp.Addr[3], (UINT32)NETCLONE_UDP_PORT);
+    Status = NetCloneRun(DiskHandle, BlockIo, Udp4);
+    if (EFI_ERROR(Status))
+    {
+      NC_LOG_ERR(NC_E_RUN_FAILED, Status, L"NetCloneRun failed");
+    }
+
+    if (Udp4 != NULL)
+    {
+      (VOID) Udp4->Groups(Udp4, FALSE, (EFI_IPv4_ADDRESS *)&mMulticastIp);
+      (VOID) Udp4->Configure(Udp4, NULL);
+    }
+    (void)UdpChild;
+  }
+  else
+  {
+    // Server mode: PXE boot (DHCP+TFTP) + multicast image send.
+    CHAR16 *ImgPath;
+
+    FsHandle = NULL;
+    Root = NULL;
+    ImgPath = NULL;
+
+    Status = NetCloneSelectFileSystem(&FsHandle, &Root, FALSE);
+    if (EFI_ERROR(Status))
+    {
+      NC_LOG_ERR(NC_E_FS_SELECT_FAILED, Status, L"Volume selection failed");
+      Print(L"Volume selection failed: %r\n", Status);
+      NetClonePause();
+      return Status;
+    }
+
+    Status = NetClonePickImageFileFromRoot(Root, &ImgPath);
+    if (EFI_ERROR(Status) || (ImgPath == NULL))
+    {
+      Print(L"Pick image failed: %r\n", Status);
+      (VOID) Root->Close(Root);
+      NetClonePause();
+      return Status;
+    }
+
+    Status = NetCloneRunServerMode(ImageHandle, Root, ImgPath);
+    FreePool(ImgPath);
+    (VOID) Root->Close(Root);
+  }
+
+  if (EFI_ERROR(Status))
+  {
+    Print(L"NetClone failed: %r\n", Status);
+  }
+  NetClonePause();
+  return Status;
+}

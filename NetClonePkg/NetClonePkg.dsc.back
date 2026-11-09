@@ -1,0 +1,61 @@
+#[Defines]
+#  INF_VERSION                    = 0x00010005
+#  BASE_NAME                      = NetClonePkg
+#  FILE_GUID                      = 12345678-1234-1234-1234-123456789abc
+#  MODULE_TYPE                    = UEFI_APPLICATION
+#  ENTRY_POINT                    = UefiMain
+#  SUPPORTED_ARCHITECTURES        = X64
+  
+
+#[LibraryClasses]
+#  UefiLib|MdePkg
+#  UefiBootServicesTableLib|MdePkg
+#  UefiRuntimeServicesTableLib|MdePkg
+#  DevicePathLib|MdePkg
+
+#[Components]
+#  NetCloneApp\NetCloneApp.inf
+
+[Defines]
+  PLATFORM_NAME                  = NetClonePkg
+  PLATFORM_GUID                  = 587ce4a1-090c-43f1-9309-880510619213
+  PLATFORM_VERSION               = 0.1
+  DSC_SPECIFICATION              = 0x00010005
+  OUTPUT_DIRECTORY               = Build/NetClonePkg
+  SUPPORTED_ARCHITECTURES        = X64
+  BUILD_TARGETS                  = DEBUG|RELEASE|NOOPT
+  SKUID_IDENTIFIER               = DEFAULT
+
+[LibraryClasses]
+  #
+  # Entry Point
+  #
+  UefiApplicationEntryPoint|MdePkg/Library/UefiApplicationEntryPoint/UefiApplicationEntryPoint.inf
+
+  #
+  # Basic Libraries
+  #
+  BaseLib|MdePkg/Library/BaseLib/BaseLib.inf
+  BaseMemoryLib|MdePkg/Library/BaseMemoryLib/BaseMemoryLib.inf
+  UefiLib|MdePkg/Library/UefiLib/UefiLib.inf
+  PrintLib|MdePkg/Library/BasePrintLib/BasePrintLib.inf
+  PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
+  MemoryAllocationLib|MdePkg/Library/UefiMemoryAllocationLib/UefiMemoryAllocationLib.inf
+  UefiBootServicesTableLib|MdePkg/Library/UefiBootServicesTableLib/UefiBootServicesTableLib.inf
+  UefiRuntimeServicesTableLib|MdePkg/Library/UefiRuntimeServicesTableLib/UefiRuntimeServicesTableLib.inf
+  DevicePathLib|MdePkg/Library/UefiDevicePathLib/UefiDevicePathLib.inf
+  
+  #
+  # Networking Libraries (נצטרך אותם בהמשך)
+  #
+  NetLib|MdeModulePkg/Library/DxeNetLib/DxeNetLib.inf
+  UdpIoLib|MdeModulePkg/Library/DxeUdpIoLib/DxeUdpIoLib.inf
+  
+  #
+  # Debugging (כדי שנוכל להדפיס למסך)
+  #
+  DebugLib|MdePkg/Library/UefiDebugLibConOut/UefiDebugLibConOut.inf
+  DebugPrintErrorLevelLib|MdePkg/Library/BaseDebugPrintErrorLevelLib/BaseDebugPrintErrorLevelLib.inf
+
+[Components]
+  NetClonePkg/NetCloneApp.inf

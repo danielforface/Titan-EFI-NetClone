@@ -1,0 +1,52 @@
+# Ignore build outputs
+Build/
+Conf/
+
+# TitanEFI SAFE IMPORT RULES
+# Generated/build files
+.vs/
+.idea/
+node_modules/
+target/
+build/
+dist/
+Debug/
+Release/
+**/bin/
+**/obj/
+__pycache__/
+*.log
+*.tmp
+# Credentials and private keys (review separately, never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+*.key
+*.kdbx
+*.ppk
+id_rsa*
+id_ed25519*
+credentials.json
+secret.json
+secrets.json
+.aws/
+.ssh/
+# Virtual-lab runtime data; do not publish machine-state or generated fixtures.
+virtual_lab/disks/
+virtual_lab/vmfs/
+virtual_lab/logs/
+virtual_lab/ovmf/*_VARS.fd
+# Disk backups / virtual disk images (separate secure storage, not Git)
+*.img
+*.iso
+*.raw
+*.dd
+*.vhd
+*.vhdx
+*.qcow2
+*.vmdk
+*.vdi
+*.dmg

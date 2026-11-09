@@ -1,0 +1,172 @@
+{
+  "success": false,
+  "error": "RuntimeError: Server could not start UDP4 (UEFI Network Stack likely disabled)",
+  "duration_s": 9.099665641784668,
+  "qemu": {
+    "server_cmd": [
+      "C:\\Program Files\\qemu\\qemu-system-x86_64.exe",
+      "-machine",
+      "q35",
+      "-fw_cfg",
+      "name=opt/org.tianocore/VirtioNetSupport,string=yes",
+      "-fw_cfg",
+      "name=opt/org.tianocore/IPv4Support,string=yes",
+      "-cpu",
+      "qemu64",
+      "-smp",
+      "1",
+      "-m",
+      "512",
+      "-no-reboot",
+      "-display",
+      "none",
+      "-monitor",
+      "none",
+      "-netdev",
+      "socket,id=net0,listen=127.0.0.1:1234",
+      "-device",
+      "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:01",
+      "-drive",
+      "if=virtio,format=raw,file=virtual_lab\\disks\\source.img",
+      "-drive",
+      "if=virtio,format=raw,file=fat:rw:virtual_lab\\vmfs\\server",
+      "-chardev",
+      "socket,id=charserial,host=127.0.0.1,port=5001,server=on,wait=off",
+      "-serial",
+      "chardev:charserial",
+      "-name",
+      "netclone-server",
+      "-drive",
+      "if=pflash,format=raw,readonly=on,file=C:\\edk2\\Build\\OvmfX64\\DEBUG_VS2019\\FV\\OVMF_CODE.fd",
+      "-drive",
+      "if=pflash,format=raw,file=virtual_lab\\ovmf\\OVMF_SERVER_VARS.fd"
+    ],
+    "client_cmd": [
+      "C:\\Program Files\\qemu\\qemu-system-x86_64.exe",
+      "-machine",
+      "q35",
+      "-fw_cfg",
+      "name=opt/org.tianocore/VirtioNetSupport,string=yes",
+      "-fw_cfg",
+      "name=opt/org.tianocore/IPv4Support,string=yes",
+      "-cpu",
+      "qemu64",
+      "-smp",
+      "1",
+      "-m",
+      "512",
+      "-no-reboot",
+      "-display",
+      "none",
+      "-monitor",
+      "none",
+      "-netdev",
+      "socket,id=net0,connect=127.0.0.1:1234",
+      "-device",
+      "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:02",
+      "-drive",
+      "if=virtio,format=raw,file=virtual_lab\\disks\\dest.img",
+      "-drive",
+      "if=virtio,format=raw,file=fat:rw:virtual_lab\\vmfs\\client",
+      "-chardev",
+      "socket,id=charserial,host=127.0.0.1,port=5002,server=on,wait=off",
+      "-serial",
+      "chardev:charserial",
+      "-name",
+      "netclone-client1",
+      "-drive",
+      "if=pflash,format=raw,readonly=on,file=C:\\edk2\\Build\\OvmfX64\\DEBUG_VS2019\\FV\\OVMF_CODE.fd",
+      "-drive",
+      "if=pflash,format=raw,file=virtual_lab\\ovmf\\OVMF_CLIENT_VARS.fd"
+    ],
+    "client2_cmd": [
+      "C:\\Program Files\\qemu\\qemu-system-x86_64.exe",
+      "-machine",
+      "q35",
+      "-fw_cfg",
+      "name=opt/org.tianocore/VirtioNetSupport,string=yes",
+      "-fw_cfg",
+      "name=opt/org.tianocore/IPv4Support,string=yes",
+      "-cpu",
+      "qemu64",
+      "-smp",
+      "1",
+      "-m",
+      "512",
+      "-no-reboot",
+      "-display",
+      "none",
+      "-monitor",
+      "none",
+      "-netdev",
+      "socket,id=net0,connect=127.0.0.1:1234",
+      "-device",
+      "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:03",
+      "-drive",
+      "if=virtio,format=raw,file=virtual_lab\\disks\\dest2.img",
+      "-drive",
+      "if=virtio,format=raw,file=fat:rw:virtual_lab\\vmfs\\client2",
+      "-chardev",
+      "socket,id=charserial,host=127.0.0.1,port=5003,server=on,wait=off",
+      "-serial",
+      "chardev:charserial",
+      "-name",
+      "netclone-client2",
+      "-drive",
+      "if=pflash,format=raw,readonly=on,file=C:\\edk2\\Build\\OvmfX64\\DEBUG_VS2019\\FV\\OVMF_CODE.fd",
+      "-drive",
+      "if=pflash,format=raw,file=virtual_lab\\ovmf\\OVMF_CLIENT2_VARS.fd"
+    ],
+    "mcast": "239.0.0.1",
+    "link_port": 1234
+  },
+  "logs": {
+    "server": "virtual_lab\\logs\\server_log.txt",
+    "client1": "virtual_lab\\logs\\client_log.txt",
+    "client2": "virtual_lab\\logs\\client2_log.txt",
+    "server_patterns": {
+      "errors": [
+        "NetClone failed"
+      ],
+      "success": []
+    },
+    "client1_patterns": {
+      "errors": [
+        "\\bE[0-9A-Fa-f]{4}\\b"
+      ],
+      "success": []
+    },
+    "client2_patterns": {
+      "errors": [
+        "\\bE[0-9A-Fa-f]{4}\\b"
+      ],
+      "success": []
+    },
+    "server_qemu_stdout": "virtual_lab\\logs\\server_qemu_stdout.txt",
+    "server_qemu_stderr": "virtual_lab\\logs\\server_qemu_stderr.txt",
+    "client1_qemu_stdout": "virtual_lab\\logs\\client_qemu_stdout.txt",
+    "client1_qemu_stderr": "virtual_lab\\logs\\client_qemu_stderr.txt",
+    "client2_qemu_stdout": "virtual_lab\\logs\\client2_qemu_stdout.txt",
+    "client2_qemu_stderr": "virtual_lab\\logs\\client2_qemu_stderr.txt"
+  },
+  "integrity": {
+    "source_sha256": "b7c4696dcbe533bbee691c80a51e47b64c08576af14a7a5c43656be87123de2d",
+    "client1_dest_sha256": "20492a4d0d84f8beb1767f6616229f85d44c2827b64bdbfb260ee12fa1109e0e",
+    "client2_dest_sha256": "20492a4d0d84f8beb1767f6616229f85d44c2827b64bdbfb260ee12fa1109e0e",
+    "match_all": false
+  },
+  "counters": {
+    "server": {
+      "bytes": 951
+    },
+    "client1": {
+      "bytes": 1145
+    },
+    "client2": {
+      "bytes": 1145
+    }
+  },
+  "notes": [
+    "If error mentions UDP4/UEFI Network Stack: open OVMF settings and enable 'UEFI Network Stack', then re-run (VARS files are now preserved by setup_env.py)."
+  ]
+}

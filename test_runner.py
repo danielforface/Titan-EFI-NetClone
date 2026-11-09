@@ -1,0 +1,1014 @@
+#!/usr/bin/env python3
+"""Automated 2-VM QEMU test harness for NetCloneApp.efi.
+
+What it does:
+- (Optional) builds NetCloneApp.efi
+- boots two QEMU VMs (server + client) using OVMF
+- automates the NetClone menu over serial (TCP chardev)
+- captures UEFI serial logs + QEMU stdout/stderr
+- compares SHA256 of dest disk vs source disk
+- writes virtual_lab/report.json
+
+Networking:
+- Windows: uses QEMU socket listen/connect link (multicast bind is unreliable)
+- Non-Windows: uses QEMU socket mcast backend
+
+Requires:
+- QEMU (qemu-system-x86_64)
+- virtual_lab prepared by setup_env.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+LAB_DIR = Path("virtual_lab")
+VMFS_SERVER = LAB_DIR / "vmfs" / "server"
+VMFS_CLIENT = LAB_DIR / "vmfs" / "client"
+VMFS_CLIENT2 = LAB_DIR / "vmfs" / "client2"
+DISKS_DIR = LAB_DIR / "disks"
+OVMF_DIR = LAB_DIR / "ovmf"
+LOGS_DIR = LAB_DIR / "logs"
+
+
+ERROR_PATTERNS = [
+    re.compile(r"\bERROR\b", re.IGNORECASE),
+    re.compile(r"\bE[0-9A-Fa-f]{4}\b"),
+    re.compile(r"\bFAIL\b", re.IGNORECASE),
+    re.compile(r"\bTIMEOUT\b", re.IGNORECASE),
+    re.compile(r"NetClone failed", re.IGNORECASE),
+]
+
+SUCCESS_PATTERNS = [
+    re.compile(r"End of stream received", re.IGNORECASE),
+    re.compile(r"Multicast send finished", re.IGNORECASE),
+]
+
+
+@dataclass(frozen=True)
+class Firmware:
+    mode: str  # "split" or "single"
+    code: Path | None
+    vars: Path | None
+    fd: Path | None
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _which(exe: str) -> str | None:
+    return shutil.which(exe)
+
+
+def _default_qemu_exe() -> str | None:
+    if not _is_windows():
+        return None
+    p = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "qemu" / "qemu-system-x86_64.exe"
+    return str(p) if p.is_file() else None
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _find_ovmf() -> Firmware:
+    env_code = os.environ.get("OVMF_CODE")
+    env_vars = os.environ.get("OVMF_VARS")
+    env_fd = os.environ.get("OVMF_FD")
+
+    if env_fd and Path(env_fd).is_file():
+        return Firmware(mode="single", code=None, vars=None, fd=Path(env_fd))
+
+    if env_code and env_vars and Path(env_code).is_file() and Path(env_vars).is_file():
+        return Firmware(mode="split", code=Path(env_code), vars=Path(env_vars), fd=None)
+
+    candidates: list[tuple[Path, Path]] = []
+
+    # Prefer locally built OVMF from EDK2 (typically includes UEFI Network Stack / UDP4).
+    if _is_windows():
+        for fv in [
+            Path(r"C:\edk2\Build\OvmfX64\RELEASE_VS2019\FV"),
+            Path(r"C:\edk2\Build\OvmfX64\DEBUG_VS2019\FV"),
+        ]:
+            candidates.append((fv / "OVMF_CODE.fd", fv / "OVMF_VARS.fd"))
+
+    # Linux distro locations.
+    candidates += [
+        (Path("/usr/share/OVMF/OVMF_CODE.fd"), Path("/usr/share/OVMF/OVMF_VARS.fd")),
+        (Path("/usr/share/edk2/ovmf/OVMF_CODE.fd"), Path("/usr/share/edk2/ovmf/OVMF_VARS.fd")),
+    ]
+
+    # Windows QEMU installs.
+    if _is_windows():
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        for base in [
+            Path(pf) / "qemu" / "share" / "qemu",
+            Path(pf86) / "qemu" / "share" / "qemu",
+            Path(pf) / "qemu" / "share",
+            Path(pf86) / "qemu" / "share",
+        ]:
+            candidates.append((base / "OVMF_CODE.fd", base / "OVMF_VARS.fd"))
+            candidates.append((base / "edk2-x86_64-code.fd", base / "edk2-i386-vars.fd"))
+            candidates.append((base / "edk2-x86_64-secure-code.fd", base / "edk2-i386-vars.fd"))
+
+    for code, vars_ in candidates:
+        if code.is_file() and vars_.is_file():
+            return Firmware(mode="split", code=code, vars=vars_, fd=None)
+
+    # Single-file fallback.
+    for fd in [
+        Path("/usr/share/qemu/OVMF.fd"),
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "qemu" / "share" / "qemu" / "OVMF.fd",
+    ]:
+        if fd.is_file():
+            return Firmware(mode="single", code=None, vars=None, fd=fd)
+
+    raise FileNotFoundError(
+        "OVMF not found. Run setup_env.py and/or set OVMF_CODE+OVMF_VARS or OVMF_FD."
+    )
+
+
+def _build_if_requested(build_cmd: str, do_build: bool) -> None:
+    if not do_build:
+        return
+
+    if _is_windows():
+        cmd = ["cmd.exe", "/c", build_cmd]
+    else:
+        cmd = [build_cmd]
+
+    print(f"[build] running: {' '.join(cmd)}")
+    p = subprocess.run(cmd, cwd=Path.cwd(), stdout=sys.stdout, stderr=sys.stderr)
+    if p.returncode != 0:
+        raise RuntimeError(f"Build failed with exit code {p.returncode}")
+
+
+def _connect_tcp_with_retry(port: int, timeout_s: float) -> socket.socket:
+    deadline = time.time() + timeout_s
+    last_err: Exception | None = None
+    while time.time() < deadline:
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+            sock.settimeout(0.5)
+            return sock
+        except Exception as e:
+            last_err = e
+            time.sleep(0.05)
+
+    raise TimeoutError(f"Timed out connecting to serial TCP server on port {port}: {last_err}")
+
+
+def _connect_tcp_hostport_with_retry(host: str, port: int, timeout_s: float) -> socket.socket:
+    deadline = time.time() + timeout_s
+    last_err: Exception | None = None
+    while time.time() < deadline:
+        try:
+            sock = socket.create_connection((host, port), timeout=0.5)
+            sock.settimeout(0.5)
+            return sock
+        except Exception as e:
+            last_err = e
+            time.sleep(0.05)
+    raise TimeoutError(f"Timed out connecting to {host}:{port}: {last_err}")
+
+
+def _mon_send(monitor: socket.socket, cmd: str) -> None:
+    # QEMU human monitor protocol is line oriented.
+    if not cmd.endswith("\n"):
+        cmd += "\n"
+    monitor.sendall(cmd.encode("utf-8"))
+
+
+def _mon_sendkey(monitor: socket.socket, key: str) -> None:
+    _mon_send(monitor, f"sendkey {key}")
+
+
+def _try_enable_network_stack_once(
+    *,
+    firmware: Firmware,
+    vars_fd: Path,
+    vmfs_dir: Path,
+    disk_img: Path,
+    serial_port: int,
+    monitor_port: int,
+    link_port: int,
+    mcast: str,
+    mac: str,
+    mem_mb: int,
+    log_path: Path,
+    mode: str,
+) -> None:
+    """Best-effort firmware UI automation.
+
+    This uses QEMU monitor `sendkey` to navigate OVMF UI and enable the setting.
+    It is intentionally resilient (spams keys) because menu timing varies.
+    """
+
+    qemu = _which("qemu-system-x86_64") or _default_qemu_exe()
+    if qemu is None:
+        raise FileNotFoundError("qemu-system-x86_64 not found on PATH")
+
+    if _is_windows():
+        netdev = f"socket,id=net0,listen=127.0.0.1:{link_port}"  # standalone for config
+    else:
+        netdev = f"socket,id=net0,mcast={mcast}:{link_port}"
+
+    # For firmware setup automation, avoid booting NetClone (it steals focus and timing).
+    # Mount an empty FAT volume so OVMF reliably falls back to Boot Manager.
+    cfg_vmfs_dir = LAB_DIR / "vmfs" / f"_cfg_empty_{serial_port}_{mode}"
+    if cfg_vmfs_dir.exists():
+        shutil.rmtree(cfg_vmfs_dir)
+    cfg_vmfs_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd: list[str] = [
+        qemu,
+        "-machine",
+        "q35",
+        "-fw_cfg",
+        "name=opt/org.tianocore/VirtioNetSupport,string=yes",
+        "-fw_cfg",
+        "name=opt/org.tianocore/IPv4Support,string=yes",
+        "-cpu",
+        "qemu64",
+        "-smp",
+        "1",
+        "-m",
+        str(mem_mb),
+        "-no-reboot",
+        "-display",
+        "none",
+        "-netdev",
+        netdev,
+        "-device",
+        f"virtio-net-pci,netdev=net0,mac={mac}",
+        "-drive",
+        f"if=virtio,format=raw,file={disk_img}",
+        "-drive",
+        f"if=virtio,format=raw,file=fat:rw:{cfg_vmfs_dir}",
+        "-chardev",
+        f"socket,id=charserial,host=127.0.0.1,port={serial_port},server=on,wait=off",
+        "-serial",
+        "chardev:charserial",
+        "-monitor",
+        f"tcp:127.0.0.1:{monitor_port},server=on,wait=off",
+        "-name",
+        f"ovmf-config-{mode}",
+    ]
+
+    if firmware.mode == "single":
+        assert firmware.fd is not None
+        cmd += ["-bios", str(firmware.fd)]
+    else:
+        assert firmware.code is not None
+        cmd += [
+            "-drive",
+            f"if=pflash,format=raw,readonly=on,file={firmware.code}",
+            "-drive",
+            f"if=pflash,format=raw,file={vars_fd}",
+        ]
+
+    stop_evt = threading.Event()
+    stats: dict = {}
+    serial_sock: socket.socket | None = None
+    mon_sock: socket.socket | None = None
+
+    out_path = log_path
+    out_path.write_text("", encoding="utf-8")
+
+    # Start paused so we can reliably inject early boot keys.
+    cmd.insert(1, "-S")
+    p = subprocess.Popen(cmd, cwd=Path.cwd(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        mon_sock = _connect_tcp_hostport_with_retry("127.0.0.1", monitor_port, timeout_s=10)
+
+        # Begin execution.
+        _mon_send(mon_sock, "cont")
+
+        # Start capturing serial after we start (pflash UI output still goes to serial).
+        serial_sock = _connect_tcp_with_retry(serial_port, timeout_s=10)
+        t = threading.Thread(target=_serial_reader, args=(serial_sock, out_path, stop_evt, stats), daemon=True)
+        t.start()
+
+        # Enter UI early: ESC gets the front page; F2 gets Setup.
+        # Spam for a couple seconds to catch prompt windows.
+        spam_key = "esc" if mode == "esc" else "f2"
+        spam_count = 20 if spam_key == "esc" else 60
+        for _ in range(spam_count):
+            _mon_sendkey(mon_sock, spam_key)
+            time.sleep(0.05)
+        time.sleep(0.4)
+
+        # If we're at the "Press any key to enter the Boot Manager Menu" prompt, actually press a key.
+        try:
+            _wait_tail_any(stats, ["Press any key to enter the Boot Manager Menu."], timeout_s=4.0)
+            _mon_sendkey(mon_sock, "ret")
+            time.sleep(0.2)
+            _mon_sendkey(mon_sock, "ret")
+            time.sleep(0.2)
+        except Exception:
+            pass
+
+        # First, reach the boot device picker, then pick "EFI Firmware Setup".
+        try:
+            _wait_tail_any(stats, ["Please select boot device:"], timeout_s=12.0)
+            for _ in range(12):
+                _mon_sendkey(mon_sock, "up")
+                time.sleep(0.03)
+            _mon_sendkey(mon_sock, "ret")
+            time.sleep(0.8)
+        except Exception:
+            pass
+
+        # Firmware setup front page typically prints platform/CPU/RAM info.
+        # Kick once with ESC to reach the BootManagerMenuApp UI.
+        try:
+            _wait_tail_any(stats, ["Standard PC (Q35", "pc-q35"], timeout_s=8.0)
+            _mon_sendkey(mon_sock, "esc")
+            time.sleep(0.2)
+            _mon_sendkey(mon_sock, "esc")
+            time.sleep(0.2)
+        except Exception:
+            pass
+
+        # Now aim to drive BootManagerMenuApp UI (Device Manager/Boot Manager/etc).
+        # If we can't see the main menu text, stop here (avoid sending random keys).
+        try:
+            _wait_tail_any(stats, ["Select Language", "Choisir la Langue"], timeout_s=10.0)
+        except Exception:
+            return
+
+        # Close any popups; make sure focus leaves the language selector before hitting ENTER.
+        for _ in range(3):
+            _mon_sendkey(mon_sock, "esc")
+            time.sleep(0.1)
+
+        # DOWN once from the language row should land on "Device Manager".
+        _mon_sendkey(mon_sock, "down")
+        time.sleep(0.15)
+        _mon_sendkey(mon_sock, "ret")
+        time.sleep(0.9)
+
+        # If we got into Device Manager, open OVMF Platform Configuration.
+        # The Network Stack toggle lives there (Network Device List often shows no toggles).
+        try:
+            _wait_tail_any(stats, ["Device Manager"], timeout_s=2.5)
+        except Exception:
+            return
+
+        # The Device Manager list typically:
+        # 1) Driver Health Manager
+        # 2) RAM Disk Configuration
+        # 3) OVMF Platform Configuration
+        # 4) Network Device List
+        for _ in range(2):
+            _mon_sendkey(mon_sock, "down")
+            time.sleep(0.12)
+        _mon_sendkey(mon_sock, "ret")
+        time.sleep(0.25)
+        _mon_sendkey(mon_sock, "ret")
+        time.sleep(0.6)
+
+        # Wait for the configuration page to actually render before doing any checks.
+        # (Otherwise the serial tail may still contain the Device Manager list.)
+        try:
+            _wait_tail_any(
+                stats,
+                [
+                    "OVMF Platform Configuration",
+                    "Platform Configuration",
+                    "Change Preferred Resolution",
+                    "Secure Boot",
+                    "Network",
+                ],
+                timeout_s=8.0,
+            )
+        except Exception:
+            return
+
+        # Best-effort toggle sequence:
+        # - try to jump to Network-related entry via 'n'
+        # - try SPACE (checkbox-style)
+        # - try ENTER then DOWN+ENTER (dropdown-style)
+        for _ in range(3):
+            _mon_sendkey(mon_sock, "n")
+            time.sleep(0.12)
+
+        _mon_sendkey(mon_sock, "spc")
+        time.sleep(0.15)
+
+        _mon_sendkey(mon_sock, "ret")
+        time.sleep(0.25)
+        _mon_sendkey(mon_sock, "down")
+        time.sleep(0.15)
+        _mon_sendkey(mon_sock, "ret")
+        time.sleep(0.25)
+
+        # Save & exit (F10, then 'y').
+        _mon_sendkey(mon_sock, "f10")
+        time.sleep(0.25)
+        _mon_sendkey(mon_sock, "y")
+        time.sleep(1.0)
+
+        # Let it run briefly so variable store updates hit disk, then quit cleanly.
+        time.sleep(3.0)
+        try:
+            _mon_send(mon_sock, "quit")
+        except Exception:
+            pass
+        time.sleep(0.5)
+    finally:
+        stop_evt.set()
+        if serial_sock is not None:
+            try:
+                serial_sock.close()
+            except Exception:
+                pass
+        if mon_sock is not None:
+            try:
+                mon_sock.close()
+            except Exception:
+                pass
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
+
+
+def _auto_enable_network_stack(
+    *,
+    firmware: Firmware,
+    server_vars: Path,
+    client1_vars: Path,
+    client2_vars: Path | None,
+    source_img: Path,
+    dest1_img: Path,
+    dest2_img: Path | None,
+    mem_mb: int,
+    mcast: str,
+    base_link_port: int,
+) -> None:
+    """Attempt to enable the OVMF "UEFI Network Stack" setting for all VARS files."""
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    attempts = [
+        (server_vars, VMFS_SERVER, source_img, "52:54:00:12:34:11", "server"),
+        (client1_vars, VMFS_CLIENT, dest1_img, "52:54:00:12:34:12", "client1"),
+    ]
+    if client2_vars is not None and dest2_img is not None:
+        attempts.append((client2_vars, VMFS_CLIENT2, dest2_img, "52:54:00:12:34:13", "client2"))
+
+    for i, (vars_fd, vmfs, disk, mac, tag) in enumerate(attempts):
+        # Use unique ports per VM config run.
+        serial_port = 5101 + i
+        monitor_port = 6101 + i
+        link_port = base_link_port + 100 + i
+
+        # Two strategies: ESC front page, then F2 setup.
+        log1 = LOGS_DIR / f"ovmf_cfg_{tag}_esc.txt"
+        try:
+            _try_enable_network_stack_once(
+                firmware=firmware,
+                vars_fd=vars_fd,
+                vmfs_dir=vmfs,
+                disk_img=disk,
+                serial_port=serial_port,
+                monitor_port=monitor_port,
+                link_port=link_port,
+                mcast=mcast,
+                mac=mac,
+                mem_mb=mem_mb,
+                log_path=log1,
+                mode="esc",
+            )
+        except Exception as e:
+            print(f"[auto-enable-network-stack] {tag} (esc) best-effort failed: {e}")
+
+        log2 = LOGS_DIR / f"ovmf_cfg_{tag}_f2.txt"
+        try:
+            _try_enable_network_stack_once(
+                firmware=firmware,
+                vars_fd=vars_fd,
+                vmfs_dir=vmfs,
+                disk_img=disk,
+                serial_port=serial_port,
+                monitor_port=monitor_port,
+                link_port=link_port,
+                mcast=mcast,
+                mac=mac,
+                mem_mb=mem_mb,
+                log_path=log2,
+                mode="f2",
+            )
+        except Exception as e:
+            print(f"[auto-enable-network-stack] {tag} (f2) best-effort failed: {e}")
+
+
+def _serial_reader(sock: socket.socket, log_path: Path, stop_evt: threading.Event, stats: dict) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("wb") as f:
+        while not stop_evt.is_set():
+            try:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                f.write(data)
+                f.flush()
+
+                stats["bytes"] = stats.get("bytes", 0) + len(data)
+                tail: bytes = stats.get("tail", b"")
+                stats["tail"] = (tail + data)[-256 * 1024 :]
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+
+
+def _tail_has(stats: dict, needle: str) -> bool:
+    tail: bytes = stats.get("tail", b"")
+    return needle.encode("utf-8") in tail
+
+
+def _wait_tail(stats: dict, needle: str, timeout_s: float) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if _tail_has(stats, needle):
+            return
+        time.sleep(0.05)
+    raise TimeoutError(f"Timed out waiting for serial marker {needle!r}")
+
+
+def _wait_tail_any(stats: dict, needles: list[str], timeout_s: float) -> str:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        for needle in needles:
+            if _tail_has(stats, needle):
+                return needle
+        time.sleep(0.05)
+    raise TimeoutError(f"Timed out waiting for any serial marker: {needles!r}")
+
+
+def _send_keys(sock: socket.socket, text: str) -> None:
+    sock.sendall(text.encode("utf-8", errors="ignore"))
+
+
+def _scan_patterns(path: Path) -> dict:
+    res: dict[str, list[str]] = {"errors": [], "success": []}
+    if not path.is_file():
+        return res
+
+    txt = path.read_text("utf-8", errors="ignore")
+
+    for pat in ERROR_PATTERNS:
+        if pat.search(txt):
+            res["errors"].append(pat.pattern)
+
+    for pat in SUCCESS_PATTERNS:
+        if pat.search(txt):
+            res["success"].append(pat.pattern)
+
+    return res
+
+
+def qemu_cmd(
+    *,
+    name: str,
+    firmware: Firmware,
+    vars_fd: Path | None,
+    vmfs_dir: Path,
+    disk_img: Path,
+    serial_port: int,
+    mcast: str,
+    link_port: int,
+    net_listen: bool,
+    mac: str,
+    mem_mb: int,
+) -> list[str]:
+    qemu = _which("qemu-system-x86_64") or _default_qemu_exe()
+    if qemu is None:
+        raise FileNotFoundError(
+            "qemu-system-x86_64 not found on PATH. Install QEMU and retry. "
+            "Windows: winget install -e --id QEMU.QEMU"
+        )
+
+    if _is_windows():
+        if net_listen:
+            netdev = f"socket,id=net0,listen=127.0.0.1:{link_port}"
+        else:
+            netdev = f"socket,id=net0,connect=127.0.0.1:{link_port}"
+    else:
+        netdev = f"socket,id=net0,mcast={mcast}:{link_port}"
+
+    cmd: list[str] = [
+        qemu,
+        "-machine",
+        "q35",
+        "-fw_cfg",
+        "name=opt/org.tianocore/VirtioNetSupport,string=yes",
+        "-fw_cfg",
+        "name=opt/org.tianocore/IPv4Support,string=yes",
+        "-cpu",
+        "qemu64",
+        "-smp",
+        "1",
+        "-m",
+        str(mem_mb),
+        "-no-reboot",
+        "-display",
+        "none",
+        "-monitor",
+        "none",
+        "-netdev",
+        netdev,
+        "-device",
+        f"virtio-net-pci,netdev=net0,mac={mac}",
+        "-drive",
+        f"if=virtio,format=raw,file={disk_img}",
+        "-drive",
+        f"if=virtio,format=raw,file=fat:rw:{vmfs_dir}",
+        "-chardev",
+        f"socket,id=charserial,host=127.0.0.1,port={serial_port},server=on,wait=off",
+        "-serial",
+        "chardev:charserial",
+        "-name",
+        name,
+    ]
+
+    if firmware.mode == "single":
+        assert firmware.fd is not None
+        cmd += ["-bios", str(firmware.fd)]
+    else:
+        assert firmware.code is not None
+        assert vars_fd is not None
+        cmd += [
+            "-drive",
+            f"if=pflash,format=raw,readonly=on,file={firmware.code}",
+            "-drive",
+            f"if=pflash,format=raw,file={vars_fd}",
+        ]
+
+    return cmd
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run NetClone automated 2-VM QEMU test")
+    ap.add_argument("--no-build", action="store_true", help="Skip compiling NetCloneApp.efi")
+    ap.add_argument("--build-cmd", default="build.cmd" if _is_windows() else "./build.sh")
+    ap.add_argument("--timeout", type=int, default=240, help="Max seconds to wait for test")
+    ap.add_argument("--clients", type=int, choices=[1, 2], default=2, help="Number of client VMs (1 or 2)")
+    ap.add_argument(
+        "--auto-enable-network-stack",
+        action="store_true",
+        help="Best-effort: try to enable OVMF 'UEFI Network Stack' in all VARS via QEMU monitor sendkey, then run the test.",
+    )
+    ap.add_argument("--mcast", default="239.0.0.1")
+    ap.add_argument("--link-port", type=int, default=1234, help="QEMU socket link port (L2 bridge)")
+    ap.add_argument("--serial-server-port", type=int, default=5001)
+    ap.add_argument("--serial-client-port", type=int, default=5002, help="Client1 serial TCP port; client2 uses +1")
+    ap.add_argument("--mem-mb", type=int, default=512)
+
+    args = ap.parse_args()
+
+    if not LAB_DIR.is_dir():
+        raise FileNotFoundError("virtual_lab not found. Run setup_env.py first.")
+
+    _build_if_requested(args.build_cmd, do_build=not args.no_build)
+
+    firmware = _find_ovmf()
+
+    source_img = DISKS_DIR / "source.img"
+    dest1_img = DISKS_DIR / "dest.img"
+    dest2_img = DISKS_DIR / "dest2.img"
+    if not source_img.is_file() or not dest1_img.is_file():
+        raise FileNotFoundError("Missing disks. Run setup_env.py first.")
+    if args.clients == 2 and not dest2_img.is_file():
+        raise FileNotFoundError("Missing dest2.img for 2-client run. Re-run setup_env.py.")
+
+    server_vars = OVMF_DIR / "OVMF_SERVER_VARS.fd"
+    client_vars = OVMF_DIR / "OVMF_CLIENT_VARS.fd"
+    client2_vars = OVMF_DIR / "OVMF_CLIENT2_VARS.fd"
+    if firmware.mode == "split":
+        if not server_vars.is_file() or not client_vars.is_file() or (args.clients == 2 and not client2_vars.is_file()):
+            assert firmware.vars is not None
+            server_vars.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(firmware.vars, server_vars)
+            shutil.copy2(firmware.vars, client_vars)
+            if args.clients == 2:
+                shutil.copy2(firmware.vars, client2_vars)
+
+    if args.auto_enable_network_stack and firmware.mode == "split":
+        _auto_enable_network_stack(
+            firmware=firmware,
+            server_vars=server_vars,
+            client1_vars=client_vars,
+            client2_vars=client2_vars if args.clients == 2 else None,
+            source_img=source_img,
+            dest1_img=dest1_img,
+            dest2_img=dest2_img if args.clients == 2 else None,
+            mem_mb=args.mem_mb,
+            mcast=args.mcast,
+            base_link_port=args.link_port,
+        )
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    server_log = LOGS_DIR / "server_log.txt"
+    client1_log = LOGS_DIR / "client_log.txt"
+    client2_log = LOGS_DIR / "client2_log.txt"
+    report_path = LAB_DIR / "report.json"
+
+    server_log.write_text("", encoding="utf-8")
+    client1_log.write_text("", encoding="utf-8")
+    if args.clients == 2:
+        client2_log.write_text("", encoding="utf-8")
+
+    server_cmd = qemu_cmd(
+        name="netclone-server",
+        firmware=firmware,
+        vars_fd=server_vars if firmware.mode == "split" else None,
+        vmfs_dir=VMFS_SERVER,
+        disk_img=source_img,
+        serial_port=args.serial_server_port,
+        mcast=args.mcast,
+        link_port=args.link_port,
+        net_listen=True,
+        mac="52:54:00:12:34:01",
+        mem_mb=args.mem_mb,
+    )
+    client_cmd = qemu_cmd(
+        name="netclone-client1",
+        firmware=firmware,
+        vars_fd=client_vars if firmware.mode == "split" else None,
+        vmfs_dir=VMFS_CLIENT,
+        disk_img=dest1_img,
+        serial_port=args.serial_client_port,
+        mcast=args.mcast,
+        link_port=args.link_port,
+        net_listen=False,
+        mac="52:54:00:12:34:02",
+        mem_mb=args.mem_mb,
+    )
+
+    client2_cmd: list[str] | None = None
+    if args.clients == 2:
+        client2_cmd = qemu_cmd(
+            name="netclone-client2",
+            firmware=firmware,
+            vars_fd=client2_vars if firmware.mode == "split" else None,
+            vmfs_dir=VMFS_CLIENT2,
+            disk_img=dest2_img,
+            serial_port=args.serial_client_port + 1,
+            mcast=args.mcast,
+            link_port=args.link_port,
+            net_listen=False,
+            mac="52:54:00:12:34:03",
+            mem_mb=args.mem_mb,
+        )
+
+    print("[qemu] server:")
+    print(" ", " ".join(map(str, server_cmd)))
+    print("[qemu] client1:")
+    print(" ", " ".join(map(str, client_cmd)))
+    if client2_cmd is not None:
+        print("[qemu] client2:")
+        print(" ", " ".join(map(str, client2_cmd)))
+
+    server_qemu_stdout = LOGS_DIR / "server_qemu_stdout.txt"
+    server_qemu_stderr = LOGS_DIR / "server_qemu_stderr.txt"
+    client1_qemu_stdout = LOGS_DIR / "client_qemu_stdout.txt"
+    client1_qemu_stderr = LOGS_DIR / "client_qemu_stderr.txt"
+    client2_qemu_stdout = LOGS_DIR / "client2_qemu_stdout.txt"
+    client2_qemu_stderr = LOGS_DIR / "client2_qemu_stderr.txt"
+
+    server_out_f = server_qemu_stdout.open("wb")
+    server_err_f = server_qemu_stderr.open("wb")
+    client1_out_f = client1_qemu_stdout.open("wb")
+    client1_err_f = client1_qemu_stderr.open("wb")
+    client2_out_f = client2_qemu_stdout.open("wb")
+    client2_err_f = client2_qemu_stderr.open("wb")
+
+    server_p = subprocess.Popen(server_cmd, cwd=Path.cwd(), stdout=server_out_f, stderr=server_err_f)
+    time.sleep(0.2)  # let server create listener
+    client1_p = subprocess.Popen(client_cmd, cwd=Path.cwd(), stdout=client1_out_f, stderr=client1_err_f)
+    client2_p = None
+    if client2_cmd is not None:
+        client2_p = subprocess.Popen(client2_cmd, cwd=Path.cwd(), stdout=client2_out_f, stderr=client2_err_f)
+
+    stop_evt = threading.Event()
+    server_stats: dict = {}
+    client1_stats: dict = {}
+    client2_stats: dict = {}
+
+    server_sock: socket.socket | None = None
+    client1_sock: socket.socket | None = None
+    client2_sock: socket.socket | None = None
+
+    start_ts = time.time()
+    run_error: str | None = None
+
+    try:
+        try:
+            server_sock = _connect_tcp_with_retry(args.serial_server_port, timeout_s=10)
+            client1_sock = _connect_tcp_with_retry(args.serial_client_port, timeout_s=10)
+            if args.clients == 2:
+                client2_sock = _connect_tcp_with_retry(args.serial_client_port + 1, timeout_s=10)
+
+            t1 = threading.Thread(target=_serial_reader, args=(server_sock, server_log, stop_evt, server_stats), daemon=True)
+            t2 = threading.Thread(target=_serial_reader, args=(client1_sock, client1_log, stop_evt, client1_stats), daemon=True)
+            t1.start()
+            t2.start()
+            if client2_sock is not None:
+                t3 = threading.Thread(target=_serial_reader, args=(client2_sock, client2_log, stop_evt, client2_stats), daemon=True)
+                t3.start()
+
+            # Wait for NetClone UI to appear.
+            _wait_tail(server_stats, "NetClone v", timeout_s=45)
+            _wait_tail(client1_stats, "NetClone v", timeout_s=45)
+            if args.clients == 2:
+                _wait_tail(client2_stats, "NetClone v", timeout_s=45)
+
+            _wait_tail(server_stats, "Choice (1-4):", timeout_s=45)
+            _wait_tail(client1_stats, "Choice (1-4):", timeout_s=45)
+            if args.clients == 2:
+                _wait_tail(client2_stats, "Choice (1-4):", timeout_s=45)
+
+            # Client(s): restore from network stream.
+            _send_keys(client1_sock, "3")
+            if client2_sock is not None:
+                _send_keys(client2_sock, "3")
+
+            # Client(s): choose target disk.
+            _wait_tail(client1_stats, "Choice (press 0-", timeout_s=45)
+            _send_keys(client1_sock, "1")
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Choice (press 0-", timeout_s=45)
+                _send_keys(client2_sock, "1")
+
+            # If UDP4 is missing, clients will error out immediately.
+            for stats in [client1_stats, client2_stats] if args.clients == 2 else [client1_stats]:
+                if _tail_has(stats, "UDP4 init failed") or _tail_has(stats, "Hint: enable UEFI Network Stack"):
+                    raise RuntimeError("Client reported UDP4 init failed (UEFI Network Stack likely disabled)")
+
+            # Server: enter server mode.
+            _send_keys(server_sock, "4")
+
+            # Server: pick volume.
+            _wait_tail(server_stats, "Choice (press 0-", timeout_s=45)
+            _send_keys(server_sock, "0")
+
+            # Server: select image file.
+            _wait_tail(server_stats, "Select image file", timeout_s=45)
+            _wait_tail(server_stats, "Choice (press 0-", timeout_s=45)
+            _send_keys(server_sock, "0")
+
+            # Server: start send.
+            marker = _wait_tail_any(
+                server_stats,
+                ["Press 'S'", "No UDP4 service binding found", "NetClone failed"],
+                timeout_s=45,
+            )
+            if marker != "Press 'S'":
+                raise RuntimeError("Server could not start UDP4 (UEFI Network Stack likely disabled)")
+            _send_keys(server_sock, "s")
+
+            # Wait for completion or timeout.
+            while time.time() - start_ts < args.timeout:
+                c1_done = _tail_has(client1_stats, "End of stream received")
+                c2_done = True if args.clients == 1 else _tail_has(client2_stats, "End of stream received")
+                if c1_done and c2_done:
+                    break
+
+                p_done = server_p.poll() is not None and client1_p.poll() is not None
+                if args.clients == 2 and client2_p is not None:
+                    p_done = p_done and client2_p.poll() is not None
+                if p_done:
+                    break
+                time.sleep(0.25)
+        except Exception as e:
+            run_error = f"{type(e).__name__}: {e}"
+
+    finally:
+        stop_evt.set()
+        if server_sock is not None:
+            try:
+                server_sock.close()
+            except Exception:
+                pass
+        for sock in [client1_sock, client2_sock]:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        procs: list[subprocess.Popen] = [server_p, client1_p]
+        if client2_p is not None:
+            procs.append(client2_p)
+
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
+
+        files = [server_out_f, server_err_f, client1_out_f, client1_err_f, client2_out_f, client2_err_f]
+        for f in files:
+            try:
+                f.close()
+            except Exception:
+                pass
+
+    duration_s = max(0.001, time.time() - start_ts)
+
+    server_scan = _scan_patterns(server_log)
+    client1_scan = _scan_patterns(client1_log)
+    client2_scan = _scan_patterns(client2_log) if args.clients == 2 else {"errors": [], "success": []}
+
+    src_hash = _sha256(source_img)
+    dst1_hash = _sha256(dest1_img)
+    dst2_hash = _sha256(dest2_img) if args.clients == 2 else ""
+
+    integrity_ok = (src_hash == dst1_hash) and (True if args.clients == 1 else src_hash == dst2_hash)
+    logs_ok = not server_scan["errors"] and not client1_scan["errors"] and (True if args.clients == 1 else not client2_scan["errors"])
+    success = (run_error is None) and integrity_ok and logs_ok
+
+    report = {
+        "success": success,
+        "error": run_error or "",
+        "duration_s": duration_s,
+        "qemu": {
+            "server_cmd": [str(x) for x in server_cmd],
+            "client_cmd": [str(x) for x in client_cmd],
+            "client2_cmd": [str(x) for x in client2_cmd] if client2_cmd is not None else [],
+            "mcast": args.mcast,
+            "link_port": args.link_port,
+        },
+        "logs": {
+            "server": str(server_log),
+            "client1": str(client1_log),
+            "client2": str(client2_log) if args.clients == 2 else "",
+            "server_patterns": server_scan,
+            "client1_patterns": client1_scan,
+            "client2_patterns": client2_scan,
+            "server_qemu_stdout": str(server_qemu_stdout),
+            "server_qemu_stderr": str(server_qemu_stderr),
+            "client1_qemu_stdout": str(client1_qemu_stdout),
+            "client1_qemu_stderr": str(client1_qemu_stderr),
+            "client2_qemu_stdout": str(client2_qemu_stdout) if args.clients == 2 else "",
+            "client2_qemu_stderr": str(client2_qemu_stderr) if args.clients == 2 else "",
+        },
+        "integrity": {
+            "source_sha256": src_hash,
+            "client1_dest_sha256": dst1_hash,
+            "client2_dest_sha256": dst2_hash,
+            "match_all": integrity_ok,
+        },
+        "counters": {
+            "server": {k: v for k, v in server_stats.items() if k != "tail"},
+            "client1": {k: v for k, v in client1_stats.items() if k != "tail"},
+            "client2": {k: v for k, v in client2_stats.items() if k != "tail"},
+        },
+        "notes": [
+            "If error mentions UDP4/UEFI Network Stack: open OVMF settings and enable 'UEFI Network Stack', then re-run (VARS files are now preserved by setup_env.py).",
+        ],
+    }
+
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    print(f"\nReport written: {report_path}")
+    print(f"Server log: {server_log}")
+    print(f"Client1 log: {client1_log}")
+    if args.clients == 2:
+        print(f"Client2 log: {client2_log}")
+    print(f"Integrity match all: {integrity_ok}")
+
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
