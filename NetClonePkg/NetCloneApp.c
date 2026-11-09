@@ -531,31 +531,83 @@ STATIC VOID NetCloneServerDashboardRender(
     Print(L"Image: %s\n", ImgPath);
   }
 
-  Print(L"Recent clients:\n");
-  for (i = 0; i < (sizeof(S->Clients) / sizeof(S->Clients[0])); i++)
+  // Per-station fleet table. 8 rows/page works on a 25-line UEFI console.
+  // Rotate every 5s so even a 128-node cohort remains observable while the
+  // synchronous server transfer is in progress (no keyboard polling needed).
   {
-    CONST NETCLONE_SERVER_CLIENT *C = &S->Clients[i];
-    if (!C->Active)
+    UINT32 VisibleKeys[NETCLONE_MAX_CLIENTS];
+    UINTN Count = 0;
+    UINT32 Page, Pages, Begin, Stop, Row;
+    UINT32 Key;
+    CHAR16 Bar[17];
+
+    if (S->AuthorizedCount != 0u)
     {
-      continue;
+      for (i = 0; i < S->AuthorizedCount && Count < NETCLONE_MAX_CLIENTS; i++)
+        VisibleKeys[Count++] = S->AuthorizedClientKeys[i];
     }
-    if (Listed >= 12u)
+    else
     {
-      Hidden++;
-      continue;
+      for (i = 0; i < NETCLONE_MAX_CLIENTS; i++)
+      {
+        if (S->Clients[i].Active)
+        {
+          Key = ((UINT32)S->Clients[i].Ip.Addr[0] << 24) |
+                ((UINT32)S->Clients[i].Ip.Addr[1] << 16) |
+                ((UINT32)S->Clients[i].Ip.Addr[2] << 8) |
+                 (UINT32)S->Clients[i].Ip.Addr[3];
+          VisibleKeys[Count++] = Key;
+        }
+      }
     }
-    Listed++;
-    Print(
-        L"  %u.%u.%u.%u  last=%u ms  dhcp=%lu proxy=%lu tftp=%lu nack=%lu\n",
-        (UINT32)C->Ip.Addr[0], (UINT32)C->Ip.Addr[1], (UINT32)C->Ip.Addr[2], (UINT32)C->Ip.Addr[3],
-        (UINT32)C->LastSeenTickMs,
-        C->DhcpSeen,
-        C->ProxySeen,
-        C->TftpRrqSeen,
-        C->NackSeen);
+    Pages = (UINT32)((Count + NC_PROGRESS_PAGE_SIZE - 1u) / NC_PROGRESS_PAGE_SIZE);
+    Page = NcProgressPage((UINT32)Count, TickMs);
+    Begin = Page * NC_PROGRESS_PAGE_SIZE;
+    Stop = Begin + NC_PROGRESS_PAGE_SIZE;
+    if (Stop > Count)
+      Stop = (UINT32)Count;
+
+    Print(L"FLEET WRITE PROGRESS: %u stations, page %u/%u | expanded image %lu MiB\\n",
+          (UINT32)Count, (UINT32)(Page + 1u), Pages == 0u ? 1u : Pages,
+          S->FleetImageBytes / (1024ull * 1024ull));
+    for (Row = Begin; Row < Stop; Row++)
+    {
+      NC_GOV_PEER *Peer = NULL;
+      UINTN p;
+      UINT32 Percent = 0u;
+      UINT32 Rate = 0u;
+      CONST CHAR16 *Stage = L"WAITING";
+      Key = VisibleKeys[Row];
+      for (p = 0; p < NC_GOV_MAX_PEERS; p++)
+      {
+        if (S->Governor.Peers[p].InUse && S->Governor.Peers[p].Key == Key)
+        {
+          Peer = &S->Governor.Peers[p];
+          break;
+        }
+      }
+      if (Peer != NULL && Peer->HasWriteProgress)
+      {
+        Percent = NcProgressPercent(Peer->CommittedBytes, S->FleetImageBytes);
+        Rate = Peer->WriteRateKiBps;
+        if ((UINT32)(TickMs - Peer->LastWriteMs) > 5000u)
+          Stage = L"STALE";
+        else if (NcProgressIsFlushed(Peer->CommittedBytes, S->FleetImageBytes,
+                                      Peer->ProgressFlags))
+          Stage = L"FLUSHED*";
+        else
+          Stage = L"WRITING";
+      }
+      for (p = 0; p < 16u; p++)
+        Bar[p] = p < Percent / 6u ? L'#' : L'.';
+      Bar[16] = 0;
+      Print(L"%u.%u.%u.%u [%s] %3u%% %-8s %u KiB/s\\n",
+            (Key >> 24) & 255u, (Key >> 16) & 255u,
+            (Key >> 8) & 255u, Key & 255u, Bar,
+            Percent, Stage, Rate);
+    }
+    Print(L"Percent = receiver-confirmed disk writes, not sender bytes; FLUSHED* is NOT SHA-verified.\\n");
   }
-  if (Hidden != 0)
-    Print(L"  ... and %u more client(s)\n", (UINT32)Hidden);
 
   Print(L"\nKeys: N=Required receivers  R=Ready status  S/Enter=Send  C=Calibrate  D=Dashboard  Q=Quit\n");
 }
