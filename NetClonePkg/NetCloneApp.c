@@ -10565,23 +10565,57 @@ STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 Missing
   (VOID) NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT, ServerIp, (UINT16)NETCLONE_CTRL_PORT, &Msg, sizeof(Msg));
 }
 
-STATIC VOID NetCloneClientSendNackBurst(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 FirstMissingSeq, IN UINTN Count)
+// The legacy client sent 8 NACKs immediately on observing any gap, often
+// requesting packets already received out of order. With 50+ stations this
+// creates a feedback implosion and can occupy more LAN bandwidth than data.
+// Wait for normal reordering, then request ONLY missing sequences, rate-limited.
+STATIC UINT64 gNetCloneNackGapSeq = ~(UINT64)0;
+STATIC UINT64 gNetCloneNackGapFirstUs = 0;
+STATIC UINT64 gNetCloneNackLastBurstUs = 0;
+
+STATIC VOID NetCloneClientSendSelectiveNacks(
+    IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 FirstMissing, IN UINT64 Highest,
+    IN UINTN ReorderBase, IN CONST UINT64 *ReorderSeq,
+    IN CONST BOOLEAN *ReorderValid)
 {
-  UINTN i;
+  UINT64 NowUs;
+  UINT64 Span;
+  UINTN Offset;
+  UINTN Requests = 0;
 
-  if (Udp4 == NULL)
+  if (Udp4 == NULL || ReorderSeq == NULL || ReorderValid == NULL ||
+      Highest <= FirstMissing)
+    return;
+  NowUs = NetCloneGetTimeUs();
+  if (gNetCloneNackGapSeq != FirstMissing)
   {
+    gNetCloneNackGapSeq = FirstMissing;
+    gNetCloneNackGapFirstUs = NowUs;
     return;
   }
-  if (Count == 0)
-  {
-    return;
-  }
 
-  for (i = 0; i < Count; i++)
+  // Give the firmware 10ms to reorder late packets, and never request the
+  // same loss window more frequently than once every 200ms.
+  if (NowUs - gNetCloneNackGapFirstUs < 10000ull ||
+      (gNetCloneNackLastBurstUs != 0 &&
+       NowUs - gNetCloneNackLastBurstUs < 200000ull))
+    return;
+
+  Span = Highest - FirstMissing;
+  if (Span > 16ull)
+    Span = 16ull;
+  for (Offset = 0; Offset < (UINTN)Span && Requests < 4u; Offset++)
   {
-    NetCloneClientSendNack(Udp4, FirstMissingSeq + (UINT64)i);
+    UINT64 Want = FirstMissing + (UINT64)Offset;
+    UINTN Slot = (ReorderBase + Offset) & ((UINTN)NETCLONE_RX_REORDER_WINDOW - 1u);
+    if (!ReorderValid[Slot] || ReorderSeq[Slot] != Want)
+    {
+      NetCloneClientSendNack(Udp4, Want);
+      Requests++;
+    }
   }
+  if (Requests != 0)
+    gNetCloneNackLastBurstUs = NowUs;
 }
 
 STATIC EFI_STATUS NetCloneClientSendReady(IN EFI_UDP4_PROTOCOL *Udp4)
@@ -10725,6 +10759,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   LastReadySentUs = 0;
   LastFeedbackSentUs = 0;
   gNetCloneClientNackRequests = 0u;
+  gNetCloneNackGapSeq = ~(UINT64)0;
+  gNetCloneNackGapFirstUs = 0;
+  gNetCloneNackLastBurstUs = 0;
   WorkerPollCalls = 0;
   WorkerPollErrors = 0;
   WorkerLastPoll = EFI_NOT_READY;
@@ -11088,9 +11125,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
                 ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
                 ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
             {
-              NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
-                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
-                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
+              NetCloneClientSendSelectiveNacks(Udp4, ExpectedSeq, HighestSeqSeen,
+                                         ReorderBaseIndex, ReorderSeq, ReorderValid);
               LastNackSeq = ExpectedSeq;
               LastNackAtRx = RxPacketCount;
               LastNackAtGap = GapNoProgressCount;
@@ -11122,9 +11158,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
                     ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
                     ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
                 {
-                  NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
-                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
-                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
+                  NetCloneClientSendSelectiveNacks(Udp4, ExpectedSeq, HighestSeqSeen,
+                                         ReorderBaseIndex, ReorderSeq, ReorderValid);
                   LastNackSeq = ExpectedSeq;
                   LastNackAtRx = RxPacketCount;
                   LastNackAtGap = GapNoProgressCount;
@@ -11226,9 +11261,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
             ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
             ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
         {
-          NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
-                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
-                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
+          NetCloneClientSendSelectiveNacks(Udp4, ExpectedSeq, HighestSeqSeen,
+                                         ReorderBaseIndex, ReorderSeq, ReorderValid);
           LastNackSeq = ExpectedSeq;
           LastNackAtRx = RxPacketCount;
           LastNackAtGap = GapNoProgressCount;
@@ -11268,9 +11302,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
                 ((RxPacketCount - LastNackAtRx) >= (UINT64)NETCLONE_NACK_RESEND_INTERVAL_PKTS) ||
                 ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
             {
-              NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
-                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
-                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
+              NetCloneClientSendSelectiveNacks(Udp4, ExpectedSeq, HighestSeqSeen,
+                                         ReorderBaseIndex, ReorderSeq, ReorderValid);
               LastNackSeq = ExpectedSeq;
               LastNackAtRx = RxPacketCount;
               LastNackAtGap = GapNoProgressCount;
@@ -11475,9 +11508,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         if ((LastNackSeq != ExpectedSeq) ||
             ((GapNoProgressCount - LastNackAtGap) >= (UINTN)NETCLONE_NACK_RESEND_INTERVAL_GAPLOOPS))
         {
-          NetCloneClientSendNackBurst(Udp4, ExpectedSeq,
-                                       (UINTN)((HighestSeqSeen - ExpectedSeq < 8ull)
-                                         ? (HighestSeqSeen - ExpectedSeq) : 8ull));
+          NetCloneClientSendSelectiveNacks(Udp4, ExpectedSeq, HighestSeqSeen,
+                                         ReorderBaseIndex, ReorderSeq, ReorderValid);
           LastNackSeq = ExpectedSeq;
           LastNackAtGap = GapNoProgressCount;
         }
