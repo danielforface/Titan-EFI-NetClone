@@ -442,6 +442,8 @@ STATIC VOID NetCloneServerDashboardRender(
 {
   EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *Out;
   UINTN i;
+  UINTN Listed = 0;
+  UINTN Hidden = 0;
 
   if (S == NULL || !S->DashboardEnabled)
   {
@@ -497,6 +499,15 @@ STATIC VOID NetCloneServerDashboardRender(
         (UINT32)S->McastLastDelayUs,
         (UINT32)S->McastLastBurst,
         S->McastLastStatus);
+  Print(L"Flow: %u kbps; reports=%lu live=%u/%u worst=%u%% stale=%u backoffs=%u limiting=%u.%u.%u.%u\n",
+        S->FlowKbps, S->FlowFeedbackReports,
+        S->Governor.ReportingClients, S->Governor.ExpectedClients,
+        S->Governor.PeakBufferPct, S->Governor.StaleClients, S->Governor.Backoffs,
+        (UINT32)((S->Governor.LimitingClientKey >> 24) & 255u),
+        (UINT32)((S->Governor.LimitingClientKey >> 16) & 255u),
+        (UINT32)((S->Governor.LimitingClientKey >> 8) & 255u),
+        (UINT32)(S->Governor.LimitingClientKey & 255u));
+  Print(L"Suppressed duplicate NACKs: %lu\n", S->NackSuppressed);
 
     Print(L"NACK: rx=%lu hit=%lu miss=%lu retxTx=%lu retxFail=%lu lastRetx=%r lastSeq=%lu from %u.%u.%u.%u\n",
         S->NackRx,
@@ -521,6 +532,12 @@ STATIC VOID NetCloneServerDashboardRender(
     {
       continue;
     }
+    if (Listed >= 12u)
+    {
+      Hidden++;
+      continue;
+    }
+    Listed++;
     Print(
         L"  %u.%u.%u.%u  last=%u ms  dhcp=%lu proxy=%lu tftp=%lu nack=%lu\n",
         (UINT32)C->Ip.Addr[0], (UINT32)C->Ip.Addr[1], (UINT32)C->Ip.Addr[2], (UINT32)C->Ip.Addr[3],
@@ -530,6 +547,8 @@ STATIC VOID NetCloneServerDashboardRender(
         C->TftpRrqSeen,
         C->NackSeen);
   }
+  if (Hidden != 0)
+    Print(L"  ... and %u more client(s)\n", (UINT32)Hidden);
 
   Print(L"\nKeys: N=Required receivers  R=Ready status  S/Enter=Send  C=Calibrate  D=Dashboard  Q=Quit\n");
 }
