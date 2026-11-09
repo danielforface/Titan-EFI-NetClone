@@ -157,7 +157,7 @@ class TestTransport(unittest.TestCase):
             (root / "safe.efi").write_bytes(b"good")
             (sibling / "private.efi").write_bytes(b"secret")
             worker = TftpTransfer(client_addr=("127.0.0.1", 1), filename="safe.efi", root=str(root))
-            self.assertEqual(worker._resolve_path("safe.efi"), str(root / "safe.efi"))
+            self.assertEqual(pathlib.Path(worker._resolve_path("safe.efi")).resolve(), (root / "safe.efi").resolve())
             self.assertIsNone(worker._resolve_path("../root_other/private.efi"))
             self.assertIsNone(worker._resolve_path(str(sibling / "private.efi")))
 
