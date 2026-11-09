@@ -1139,7 +1139,7 @@ STATIC VOID NetCloneServerServeNacks(
         Magic = SwapBytes32(MagicBe);
 
         if ((Magic == NC_GOV_FEEDBACK_MAGIC) &&
-            (CopyLen == NC_GOV_FEEDBACK_BYTES) &&
+            (CopyLen == NC_GOV_FEEDBACK_BYTES || CopyLen == NC_PROGRESS_V2_BYTES) &&
             (Stats != NULL) && Stats->McastSending)
         {
           UINT32 VerBe, UsedBe, NacksBe;
@@ -1152,11 +1152,46 @@ STATIC VOID NetCloneServerServeNacks(
           CopyMem(&SeqBe, MsgBuf + 8, 8);
           CopyMem(&UsedBe, MsgBuf + 16, 4);
           CopyMem(&NacksBe, MsgBuf + 20, 4);
-          if (SwapBytes32(VerBe) == NC_GOV_FEEDBACK_VERSION &&
+          if (((CopyLen == NC_GOV_FEEDBACK_BYTES &&
+                SwapBytes32(VerBe) == NC_GOV_FEEDBACK_VERSION) ||
+               (CopyLen == NC_PROGRESS_V2_BYTES &&
+                SwapBytes32(VerBe) == NC_PROGRESS_V2_VERSION)) &&
               NcGovReport(&Stats->Governor, IpKey, gServerTickMs,
                           SwapBytes64(SeqBe), SwapBytes32(UsedBe),
                           SwapBytes32(NacksBe)))
+          {
             Stats->FlowFeedbackReports++;
+            if (CopyLen == NC_PROGRESS_V2_BYTES && Stats->FleetImageBytes != 0ull)
+            {
+              UINT64 WrittenBe;
+              UINT32 FlagsBe;
+              UINT64 Written;
+              UINT32 Flags;
+              UINT32 BeforePercent = 0u;
+              UINT32 BeforeFlags = 0u;
+              NC_GOV_PEER *Peer = NcGovGetPeer(&Stats->Governor, IpKey, gServerTickMs);
+              CopyMem(&WrittenBe, MsgBuf + 24, 8);
+              CopyMem(&FlagsBe, MsgBuf + 32, 4);
+              Written = SwapBytes64(WrittenBe);
+              Flags = SwapBytes32(FlagsBe);
+              if (Peer != NULL)
+              {
+                BeforePercent = NcProgressPercent(Peer->CommittedBytes, Stats->FleetImageBytes);
+                BeforeFlags = Peer->ProgressFlags;
+              }
+              // Refuse impossible byte counts or false flush attestation.
+              if (Written <= Stats->FleetImageBytes &&
+                  ((Flags & NC_PROGRESS_FLUSHED) == 0u ||
+                   Written == Stats->FleetImageBytes) &&
+                  NcGovWriteProgress(&Stats->Governor, IpKey,
+                                     gServerTickMs, Written, Flags))
+              {
+                if (NcProgressPercent(Written, Stats->FleetImageBytes) != BeforePercent ||
+                    Flags != BeforeFlags)
+                  Stats->ProgressRevision++;
+              }
+            }
+          }
         }
         else if ((Magic == NETCLONE_NACK_MAGIC) && (CopyLen >= sizeof(NETCLONE_NACK_MSG)))
         {
