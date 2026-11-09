@@ -7597,10 +7597,14 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           ActiveTftp++;
       }
 
-      // Lower refresh rate to reduce flicker on firmwares with slow console.
-      if ((TickMs - gServerStats->LastRenderTickMs) >= 1000u)
+      // The send loop also uses NetCloneGetTimeUs; never mix the local
+      // DHCP/TFTP TickMs with global monotonic UI milliseconds.
+      // Otherwise unsigned underflow causes full-screen redraw storms.
+      UINT32 RenderMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+      if ((UINT32)(RenderMs - gServerStats->LastRenderTickMs) >= 1000u)
       {
-        gServerStats->LastRenderTickMs = TickMs;
+        gServerStats->LastRenderTickMs = RenderMs;
+        gServerStats->LastProgressDrawRevision = gServerStats->ProgressRevision;
         gServerStats->DashServerIp = ServerIp;
         gServerStats->DashMask = Mask;
         gServerStats->DashPoolStart = PoolStart;
@@ -7612,7 +7616,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
             ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
         gServerStats->DashReadyRequired = RequiredReadyClients;
 
-        NetCloneServerDashboardRender(gServerStats, LeaseUsed, ActiveTftp, ServerIp, Mask, PoolStart, PoolEnd, ImgPath, TickMs);
+        NetCloneServerDashboardRender(gServerStats, LeaseUsed, ActiveTftp, ServerIp, Mask, PoolStart, PoolEnd, ImgPath, RenderMs);
       }
     }
 
