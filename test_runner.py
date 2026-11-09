@@ -48,7 +48,7 @@ ERROR_PATTERNS = [
     re.compile(r"\bERROR\b", re.IGNORECASE),
     re.compile(r"\bE[0-9A-Fa-f]{4}\b"),
     re.compile(r"\bFAIL\b", re.IGNORECASE),
-    re.compile(r"\b(?:EFI_TIMEOUT|timed out|timeout\s*[:=]\s*(?!0\b)[1-9]\d*)\b", re.IGNORECASE),
+    re.compile(r"\b(?:EFI_TIMEOUT|timed out|timeout)\b(?!\s*=\s*0\b)", re.IGNORECASE),
     re.compile(r"NetClone failed", re.IGNORECASE),
 ]
 
