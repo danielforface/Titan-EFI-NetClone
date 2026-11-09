@@ -1031,12 +1031,12 @@ def main() -> int:
     # not from a synthetic HTML mock or the server's own TX byte counter.
     server_text = server_log.read_text(encoding="utf-8", errors="ignore")
     ready_ips = list(dict.fromkeys(re.findall(
-        r"READY_REGISTERED (\\d+\\.\\d+\\.\\d+\\.\\d+)", server_text
+        r"READY_REGISTERED (\d+\.\d+\.\d+\.\d+)", server_text
     )))
     fleet_ui: dict[str, object] = {"clients": {}, "has_progress": False}
     for ip in ready_ips[: args.clients]:
         matches = re.findall(
-            re.escape(ip) + r"\\s+\\[[#.]+\\]\\s+(\\d{1,3})%",
+            re.escape(ip) + r"\s+\[[#.]+\]\s+(\d{1,3})%",
             server_text,
         )
         values = [int(v) for v in matches if int(v) <= 100]
