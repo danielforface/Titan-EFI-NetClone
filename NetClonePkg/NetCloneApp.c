@@ -178,6 +178,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_MAX_CONCURRENT_TFTP 64u
 #include "NetCloneGovernor.h"
 #include "NetCloneProgress.h"
+#include "NetCloneStreamContract.h"
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -3433,6 +3434,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   UINT64 ReportAt;
   NETCLONE_RETX_CACHE Retx;
   BOOLEAN MarkedSending;
+  UINT64 ExpandedImageBytes;
 
   // Adaptive pacing (prevents NACK storms when delay/burst are too aggressive).
   UINTN BaseDelayUs;
@@ -3474,25 +3476,30 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     }
     IsSparse = (BOOLEAN)((ReadSize == sizeof(Hdr)) && NetCloneIsSparseMagic(Hdr.Magic));
   }
+  // Preflight the expanded length independently of dashboard availability.
+  // Never send an unauthenticated EOF-only stream without declaring its
+  // exact logical byte count to receivers first.
+  ExpandedImageBytes = 0ull;
+  if (IsSparse)
+  {
+    if (Hdr.DiskBytes == 0ull || Hdr.BlockSize == 0u ||
+        (Hdr.DiskBytes % (UINT64)Hdr.BlockSize) != 0ull)
+      Status = EFI_COMPROMISED_DATA;
+    else
+      ExpandedImageBytes = Hdr.DiskBytes;
+  }
+  else
+    Status = NetCloneRawImageSize(Root, Path, &ExpandedImageBytes);
+
+  if (EFI_ERROR(Status) || ExpandedImageBytes == 0ull)
+  {
+    NetCloneMpReaderClose(&Mp);
+    NetCloneRetxCacheFree(&Retx);
+    return EFI_ERROR(Status) ? Status : EFI_COMPROMISED_DATA;
+  }
   if (Stats != NULL)
   {
-    UINT64 TotalBytes = 0;
-    if (IsSparse)
-    {
-      if (Hdr.DiskBytes == 0 || Hdr.BlockSize == 0)
-        Status = EFI_COMPROMISED_DATA;
-      else
-        TotalBytes = Hdr.DiskBytes;
-    }
-    else
-      Status = NetCloneRawImageSize(Root, Path, &TotalBytes);
-    if (EFI_ERROR(Status))
-    {
-      NetCloneMpReaderClose(&Mp);
-      NetCloneRetxCacheFree(&Retx);
-      return Status;
-    }
-    Stats->FleetImageBytes = TotalBytes;
+    Stats->FleetImageBytes = ExpandedImageBytes;
     Stats->ProgressRevision++;
   }
   if (!IsSparse)
@@ -3584,6 +3591,29 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->McastSends++;
     Stats->McastSending = TRUE;
     MarkedSending = TRUE;
+  }
+
+  // Out-of-band length declaration uses [BE uint64 expanded length]
+  // [BE uint32 size-marker]. It consumes NO data sequence number and never
+  // contributes bytes to the target disk. Repeat before data sequence 0 to
+  // tolerate packet loss. Without it, the client must fail closed at EOF.
+  {
+    UINTN Repeat;
+    UINT8 Marker[NETCLONE_HEADER_SIZE];
+    NetCloneStoreU64Be(Marker, ExpandedImageBytes);
+    NetCloneStoreU32Be(Marker + 8, NC_STREAM_LENGTH_MARKER);
+    for (Repeat = 0; Repeat < NC_STREAM_LENGTH_ANNOUNCEMENTS; Repeat++)
+    {
+      Status = NetCloneUdp4SendBlockingFrom(
+          Udp4, (UINT16)NETCLONE_UDP_PORT, mMulticastIp,
+          (UINT16)NETCLONE_UDP_PORT, Marker, sizeof(Marker));
+      if (EFI_ERROR(Status))
+      {
+        Print(L"STREAM_LENGTH_ANNOUNCE_FAILED: %r\n", Status);
+        goto EndStreamSend;
+      }
+      gBS->Stall(NC_STREAM_LENGTH_GAP_US);
+    }
   }
 
   if (!IsSparse)
@@ -4072,6 +4102,14 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     }
   }
 
+  if (!EFI_ERROR(Status) && SentBytes != ExpandedImageBytes)
+  {
+    Print(L"STREAM_SOURCE_LENGTH_MISMATCH sent=%lu expected=%lu\n",
+          SentBytes, ExpandedImageBytes);
+    Status = EFI_COMPROMISED_DATA;
+  }
+
+EndStreamSend:
   if (!EFI_ERROR(Status) && ((Stats == NULL) || Stats->Verbose))
     Print(L"Done. Total: %lu MiB\n", SentBytes >> 20);
 
@@ -10860,6 +10898,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINT64 BytesWritten;
   UINT64 BytesScheduled;
   UINT64 DiskTotalBytes;
+  UINT64 ExpectedImageBytes;
   UINT64 ExpectedSeq;
   typedef struct
   {
@@ -10916,6 +10955,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   BytesScheduled = 0;
   DiskTotalBytes = (BlockIo->Media->LastBlock + 1) * (UINT64)BlockIo->Media->BlockSize;
   ExpectedSeq = 0;
+  ExpectedImageBytes = 0ull;
   DiskOffset = 0;
   FlushThresholdBytes = 0;
   RxRing = NULL;
@@ -11285,6 +11325,26 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       DidWork = TRUE;
       RxPacketCount++;
 
+      // Exact image size is announced out of band before sequence zero.
+      // The marker uses Seq as the length and never counts as disk data.
+      if (DataSize == NC_STREAM_LENGTH_MARKER)
+      {
+        if (!NcStreamValidExpandedBytes(Seq, DiskTotalBytes, BlockIo->Media->BlockSize) ||
+            (ExpectedImageBytes != 0ull && ExpectedImageBytes != Seq))
+        {
+          Status = EFI_COMPROMISED_DATA;
+          Print(L"STREAM_LENGTH_ANNOUNCE_INVALID bytes=%lu capacity=%lu\n",
+                Seq, DiskTotalBytes);
+          NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+          goto ExitRun;
+        }
+        if (ExpectedImageBytes == 0ull)
+          Print(L"STREAM_EXPECTED_BYTES=%lu\n", Seq);
+        ExpectedImageBytes = Seq;
+        NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+        continue;
+      }
+
       // --- Calibration Mode ---
       if (DataSize == 0xFFFFFFFF)
       {
@@ -11517,6 +11577,16 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
 
         if (ThisSize == 0)
         {
+          // Receiving an EOF marker alone is NOT transfer completion.
+          // Missing or truncated metadata is also a hard failure.
+          if (!NcStreamEofHasExactLength(
+                  ExpectedImageBytes, BytesScheduled, (UINT64)DiskOffset))
+          {
+            Status = EFI_COMPROMISED_DATA;
+            Print(L"STREAM_LENGTH_MISMATCH expected=%lu scheduled=%lu pending=%u\n",
+                  ExpectedImageBytes, BytesScheduled, (UINT32)DiskOffset);
+            goto ExitRun;
+          }
           Print(L"\nEnd of stream received.\n");
           Status = EFI_SUCCESS;
           goto ExitRun;
@@ -11796,6 +11866,14 @@ ExitRun:
         Print(L"Tail write would exceed disk size.\n");
       }
     }
+  }
+
+  if (!EFI_ERROR(Status) &&
+      !NcStreamDiskHasExactLength(ExpectedImageBytes, BytesWritten))
+  {
+    Status = EFI_COMPROMISED_DATA;
+    Print(L"STREAM_COMMITTED_BYTES_MISMATCH expected=%lu written=%lu; no reboot.\n",
+          ExpectedImageBytes, BytesWritten);
   }
 
   if (!EFI_ERROR(Status))
