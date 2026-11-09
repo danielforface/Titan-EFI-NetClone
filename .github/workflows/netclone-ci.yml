@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# Push and PR events for the same branch must not consume duplicate runners.
+# A newer commit invalidates previous build and QEMU results anyway.
+concurrency:
+  group: netclone-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   python-transport:
     name: Transport protocol tests (${{ matrix.os }})
