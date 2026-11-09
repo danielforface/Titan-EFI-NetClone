@@ -6174,7 +6174,9 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   // Final sender pacing settings.
   // Defaults are conservative; auto-negotiation will override when clients report.
   // 50
-  UINTN FinalDelay = 5u;
+  // 4ms per four packets (~11.7 Mbps) prevents OVMF/slow NIC receive-ring
+  // overflow during startup. Adaptive backoff can tune beyond this baseline.
+  UINTN FinalDelay = 4000u;
   // 1
   UINTN FinalBurst = 4u;
 
@@ -6546,8 +6548,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           }
 
           // Ensure we have a sane starting point.
-          if (FinalDelay < 5u)
-            FinalDelay = 5u;
+          if (FinalDelay < 4000u)
+            FinalDelay = 4000u;
           if (FinalBurst < 4u)
             FinalBurst = 4u;
 
@@ -6680,8 +6682,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
             UINTN SuggestedDelay = 0;
             UINTN SuggestedBurst = 0;
             (VOID) NetCloneServerAutoNegotiate(Udp4, &CtrlSock, gServerStats, &SuggestedDelay, &SuggestedBurst);
-            if (SuggestedDelay != 0)
-              FinalDelay = SuggestedDelay;
+            if (SuggestedDelay > FinalDelay)
+              FinalDelay = SuggestedDelay; // never accelerate an unproven receiver
             if (SuggestedBurst != 0)
               FinalBurst = SuggestedBurst;
           }
