@@ -4,6 +4,8 @@ import socket
 import struct
 import time
 
+from reliable_transport import DEFAULT_CHUNK, MAX_PAYLOAD_IPV4, ReliableSender
+
 
 SPARSE_MAGIC = b"NCLSPRS1"
 SPARSE_VERSION = 1
@@ -160,8 +162,8 @@ def main() -> int:
     ap.add_argument(
         "--chunk",
         type=int,
-        default=1536,
-        help="Payload bytes per packet (must be <= 2036 and a multiple of disk sector size, usually 512)",
+        default=DEFAULT_CHUNK,
+        help="Payload bytes per packet (max 1460 on a 1500-byte IPv4 MTU; default 1024)",
     )
     ap.add_argument("--ttl", type=int, default=16, help="Multicast TTL")
     ap.add_argument(
@@ -177,6 +179,16 @@ def main() -> int:
         help="Optional sleep per packet for rate limiting (0 = fastest)",
     )
 
+    ap.add_argument("--rate-mbps", type=float, default=20.0,
+                    help="Maximum multicast wire rate in Mbps (default 20)")
+    ap.add_argument("--min-rate-mbps", type=float, default=1.0,
+                    help="Minimum rate after NACK-driven backoff")
+    ap.add_argument("--repair-port", type=int, default=9001,
+                    help="Unicast NACK control listening port")
+    ap.add_argument("--repair-grace-seconds", type=float, default=5.0,
+                    help="Time to serve late NACKs and repeat EOF after stream")
+    ap.add_argument("--cache-packets", type=int, default=16384,
+                    help="Number of recent packets retained for repair")
     args = ap.parse_args()
 
     if not os.path.isfile(args.image):
@@ -185,55 +197,52 @@ def main() -> int:
     if args.port <= 0 or args.port > 65535:
         raise SystemExit("Invalid port")
 
-    # NetCloneApp.efi default NETCLONE_PACKET_MAX=2048 and header is 12 bytes.
-    max_payload = 2048 - 12
-    if args.chunk <= 0 or args.chunk > max_payload:
-        raise SystemExit(f"--chunk must be 1..{max_payload}")
-
-    if args.ttl < 0 or args.ttl > 255:
+    if not 1 <= args.chunk <= MAX_PAYLOAD_IPV4:
+        raise SystemExit(f"--chunk must be 1..{MAX_PAYLOAD_IPV4} to avoid fragmentation")
+    if not 0 <= args.ttl <= 255:
         raise SystemExit("Invalid TTL")
+    if not 1 <= args.repair_port <= 65535:
+        raise SystemExit("Invalid control port")
+    if args.sleep_ms < 0:
+        raise SystemExit("Invalid sleep interval")
 
-    total = os.path.getsize(args.image)
-    print(f"Sending: {args.image}")
-    print(f"Size: {total} bytes ({total / (1024 * 1024):.2f} MiB)")
-    print(f"Dest: {args.group}:{args.port}  chunk={args.chunk}  ttl={args.ttl}")
-    if args.iface:
-        print(f"Iface: {args.iface}")
+    print(f"Sending: {args.image} -> {args.group}:{args.port}")
+    print(f"  MTU-safe payload: {args.chunk} bytes")
+    print(f"  rate: {args.min_rate_mbps:g}..{args.rate_mbps:g} Mbps")
+    print(f"  NACK UDP port: {args.repair_port}; repair grace: {args.repair_grace_seconds}s")
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    try:
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, struct.pack("B", args.ttl))
-        if args.iface:
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(args.iface))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as tx:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as control:
+            tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, struct.pack("B", args.ttl))
+            if args.iface:
+                tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(args.iface))
+            control.bind((args.iface or "0.0.0.0", args.repair_port))
+            try:
+                sender = ReliableSender(
+                    tx, control, group=args.group, port=args.port,
+                    chunk_size=args.chunk, max_mbps=args.rate_mbps,
+                    min_mbps=args.min_rate_mbps,
+                    cache_packets=args.cache_packets,
+                    drain_seconds=args.repair_grace_seconds,
+                )
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
 
-        seq = 0
-        sent = 0
-        last_report = 0
+            def payloads():
+                for payload in iter_image_payloads(args.image, args.chunk):
+                    yield payload
+                    if args.sleep_ms:
+                        time.sleep(args.sleep_ms / 1000.0)
 
-        try:
-            for payload in iter_image_payloads(args.image, args.chunk):
-                hdr = struct.pack(">QI", seq, len(payload))
-                sock.sendto(hdr + payload, (args.group, args.port))
+            try:
+                stats = sender.stream(payloads())
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise SystemExit(f"Transport failed; no completion certificate: {exc}") from exc
 
-                seq += 1
-                sent += len(payload)
-
-                if sent - last_report >= 256 * 1024 * 1024:
-                    print(f"Progress: {sent / (1024 * 1024):.0f} MiB")
-                    last_report = sent
-
-                if args.sleep_ms > 0:
-                    time.sleep(args.sleep_ms / 1000.0)
-        except RuntimeError as e:
-            raise SystemExit(f"Image parse error: {e}")
-
-        # EOF packet: Size=0
-        eof = struct.pack(">QI", seq, 0)
-        sock.sendto(eof, (args.group, args.port))
-        print("Done (EOF sent).")
-
-    finally:
-        sock.close()
+    print(f"Sent {stats.data_packets} data packets, {stats.data_bytes} bytes")
+    print(f"NACKs={stats.repair_requests} repaired={stats.repair_sent} "
+          f"cache_miss={stats.repair_misses} malformed={stats.malformed_nacks}")
+    print("Legacy EOF sent; verify destination SHA-256 before accepting a clone.")
 
     return 0
 
