@@ -1,0 +1,37 @@
+"""Regression gates for UDP4 receive-buffer ownership and repair-storm bounds.
+
+An actual OVMF run is still required; source-level assertions here protect the
+C-side ownership and congestion decisions that caused GitHub Actions #78 to fail.
+"""
+from pathlib import Path
+import unittest
+
+SRC = (Path(__file__).resolve().parents[1] / "NetClonePkg" / "NetCloneApp.c").read_text(encoding="utf-8")
+START = SRC.index("STATIC VOID NetCloneServerServeNacks(")
+END = SRC.index("\nSTATIC ", START + 30)
+NACK = SRC[START:END]
+
+
+class TestNackOwnership(unittest.TestCase):
+    def test_keep_client_address_before_firmware_rx_recycle(self):
+        self.assertLess(
+            NACK.index("ClientIp = Rx->UdpSession.SourceAddress;"),
+            NACK.index("gBS->SignalEvent(Rx->RecycleSignal)"),
+        )
+        self.assertNotIn("EFI_IPv4_ADDRESS ClientIp = Rx->UdpSession.SourceAddress", NACK)
+
+    def test_nack_processing_is_finite_per_send(self):
+        self.assertIn("Processed < 16u && CtrlSock->RxDone", NACK)
+
+    def test_per_client_repair_is_unicast_only(self):
+        self.assertIn("ClientIp,", NACK)
+        self.assertNotIn("mMulticastIp,", NACK)
+
+    def test_slow_start_must_precede_auto_tuning(self):
+        self.assertIn("UINTN FinalDelay = 4000u;", SRC)
+        self.assertIn("if (SuggestedDelay > FinalDelay)", SRC)
+        self.assertIn("if (FinalDelay < 4000u)", SRC)
+
+
+if __name__ == "__main__":
+    unittest.main()
