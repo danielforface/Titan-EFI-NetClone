@@ -177,6 +177,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_MAX_CLIENTS 128u
 #define NETCLONE_MAX_CONCURRENT_TFTP 64u
 #include "NetCloneGovernor.h"
+#include "NetCloneProgress.h"
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -344,6 +345,9 @@ typedef struct
   UINT64 NackSuppressed;
   UINT64 FlowFeedbackReports;
   UINT32 FlowKbps;
+  UINT64 FleetImageBytes;   // exact expanded source image bytes
+  UINT32 ProgressRevision;  // increment on whole-percent station change
+  UINT32 LastProgressDrawRevision;
   EFI_STATUS NackLastRetxStatus;
   UINT64 NackLastSeq;
   EFI_IPv4_ADDRESS NackLastClient;
@@ -571,9 +575,13 @@ STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Sta
   NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
   gServerTickMs = NowMs;
 
-  if (Stats->LastRenderTickMs == 0 || (NowMs - Stats->LastRenderTickMs) >= 1000u)
+  if (Stats->LastRenderTickMs == 0 ||
+      (NowMs - Stats->LastRenderTickMs) >= 1000u ||
+      ((NowMs - Stats->LastRenderTickMs) >= 180u &&
+       Stats->ProgressRevision != Stats->LastProgressDrawRevision))
   {
     Stats->LastRenderTickMs = NowMs;
+    Stats->LastProgressDrawRevision = Stats->ProgressRevision;
     NetCloneServerDashboardRender(
         Stats,
         Stats->DashLeaseUsed,
