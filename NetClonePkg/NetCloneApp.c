@@ -350,6 +350,9 @@ typedef struct
 
   NETCLONE_SERVER_CLIENT Clients[NETCLONE_MAX_CLIENTS];
   NC_GOV_STATE Governor;
+  UINT32 AuthorizedClientKeys[NETCLONE_MAX_CLIENTS];
+  UINT32 AuthorizedCount;
+  UINT32 TransferCohortSize;
 } NETCLONE_SERVER_STATS;
 
 STATIC NETCLONE_SERVER_STATS *gServerStats = NULL;
@@ -888,6 +891,44 @@ STATIC BOOLEAN NetCloneReadyTouch(IN OUT NETCLONE_READY_CLIENT *Clients, IN UINT
   return TRUE;
 }
 
+STATIC UINT32 NetCloneClientIpv4Key(IN EFI_IPv4_ADDRESS Ip)
+{
+  return ((UINT32)Ip.Addr[0] << 24) | ((UINT32)Ip.Addr[1] << 16) |
+         ((UINT32)Ip.Addr[2] << 8) | (UINT32)Ip.Addr[3];
+}
+
+STATIC VOID NetCloneFreezeCohort(IN OUT NETCLONE_SERVER_STATS *Stats,
+    IN CONST NETCLONE_READY_CLIENT *Clients, IN UINTN Count, IN UINT32 NowMs)
+{
+  UINTN Index;
+  if (Stats == NULL || Clients == NULL)
+    return;
+  Stats->AuthorizedCount = 0u;
+  ZeroMem(Stats->AuthorizedClientKeys, sizeof(Stats->AuthorizedClientKeys));
+  for (Index = 0; Index < Count && Stats->AuthorizedCount < NETCLONE_MAX_CLIENTS; Index++)
+  {
+    if (Clients[Index].InUse &&
+        (UINT32)(NowMs - Clients[Index].LastSeenMs) <= NETCLONE_READY_TTL_MS)
+      Stats->AuthorizedClientKeys[Stats->AuthorizedCount++] =
+          NetCloneClientIpv4Key(Clients[Index].Ip);
+  }
+  Stats->TransferCohortSize = Stats->AuthorizedCount;
+}
+
+STATIC BOOLEAN NetCloneCohortContains(IN CONST NETCLONE_SERVER_STATS *Stats,
+    IN EFI_IPv4_ADDRESS Ip)
+{
+  UINTN Index;
+  UINT32 Key;
+  if (Stats == NULL || Stats->AuthorizedCount == 0u)
+    return FALSE;
+  Key = NetCloneClientIpv4Key(Ip);
+  for (Index = 0; Index < Stats->AuthorizedCount; Index++)
+    if (Stats->AuthorizedClientKeys[Index] == Key)
+      return TRUE;
+  return FALSE;
+}
+
 STATIC EFI_STATUS NetCloneCtrlArmReceive(IN OUT NETCLONE_CTRL_SOCKET *S)
 {
   if ((S == NULL) || (S->Udp4 == NULL) || (S->RxEvent == NULL))
@@ -1078,7 +1119,11 @@ STATIC VOID NetCloneServerServeNacks(
       // recycle the receive buffer back to UDP
       (VOID) gBS->SignalEvent(Rx->RecycleSignal);
 
-      if (CopyLen >= sizeof(UINT32))
+      // Only the cohort present at START can request retransmissions or
+      // throttle this transfer. Later/unknown hosts must start a new job.
+      if (CopyLen >= sizeof(UINT32) &&
+          (Stats == NULL || !Stats->McastSending ||
+           NetCloneCohortContains(Stats, ClientIp)))
       {
         UINT32 MagicBe;
         UINT32 Magic;
@@ -3408,7 +3453,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   if (Stats != NULL)
   {
     NcGovInit(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull),
-              NcGovMax((UINT32)Stats->DashReadyRequired, 1u), (UINT32)EffDelayUs);
+              NcGovMax(Stats->TransferCohortSize, 1u), (UINT32)EffDelayUs);
     Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
     Stats->McastSends++;
     Stats->McastSending = TRUE;
@@ -6682,8 +6727,13 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
             }
             else
             {
+              if (gServerStats != NULL)
+              {
+                NetCloneFreezeCohort(gServerStats, ReadyClients,
+                    sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
+                gServerStats->DashReadyRequired = RequiredReadyClients;
+              }
               ZeroMem(ReadyClients, sizeof(ReadyClients));
-              if (gServerStats != NULL) gServerStats->DashReadyRequired = RequiredReadyClients;
               Print(L"READY_QUORUM_OK=%u; calibrated multicast authorized\n", (UINT32)ActiveReady);
             }
           }
@@ -6750,8 +6800,13 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
                 (UINT32)ActiveReady, (UINT32)RequiredReadyClients);
           continue;
         }
+        if (gServerStats != NULL)
+        {
+          NetCloneFreezeCohort(gServerStats, ReadyClients,
+              sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
+          gServerStats->DashReadyRequired = RequiredReadyClients;
+        }
         ZeroMem(ReadyClients, sizeof(ReadyClients));
-        if (gServerStats != NULL) gServerStats->DashReadyRequired = RequiredReadyClients;
         Print(L"READY_QUORUM_OK=%u; multicast authorized\n", (UINT32)ActiveReady);
         EFI_HANDLE UdpChild;
         EFI_UDP4_PROTOCOL *Udp4;
