@@ -3129,7 +3129,9 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
   TxData = (EFI_UDP4_TRANSMIT_DATA *)TxDataRaw;
 
   ZeroMem(&SessionData, sizeof(SessionData));
-  SessionData.SourcePort = 0;
+  // Source port zero is reserved and can be rejected by UEFI UDP4 stacks.
+  // Use the same explicit source port for stream data and EOF retries.
+  SessionData.SourcePort = (UINT16)NETCLONE_UDP_PORT;
   SessionData.DestinationPort = NETCLONE_UDP_PORT;
   CopyMem(&SessionData.DestinationAddress, &mMulticastIp, sizeof(EFI_IPv4_ADDRESS));
 
