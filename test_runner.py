@@ -1025,6 +1025,15 @@ def main() -> int:
     dst2_hash = _sha256(dest2_img) if args.clients == 2 else ""
 
     integrity_ok = (src_hash == dst1_hash) and (True if args.clients == 1 else src_hash == dst2_hash)
+
+    # The native UEFI client must not accept an unqualified EOF.
+    # This test uses a raw image; its expanded byte count is its file length.
+    expected_stream_marker = f"STREAM_EXPECTED_BYTES={source_img.stat().st_size}"
+    contract_clients = [client1_log] + ([client2_log] if args.clients == 2 else [])
+    stream_length_announced = all(
+        expected_stream_marker in path.read_text(encoding="utf-8", errors="ignore")
+        for path in contract_clients
+    )
     logs_ok = not server_scan["errors"] and not client1_scan["errors"] and (True if args.clients == 1 else not client2_scan["errors"])
 
     # Verify native UEFI visual evidence from the actual server serial log,
@@ -1051,7 +1060,7 @@ def main() -> int:
         and all(c["samples"] > 0 and c["max_percent"] > 0 and c["monotonic"]
                 for c in fleet_ui["clients"].values())
     )
-    success = (run_error is None) and integrity_ok and logs_ok and fleet_ui["has_progress"]
+    success = (run_error is None) and integrity_ok and logs_ok and stream_length_announced and fleet_ui["has_progress"]
 
     report = {
         "success": success,
@@ -1079,6 +1088,10 @@ def main() -> int:
             "client2_qemu_stderr": str(client2_qemu_stderr) if args.clients == 2 else "",
         },
         "fleet_ui": fleet_ui,
+        "stream_length_contract": {
+            "expected_expanded_bytes": source_img.stat().st_size,
+            "announced_to_all_clients": stream_length_announced,
+        },
         "integrity": {
             "source_sha256": src_hash,
             "client1_dest_sha256": dst1_hash,
