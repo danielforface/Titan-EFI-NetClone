@@ -150,6 +150,8 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 // Optional pause before starting the real multicast stream so clients can reset buffers
 // without dropping the first real packets.
 #define NETCLONE_PRE_STREAM_DELAY_US 500000u
+#define NETCLONE_EOF_REPAIR_GRACE_US 5000000ull
+#define NETCLONE_REAL_STREAM_STALL_ABORT_US 30000000ull
 // Absolute upper bound on how long we wait for a missing packet.
 // Increased to tolerate real hardware loss + retransmit delay without aborting.
 #define NETCLONE_RX_GAP_ABORT_PKTS 2000000u
@@ -3204,9 +3206,10 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     return EFI_INVALID_PARAMETER;
 
   ZeroMem(&Retx, sizeof(Retx));
-  Status = NetCloneRetxCacheInit(&Retx); // (טיפול בשגיאות כרגיל...)
+  Status = NetCloneRetxCacheInit(&Retx);
+  // Without a repair cache even one lost packet would make the transfer unsafe.
   if (EFI_ERROR(Status))
-    ZeroMem(&Retx, sizeof(Retx));
+    return Status;
 
   ZeroMem(&Mp, sizeof(Mp));
   Status = NetCloneMpReaderInit(&Mp, Root, Path);
@@ -3240,17 +3243,34 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
   TxEvent = NULL;
   ZeroMem(&TxCtx, sizeof(TxCtx));
-  gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnTxComplete, (VOID *)&TxCtx, &TxEvent);
-
-  // --- הקצאת באפר ענק (1MB) ---
-  Status = NetCloneAllocAlignedPages(1024u * 1024u, 1, &MegaBuf); // 1MB Buffer
+  Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnTxComplete, (VOID *)&TxCtx, &TxEvent);
   if (EFI_ERROR(Status))
   {
+    NetCloneMpReaderClose(&Mp);
+    NetCloneRetxCacheFree(&Retx);
     return Status;
   }
 
-  // באפר קטן לפאקטים של אפסים
+  ZeroMem(&MegaBuf, sizeof(MegaBuf));
+  ZeroMem(&ZeroBuf, sizeof(ZeroBuf));
+  Status = NetCloneAllocAlignedPages(1024u * 1024u, 1, &MegaBuf);
+  if (EFI_ERROR(Status))
+  {
+    gBS->CloseEvent(TxEvent);
+    NetCloneMpReaderClose(&Mp);
+    NetCloneRetxCacheFree(&Retx);
+    return Status;
+  }
+
   Status = NetCloneAllocAlignedPages(NETCLONE_SEND_CHUNK_BYTES, 1, &ZeroBuf);
+  if (EFI_ERROR(Status))
+  {
+    NetCloneFreeBuffer(&MegaBuf);
+    gBS->CloseEvent(TxEvent);
+    NetCloneMpReaderClose(&Mp);
+    NetCloneRetxCacheFree(&Retx);
+    return Status;
+  }
   ZeroMem(ZeroBuf.Aligned, ZeroBuf.Size);
 
   Seq = 0;
@@ -3445,8 +3465,25 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
       NETCLONE_SPARSE_REC Rec;
       UINTN ReadSize = sizeof(Rec);
       Status = NetCloneMpReaderRead(&Mp, &ReadSize, &Rec);
-      if (EFI_ERROR(Status) || ReadSize == 0 || Rec.Kind == 2 /*EOF*/)
+      if (EFI_ERROR(Status))
         break;
+      if (ReadSize != sizeof(Rec))
+      {
+        Status = EFI_COMPROMISED_DATA;
+        break;
+      }
+      if (Rec.Kind == 2 /*EOF*/)
+      {
+        if (SentBytes != Hdr.DiskBytes)
+          Status = EFI_COMPROMISED_DATA;
+        break;
+      }
+      if ((Rec.Length == 0) || ((Hdr.BlockSize != 0) && ((Rec.Length % Hdr.BlockSize) != 0)) ||
+          (SentBytes + (UINT64)Rec.Length > Hdr.DiskBytes))
+      {
+        Status = EFI_COMPROMISED_DATA;
+        break;
+      }
 
       if (Rec.Kind == 0 /*ZERO*/)
       {
@@ -3455,7 +3492,9 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         while (Rem > 0)
         {
           UINT32 This = (Rem > ZeroBuf.Size) ? (UINT32)ZeroBuf.Size : (UINT32)Rem;
-          NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, ZeroBuf.Aligned, This);
+          Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, ZeroBuf.Aligned, This);
+          if (EFI_ERROR(Status))
+            break;
           NetCloneRetxCacheStore(&Retx, Seq - 1, ZeroBuf.Aligned, This);
           NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
 
@@ -3550,6 +3589,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           SentBytes += This;
           Rem -= This;
         }
+        if (EFI_ERROR(Status))
+          break;
       }
       else if (Rec.Kind == 1 /*DATA*/)
       {
@@ -3676,16 +3717,65 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             break;
           RecRem -= LoadRequest;
         }
+        if (EFI_ERROR(Status))
+          break;
+      }
+      else
+      {
+        Status = EFI_COMPROMISED_DATA;
+        break;
       }
     }
   }
 
-  // Settle & Cleanup
-  NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, NULL, 0); // Flush
-  NetCloneRetxCacheStore(&Retx, Seq - 1u, NULL, 0);
-  NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats); // Final Ack Check
+  // Do not claim success or send EOF for failed/truncated input.
+  if (!EFI_ERROR(Status))
+  {
+    UINT64 EofSeq = Seq;
+    UINT64 DeadlineUs;
+    UINT64 NextRepeatUs;
+    EFI_STATUS EofStatus;
 
-  if ((Stats == NULL) || Stats->Verbose)
+    EofStatus = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, NULL, 0);
+    if (EFI_ERROR(EofStatus))
+    {
+      Status = EofStatus;
+    }
+    else
+    {
+      // A lost final EOF cannot trigger a NACK if no higher packet follows.
+      // Repeat the SAME EOF sequence while servicing late repair requests.
+      NETCLONE_NACK_MSG Eof; // only the sequence header is transmitted below
+      UINT8 EofPacket[NETCLONE_HEADER_SIZE];
+      (VOID) Eof;
+      NetCloneStoreU64Be(EofPacket, EofSeq);
+      NetCloneStoreU32Be(EofPacket + 8, 0);
+      NetCloneRetxCacheStore(&Retx, EofSeq, NULL, 0);
+      DeadlineUs = NetCloneGetTimeUs() + NETCLONE_EOF_REPAIR_GRACE_US;
+      NextRepeatUs = NetCloneGetTimeUs() + 250000ull;
+      while (NetCloneGetTimeUs() < DeadlineUs)
+      {
+        UINT64 NowUs = NetCloneGetTimeUs();
+        NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
+        (VOID) Udp4->Poll(Udp4);
+        if (NowUs >= NextRepeatUs)
+        {
+          EofStatus = NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT,
+                                                   mMulticastIp, (UINT16)NETCLONE_UDP_PORT,
+                                                   EofPacket, sizeof(EofPacket));
+          if (EFI_ERROR(EofStatus))
+          {
+            Status = EofStatus;
+            break;
+          }
+          NextRepeatUs = NowUs + 250000ull;
+        }
+        gBS->Stall(1000);
+      }
+    }
+  }
+
+  if (!EFI_ERROR(Status) && ((Stats == NULL) || Stats->Verbose))
     Print(L"Done. Total: %lu MiB\n", SentBytes >> 20);
 
   NetCloneFreeBuffer(&MegaBuf);
@@ -10160,6 +10250,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINT64 HighestSeqSeen;
   UINTN GapNoProgressCount;
   BOOLEAN StreamActive;
+  BOOLEAN RealStreamStarted;
+  UINT64 LastRealProgressUs;
 
   // משתנים למצב כיול (Calibration Mode)
   UINT64 CalibTotal = 0;
@@ -10212,6 +10304,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   HighestSeqSeen = 0;
   GapNoProgressCount = 0;
   StreamActive = FALSE;
+  RealStreamStarted = FALSE;
+  LastRealProgressUs = 0;
 
   ZeroMem(&Tank, sizeof(Tank));
   ZeroMem(&Pump, sizeof(Pump));
@@ -10430,6 +10524,15 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     NETCLONE_TANK_REC_HDR TankHdr;
     UINT8 *TankPayload;
 
+    // Firmware must never wait forever for a missing EOF or missing data.
+    if (RealStreamStarted &&
+        (NetCloneGetTimeUs() - LastRealProgressUs > NETCLONE_REAL_STREAM_STALL_ABORT_US))
+    {
+      Status = EFI_TIMEOUT;
+      NC_LOG_ERR(NC_E_TANK_OVERFLOW_ABORT, Status, L"Real stream stalled for 30 seconds; clone incomplete");
+      goto ExitRun;
+    }
+
     // Hard safety: if the Pump had to drop anything due to Tank full, abort.
     if (!OverflowAborted && Tank.CriticalOverflow != 0)
     {
@@ -10602,6 +10705,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         LastNackSeq = (UINT64)(~0ULL);
         LastNackAtGap = 0;
         StreamActive = TRUE;
+        RealStreamStarted = FALSE;
+        LastRealProgressUs = 0;
         ZeroMem(ReorderValid, (UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(BOOLEAN));
       }
       if (!StreamActive)
@@ -10610,6 +10715,11 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       }
 
       // --- Reorder window (real stream) ---
+      if (!RealStreamStarted)
+      {
+        RealStreamStarted = TRUE;
+        LastRealProgressUs = NetCloneGetTimeUs();
+      }
       PayloadOffset = NETCLONE_HEADER_SIZE;
       PayloadOffset = 0;
       // Ignore unknown header-only markers (out-of-range payload size).
@@ -10865,6 +10975,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         }
 
         ExpectedSeq++;
+        LastRealProgressUs = NetCloneGetTimeUs();
         ReorderBaseIndex = (ReorderBaseIndex + 1u) & Mask;
       }
 
