@@ -964,12 +964,28 @@ def main() -> int:
             _send_keys(server_sock, "s")
             _wait_tail(server_stats, "READY_QUORUM_OK=", timeout_s=15)
 
-            # Wait for completion or timeout.
+            # Do not terminate the virtual machines at EOF. The firmware
+            # still has to commit its final disk buffer, verify the declared
+            # expanded byte count, FlushBlocks, and publish receiver progress.
+            # An 8 MiB image fits inside the 16 MiB client write buffer: no
+            # receiver-confirmed progress may exist until this final flush.
             while time.time() - start_ts < args.timeout:
-                c1_done = _tail_has(client1_stats, "End of stream received")
-                c2_done = True if args.clients == 1 else _tail_has(client2_stats, "End of stream received")
+                c1_done = _tail_has(client1_stats, "CLONING COMPLETE.")
+                c2_done = True if args.clients == 1 else _tail_has(client2_stats, "CLONING COMPLETE.")
                 if c1_done and c2_done:
-                    break
+                    server_log_text = server_log.read_text(encoding="utf-8", errors="ignore")
+                    enrolled = list(dict.fromkeys(re.findall(
+                        r"READY_REGISTERED (\\d+\\.\\d+\\.\\d+\\.\\d+)", server_log_text
+                    )))
+                    flushed = [
+                        ip for ip in enrolled[: args.clients]
+                        if re.search(
+                            re.escape(ip) + r"\\s+\\[[#.]+\\]\\s+100% FLUSHED\\*",
+                            server_log_text,
+                        )
+                    ]
+                    if len(flushed) == args.clients:
+                        break
 
                 p_done = server_p.poll() is not None and client1_p.poll() is not None
                 if args.clients == 2 and client2_p is not None:
@@ -1060,7 +1076,18 @@ def main() -> int:
         and all(c["samples"] > 0 and c["max_percent"] > 0 and c["monotonic"]
                 for c in fleet_ui["clients"].values())
     )
-    success = (run_error is None) and integrity_ok and logs_ok and stream_length_announced and fleet_ui["has_progress"]
+    fleet_ui["has_flushed_receipts"] = (
+        len(fleet_ui["clients"]) == args.clients
+        and all(re.search(
+            re.escape(ip) + r"\\s+\\[[#.]+\\]\\s+100% FLUSHED\\*",
+            server_text,
+        ) for ip in fleet_ui["clients"])
+    )
+    success = (
+        (run_error is None) and integrity_ok and logs_ok
+        and stream_length_announced and fleet_ui["has_progress"]
+        and fleet_ui["has_flushed_receipts"]
+    )
 
     report = {
         "success": success,
