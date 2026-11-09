@@ -10485,6 +10485,8 @@ STATIC EFI_STATUS NetCloneWriteBlocksSliced(
   return EFI_SUCCESS;
 }
 
+STATIC UINT32 gNetCloneClientNackRequests = 0u;
+
 STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 MissingSeq)
 {
   EFI_IPv4_ADDRESS ServerIp;
@@ -10505,6 +10507,7 @@ STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 Missing
   Msg.MagicBe = SwapBytes32((UINT32)NETCLONE_NACK_MAGIC);
   Msg.SeqBe = SwapBytes64(MissingSeq);
 
+  gNetCloneClientNackRequests++;
   (VOID) NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT, ServerIp, (UINT16)NETCLONE_CTRL_PORT, &Msg, sizeof(Msg));
 }
 
@@ -10541,6 +10544,29 @@ STATIC EFI_STATUS NetCloneClientSendReady(IN EFI_UDP4_PROTOCOL *Udp4)
   return NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT,
                                       ServerIp, (UINT16)NETCLONE_READY_PORT,
                                       Msg, sizeof(Msg));
+}
+
+// Fixed 24-byte wire format: NCFB, version, in-order next sequence,
+// receiver buffer occupancy percent, cumulative attempted NACK requests.
+// Explicit network order prevents EFI ABI struct padding problems.
+STATIC EFI_STATUS NetCloneClientSendFeedback(IN EFI_UDP4_PROTOCOL *Udp4,
+    IN UINT64 ExpectedSeq, IN UINT32 UsedPct, IN UINT32 Nacks)
+{
+  EFI_IPv4_ADDRESS ServerIp;
+  UINT8 Msg[NC_GOV_FEEDBACK_BYTES];
+  ZeroMem(&ServerIp, sizeof(ServerIp));
+  ServerIp.Addr[0] = 192;
+  ServerIp.Addr[1] = 168;
+  ServerIp.Addr[2] = 10;
+  ServerIp.Addr[3] = 1;
+  NetCloneStoreU32Be(Msg, NC_GOV_FEEDBACK_MAGIC);
+  NetCloneStoreU32Be(Msg + 4, NC_GOV_FEEDBACK_VERSION);
+  NetCloneStoreU64Be(Msg + 8, ExpectedSeq);
+  NetCloneStoreU32Be(Msg + 16, UsedPct);
+  NetCloneStoreU32Be(Msg + 20, Nacks);
+  return NetCloneUdp4SendBlockingFrom(
+      Udp4, (UINT16)NETCLONE_UDP_PORT, ServerIp,
+      (UINT16)NETCLONE_CTRL_PORT, Msg, sizeof(Msg));
 }
 
 STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL *BlockIo, IN EFI_UDP4_PROTOCOL *Udp4)
@@ -10583,6 +10609,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINT64 LastRealProgressUs;
   UINT64 LastRxDiagUs;
   UINT64 LastReadySentUs;
+  UINT64 LastFeedbackSentUs;
   UINT64 WorkerPollCalls;
   UINT64 WorkerPollErrors;
   EFI_STATUS WorkerLastPoll;
@@ -10642,6 +10669,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   LastRealProgressUs = 0;
   LastRxDiagUs = 0;
   LastReadySentUs = 0;
+  LastFeedbackSentUs = 0;
+  gNetCloneClientNackRequests = 0u;
   WorkerPollCalls = 0;
   WorkerPollErrors = 0;
   WorkerLastPoll = EFI_NOT_READY;
@@ -10900,6 +10929,29 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     {
       LastReadySentUs = NetCloneGetTimeUs();
       (VOID) NetCloneClientSendReady(Udp4);
+    }
+
+    // One small feedback frame per second (50 clients -> ~50 UDP/s).
+    // The sender follows the slowest live receiver rather than hardcoding
+    // a single timeout or presuming all disks can sustain the same rate.
+    if (RealStreamStarted &&
+        (LastFeedbackSentUs == 0 ||
+         NetCloneGetTimeUs() - LastFeedbackSentUs >= 1000000ull))
+    {
+      UINT64 TankBytes = (Tank.Capacity != 0) ? NetCloneTankUsedBytes(&Tank) : 0u;
+      UINT32 UsedPct = (Tank.Capacity != 0) ?
+          (UINT32)((TankBytes * 100ull) / Tank.Capacity) : 0u;
+      if (NetBuf != NULL && NetBuf->Size != 0)
+      {
+        UINT32 DiskBufPct = (UINT32)(((UINT64)DiskOffset * 100ull) / NetBuf->Size);
+        UsedPct = NcGovMax(UsedPct, DiskBufPct);
+      }
+      if (AsyncDisk.InFlight)
+        UsedPct = NcGovMax(UsedPct, 65u);
+      LastFeedbackSentUs = NetCloneGetTimeUs();
+      (VOID) NetCloneClientSendFeedback(
+          Udp4, ExpectedSeq, NcGovMin(UsedPct, 100u),
+          gNetCloneClientNackRequests);
     }
 
     // Deliver pending IP/MNP network callbacks at application TPL.
