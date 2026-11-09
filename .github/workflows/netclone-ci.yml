@@ -49,7 +49,10 @@ jobs:
           export WORKSPACE="$RUNNER_TEMP/edk2"
           export PACKAGES_PATH="$WORKSPACE"
           cd "$WORKSPACE"
+          # EDK II edksetup.sh references unset optional env variables.
+          set +u
           source edksetup.sh BaseTools
+          set -u
           build -a X64 -p NetClonePkg/NetClonePkg.dsc -b RELEASE -t GCC5 -n 2
           cp Build/NetClonePkg/RELEASE_GCC5/X64/NetCloneApp.efi "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
           file "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
