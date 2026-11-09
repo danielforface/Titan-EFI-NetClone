@@ -37,7 +37,7 @@ static void verify_slow_start_and_recovery(void) {
   before = G.DelayUs;
   for (i = 1; i <= 64u; i++)
     assert(NcGovReport(&G, i, 4600u, 100u, 5u, 0u));
-  assert(NcGovTune(&G, 5000u) < before); /* recent clear reports -> recovery */
+  assert(NcGovTune(&G, 6000u) < before); /* recent clear reports -> recovery */
 }
 static void verify_stale_and_invalid_feedback(void) {
   NcGovInit(&G, 0u, 1u, 4000u);
