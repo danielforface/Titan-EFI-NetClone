@@ -866,6 +866,14 @@ def main() -> int:
                 _wait_tail(client2_stats, "Choice (press 0-", timeout_s=45)
                 _send_keys(client2_sock, "1")
 
+            # Destructive target confirmation is intentionally separate from
+            # selecting the disk number; never bypass this in firmware.
+            _wait_tail(client1_stats, "Press uppercase W to authorize", timeout_s=45)
+            _send_keys(client1_sock, "W")
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Press uppercase W to authorize", timeout_s=45)
+                _send_keys(client2_sock, "W")
+
             # If UDP4 is missing, clients will error out immediately.
             for stats in [client1_stats, client2_stats] if args.clients == 2 else [client1_stats]:
                 if _tail_has(stats, "UDP4 init failed") or _tail_has(stats, "Hint: enable UEFI Network Stack"):
