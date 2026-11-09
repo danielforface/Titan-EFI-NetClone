@@ -471,59 +471,30 @@ STATIC VOID NetCloneServerDashboardRender(
   (VOID) Out->SetCursorPosition(Out, 0, 0);
 
   Print(L"NetClone Live Server Management Console\n");
-  Print(L"Uptime: %u ms\n", (UINT32)TickMs);
-  Print(L"IP: %u.%u.%u.%u  Mask: %u.%u.%u.%u\n",
-        (UINT32)ServerIp.Addr[0], (UINT32)ServerIp.Addr[1], (UINT32)ServerIp.Addr[2], (UINT32)ServerIp.Addr[3],
-        (UINT32)Mask.Addr[0], (UINT32)Mask.Addr[1], (UINT32)Mask.Addr[2], (UINT32)Mask.Addr[3]);
-  Print(L"DHCP pool: %u.%u.%u.%u - %u.%u.%u.%u  Leases: %u\n",
-        (UINT32)PoolStart.Addr[0], (UINT32)PoolStart.Addr[1], (UINT32)PoolStart.Addr[2], (UINT32)PoolStart.Addr[3],
-        (UINT32)PoolEnd.Addr[0], (UINT32)PoolEnd.Addr[1], (UINT32)PoolEnd.Addr[2], (UINT32)PoolEnd.Addr[3],
-        (UINT32)LeaseUsed);
-
-  Print(L"Services: DHCP67  Proxy4011  TFTP69  NACK9001  READY9002\n");
-  Print(L"Receivers ready: %u / %u required (N=configure, R=status)\n",
-        (UINT32)S->DashReadyActive, (UINT32)S->DashReadyRequired);
-  Print(L"DHCP: rx=%lu offerTx=%lu ackTx=%lu\n", S->DhcpRx, S->DhcpOfferTx, S->DhcpAckTx);
-  Print(L"Proxy: rx=%lu offerTx=%lu ackTx=%lu\n", S->ProxyRx, S->ProxyOfferTx, S->ProxyAckTx);
-  Print(L"TFTP: rrq=%lu active=%u started=%lu oackTx=%lu dataTx=%lu ackRx=%lu done=%lu err=%lu timeout=%lu\n",
-        S->TftpRrqRx,
-        (UINT32)ActiveTftp,
-        S->TftpSessionsStarted,
-        S->TftpOackTx,
-        S->TftpDataTx,
-        S->TftpAckRx,
-        S->TftpDone,
-        S->TftpErrors,
-        S->TftpTimeouts);
-
-  Print(L"Multicast: state=%s sends=%lu pkts=%lu bytes=%lu lastDelay=%u us lastBurst=%u lastStatus=%r\n",
+  // Compact, bounded-width status header; the previous verbose header
+  // wrapped into >25 rows on 80x25 OVMF consoles and displaced fleet rows.
+  Print(L"LAN: %u.%u.%u.%u/%u.%u.%u.%u   DHCP pool: %u-%u   leases=%u\n",
+        ServerIp.Addr[0], ServerIp.Addr[1], ServerIp.Addr[2], ServerIp.Addr[3],
+        Mask.Addr[0], Mask.Addr[1], Mask.Addr[2], Mask.Addr[3],
+        PoolStart.Addr[3], PoolEnd.Addr[3], (UINT32)LeaseUsed);
+  Print(L"Services: DHCP67 PXE4011 TFTP69 CTRL9001 READY9002\n");
+  Print(L"RECEIVERS ready=%u/%u required   TFTP active=%u\n",
+        (UINT32)S->DashReadyActive, (UINT32)S->DashReadyRequired, (UINT32)ActiveTftp);
+  Print(L"DHCP rx=%lu offer=%lu ack=%lu   PXE rx=%lu\n",
+        S->DhcpRx, S->DhcpOfferTx, S->DhcpAckTx, S->ProxyRx);
+  Print(L"TFTP rrq=%lu done=%lu errors=%lu timeout=%lu\n",
+        S->TftpRrqRx, S->TftpDone, S->TftpErrors, S->TftpTimeouts);
+  Print(L"STREAM %s  sent=%lu MiB  delay=%u us  burst=%u\n",
         S->McastSending ? L"SENDING" : L"IDLE",
-        S->McastSends,
-        S->McastPacketsSent,
-        S->McastBytesSent,
-        (UINT32)S->McastLastDelayUs,
-        (UINT32)S->McastLastBurst,
-        S->McastLastStatus);
-  Print(L"Flow: %u kbps; reports=%lu live=%u/%u worst=%u%% stale=%u backoffs=%u limiting=%u.%u.%u.%u\n",
-        S->FlowKbps, S->FlowFeedbackReports,
-        S->Governor.ReportingClients, S->Governor.ExpectedClients,
-        S->Governor.PeakBufferPct, S->Governor.StaleClients, S->Governor.Backoffs,
-        (UINT32)((S->Governor.LimitingClientKey >> 24) & 255u),
-        (UINT32)((S->Governor.LimitingClientKey >> 16) & 255u),
-        (UINT32)((S->Governor.LimitingClientKey >> 8) & 255u),
-        (UINT32)(S->Governor.LimitingClientKey & 255u));
-  Print(L"Suppressed duplicate NACKs: %lu\n", S->NackSuppressed);
-
-    Print(L"NACK: rx=%lu hit=%lu miss=%lu retxTx=%lu retxFail=%lu lastRetx=%r lastSeq=%lu from %u.%u.%u.%u\n",
-        S->NackRx,
-        S->NackCacheHit,
-        S->NackCacheMiss,
-      S->NackRetxTx,
-      S->NackRetxFail,
-      S->NackLastRetxStatus,
-        S->NackLastSeq,
-        (UINT32)S->NackLastClient.Addr[0], (UINT32)S->NackLastClient.Addr[1], (UINT32)S->NackLastClient.Addr[2], (UINT32)S->NackLastClient.Addr[3]);
-
+        S->McastBytesSent / (1024ull * 1024ull),
+        S->McastLastDelayUs, S->McastLastBurst);
+  Print(L"FLOW %u kb/s  feedback=%u/%u  worst RAM=%u%%  stale=%u\n",
+        S->FlowKbps, S->Governor.ReportingClients,
+        S->Governor.ExpectedClients, S->Governor.PeakBufferPct,
+        S->Governor.StaleClients);
+  Print(L"REPAIR rx=%lu hit=%lu miss=%lu retry=%lu drop=%lu\n",
+        S->NackRx, S->NackCacheHit, S->NackCacheMiss,
+        S->NackRetxTx, S->NackSuppressed);
   if (ImgPath != NULL)
   {
     Print(L"Image: %s\n", ImgPath);
@@ -607,7 +578,7 @@ STATIC VOID NetCloneServerDashboardRender(
     Print(L"Percent = receiver-confirmed disk writes, not sender bytes; FLUSHED* is NOT SHA-verified.\n");
   }
 
-  Print(L"\nKeys: N=Required receivers  R=Ready status  S/Enter=Send  C=Calibrate  D=Dashboard  Q=Quit\n");
+  Print(L"Keys: N=cohort  R=ready  S=send  C=calibrate  D=dashboard  Q=quit\n");
 }
 
 // Used for server-side dashboard timing.
