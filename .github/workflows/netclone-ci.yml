@@ -37,6 +37,8 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/governor_native.c -o /tmp/netclone-governor
           /tmp/netclone-governor
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/stream_contract_native.c -o /tmp/netclone-stream-contract
+          /tmp/netclone-stream-contract
       - name: Native per-client progress and 50/128 station dashboard math
         if: runner.os == 'Linux'
         run: |
