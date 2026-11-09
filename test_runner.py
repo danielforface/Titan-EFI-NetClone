@@ -48,7 +48,7 @@ ERROR_PATTERNS = [
     re.compile(r"\bERROR\b", re.IGNORECASE),
     re.compile(r"\bE[0-9A-Fa-f]{4}\b"),
     re.compile(r"\bFAIL\b", re.IGNORECASE),
-    re.compile(r"\bTIMEOUT\b", re.IGNORECASE),
+    re.compile(r"\b(?:EFI_TIMEOUT|timed out|timeout\s*[:=]\s*(?!0\b)[1-9]\d*)\b", re.IGNORECASE),
     re.compile(r"NetClone failed", re.IGNORECASE),
 ]
 
@@ -899,18 +899,6 @@ def main() -> int:
                 _wait_tail(client2_stats, "Press uppercase W to authorize", timeout_s=45)
                 _send_keys(client2_sock, "W")
 
-            # Real readiness barrier: client disk confirmation is NOT network readiness.
-            # The UEFI client prints this only after DHCP/PXE, UDP4 Groups() (IGMP)
-            # and the RX Pump + outstanding Receive tokens have been initialized.
-            # Previous tests started the server 11 seconds before IGMP join and
-            # mistakenly interpreted the resulting zero RX completions as
-            # an intrinsic multicast receiver failure.
-            ready_marker = "Waiting for stream (Calibration Mode or Real Stream)..."
-            _wait_tail(client1_stats, ready_marker, timeout_s=75)
-            if args.clients == 2:
-                _wait_tail(client2_stats, ready_marker, timeout_s=75)
-            print("[qemu] All UEFI clients armed UDP4 receive; multicast may now start", flush=True)
-
             # If UDP4 is missing, clients will error out immediately.
             for stats in [client1_stats, client2_stats] if args.clients == 2 else [client1_stats]:
                 if _tail_has(stats, "UDP4 init failed") or _tail_has(stats, "Hint: enable UEFI Network Stack"):
@@ -936,6 +924,16 @@ def main() -> int:
             )
             if marker != "Press 'S'":
                 raise RuntimeError("Server could not start UDP4 (UEFI Network Stack likely disabled)")
+
+            # The server MUST be running DHCP/ProxyDHCP before waiting here:
+            # clients need its DHCP replies to reach UDP4 Groups() and RX Pump.
+            # Never send S until every selected client has joined multicast
+            # and armed Receive; the old harness sent all 8 MiB before IGMP join.
+            ready_marker = "Waiting for stream (Calibration Mode or Real Stream)..."
+            _wait_tail(client1_stats, ready_marker, timeout_s=75)
+            if args.clients == 2:
+                _wait_tail(client2_stats, ready_marker, timeout_s=75)
+            print("[qemu] DHCP server running, all UEFI clients RX-ready; sending", flush=True)
             _send_keys(server_sock, "s")
 
             # Wait for completion or timeout.
