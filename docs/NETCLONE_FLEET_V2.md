@@ -1,0 +1,135 @@
+# NetClone 2.0 — Fleet deployment architecture and release contract
+
+> Engineering target: safe, operator-driven cloning to **50+ UEFI clients**.
+> This is a staged production contract. It does not claim 50-physical-host
+> certification or reboot-after-verified-restore today.
+
+## Target workflow
+
+**Server:** boot the NetClone EFI in SERVER role → select source image on an
+accessible filesystem → start the isolated LAN services automatically
+(DHCP/ProxyDHCP, PXE TFTP, discovery/catalog, READY, control/repair, multicast)
+→ review available receivers → select the intended cohort → authorize a
+transfer → monitor each station's bytes committed, buffer pressure, loss,
+recovery and final integrity attestations.
+
+**Client:** PXE boot the NetClone EFI → choose CLIENT/RESTORE → discover the
+server and browse its image catalog (name, exact byte count, disk sector size,
+disk layout, cryptographic hash, image version) → choose target physical disk
+by model/identity/capacity → show destructive warning → receive only the
+selected session → write/flush → verify the resulting disk image → report
+completion to the server → **automatically restart only after verified
+SUCCESS**, never on timeout, crash or unverified EOF.
+
+For a 50+ station fleet, the server must not be able to mistake receiving the
+last UDP packet for a successful fleet deployment. Each selected station has
+an independent outcome; a missing/stale station remains INCOMPLETE.
+
+## Actual repository status
+
+| Capability | State | Evidence / qualifier |
+|---|---|---|
+| Native UEFI PXE DHCP/TFTP and multicast server | Implemented | NetCloneApp.c |
+| UEFI 2-client byte-exact restore | Certified for 8 MiB | GitHub Actions #81 |
+| Receiver readiness control (NCRD/UDP9002) | Implemented | READY cohort gate |
+| Receiver-adaptive pacing and NCFB/UDP9001 | Implemented; CI qualification in progress | NetCloneGovernor.h + firmware |
+| Per-receiver duplicate NACK suppression | Implemented; CI qualification in progress | 250 ms server cooldown |
+| Receiver selective NACK / reorder grace | Implemented; CI qualification in progress | 10 ms grace; 200 ms burst cooldown |
+| 128 receiver slots, 64 TFTP session slots | Implemented; physical scalability unproven | Static server resources; firmware limits vary |
+| 64 / 128 receiver synthetic loss fanout | Automated test | tests/test_fanout.py |
+| 128 receiver native C governor correctness | Automated test | tests/governor_native.c |
+| Client-selectable server image catalog | **NOT IMPLEMENTED** | Requires versioned discover/catalog handshake |
+| Session ID, replay protection and authentication | **NOT IMPLEMENTED** | Current control relies on subnet/cohort IP checks |
+| End-to-end image digest + commit ACK | **NOT IMPLEMENTED** | GitHub's external SHA-256 comparison is not an on-device certificate |
+| Resume after loss of power/disconnect | **NOT IMPLEMENTED** | Requires durable sparse progress ledger and identity |
+| Auto reboot after verified image | **DISABLED** | MUST NOT reboot on EOF alone |
+| 50+ physical NIC/disk hardware certification | **NOT DONE** | Requires isolated LAN and disposable target disks |
+
+## Current v1.1 control plane (not a final v2 wire protocol)
+
+- Multicast data: UDP 9000; each packet = big-endian u64 sequence,
+  big-endian u32 payload bytes, then a maximum 1460-byte payload.
+- Receiver registration: UDP 9002, `NCRD` + BE u32 version=1 (8 bytes);
+  15 s freshness; explicit cohort quorum before send.
+- NACK repair: UDP 9001, `NCNK` + X64 ABI padding + BE u64 sequence
+  (16 bytes); unicast retransmit to the requesting client on UDP 9000.
+- Receiver pressure report: UDP 9001, `NCFB` + BE u32 version=1 +
+  BE u64 next-in-order sequence + BE u32 RAM pressure percentage +
+  BE u32 cumulative NACK attempts (24 bytes).
+- Recipient cohort is frozen at send authorization; replies from unknown
+  addresses are ignored. IP matching is **not authentication**.
+- Bounded table: 128 clients. Multicast pacing begins at a conservative
+  setting. Feedback controls AIMD-like rate changes based on the worst
+  live receiver, with no acceleration without the full cohort reporting.
+- Receiver NACK generation tolerates brief reordering and requests only
+  missing sequence numbers in its bounded reorder window.
+- The legacy EFI application sends and interprets EOF as end of stream.
+  The code must not claim physical success until disk flush and manifest
+  verification are successful.
+
+The implementation borrows the **limiting-receiver principle** from
+IETF RFC 4654, but does **not** claim RFC 4654 compatibility or transport
+fairness. `NetCloneGovernor.h` is a simpler application-specific governor.
+NACK aggregation and duplicate suppression are aligned with scalability
+concerns documented in IETF RFC 3208, without implementing PGM.
+
+## Required v2 protocol
+
+**Versioned session:** generate an unpredictable session nonce and stable
+image fingerprint. Every START, DATA, NACK, FEEDBACK, FIN, RECEIVER_DONE
+and ABORT must be scoped to the same session. Reject stale/out-of-session
+packets. Authenticate or bind peers securely before permitting destructive
+work or accepting completion claims.
+
+**Image manifest:** image ID, raw/sparse encoding, exact expanded byte
+length, block size, sha256 over expanded target bytes, per-file/part hash,
+firmware protocol revision and disk layout requirements. Catalog entries
+must be immutable once a transfer is authorized. The client confirms the
+manifest *before* choosing its target disk.
+
+**Flow control:** preserve per-receiver progress, pressure, disk flush rate,
+last heartbeat, loss and duplicate repair counts. A limiting receiver caps
+the single multicast rate. A straggler that cannot sustainably keep up may
+move to a *separate repair cohort*, but must not be marked completed without
+its own image verification. Prefer adaptive windows and aggregated SACK/NAK
+ranges over one UDP datagram per lost sequence. Rate-limit all repairs and
+bound retransmission cache residency; missing data beyond cache is an
+explicit recoverable error, not silent corruption.
+
+**Durable completion:** after receiving the expected bytes, finish
+outstanding BlockIo2 requests, check `FlushBlocks`/NVMe flush status, and
+compute SHA-256 from the **physical target disk** (or a formally equivalent,
+validated write/read-back mechanism). The client sends a session-bound
+completion ACK with image hash, disk identity and bytes committed. Only after
+the server acknowledges this verified completion may the client invoke
+UEFI `ResetSystem(EfiResetCold, ...)`. On failure, remain in an
+error/diagnostic state; NEVER silently reboot or report SUCCESS.
+
+**Network bring-up:** avoid DHCP conflicts. The integrated DHCP/PXE stack
+is intended for a dedicated isolated LAN/VLAN, not an ordinary corporate
+subnet with existing DHCP. Provide role configuration in firmware so the
+server enters its services automatically and PXE clients boot the restore
+menu. Support switch IGMP snooping, link speed diversity and large groups.
+
+## Certification gates
+
+1. **Fast per-commit:** native C governor tests, 64/128 simulated clients,
+   Python protocol, NACK duplicate/timeouts and hostile/malformed inputs.
+2. **UEFI CI:** build real X64 EFI on pinned EDK II, boot OVMF server and
+   two receivers, prove explicit cohort refusal and exact source/destination
+   SHA-256 for both 8 MiB disks.
+3. **Fault injection:** drop/reorder/duplicate 1–20% of packets, lose last
+   EOF, delayed feedback, missing receiver, NIC reset, cache eviction,
+   slow physical disk and partial flush; require recovery or fail-closed.
+4. **Fleet simulation:** 64/128 protocol clients with heterogeneous receive
+   rates, independent loss and disk delays; measure packet amplification,
+   fairness, peak memory, worst-client rate, repair bytes and completion.
+5. **Full workflow:** real PXE boot, image catalog choice, disk identity
+   preflight, byte-accurate target read-back, per-station commit ACK and
+   reboot only upon verified acceptance.
+6. **Hardware:** isolated gigabit switch/VLAN, 50+ disposable-target
+   machines and at least two distinct NIC + storage families; include
+   port link flaps and power loss. Capture objective measurements.
+
+**Release policy:** retain the existing Draft PR; do not merge to main or
+advertise 50-station production readiness while any required gate is open.
