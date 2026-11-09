@@ -174,6 +174,8 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_READY_MAGIC 0x4E435244u // NCRD
 #define NETCLONE_READY_VERSION 1u
 #define NETCLONE_READY_TTL_MS 15000u
+#define NETCLONE_MAX_CLIENTS 128u
+#define NETCLONE_MAX_CONCURRENT_TFTP 64u
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -342,7 +344,7 @@ typedef struct
   UINT64 NackLastSeq;
   EFI_IPv4_ADDRESS NackLastClient;
 
-  NETCLONE_SERVER_CLIENT Clients[8];
+  NETCLONE_SERVER_CLIENT Clients[NETCLONE_MAX_CLIENTS];
 } NETCLONE_SERVER_STATS;
 
 STATIC NETCLONE_SERVER_STATS *gServerStats = NULL;
@@ -6161,15 +6163,17 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   NETCLONE_UDP_RX_SOCKET Proxy;
   NETCLONE_UDP_RX_SOCKET TftpListen;
   NETCLONE_UDP_RX_SOCKET ReadyListen;
-  NETCLONE_READY_CLIENT ReadyClients[32];
+  STATIC NETCLONE_READY_CLIENT ReadyClients[NETCLONE_MAX_CLIENTS];
   UINTN RequiredReadyClients;
   BOOLEAN SelectingReadyCount;
-  NETCLONE_DHCP_LEASE Leases[32];
-  NETCLONE_TFTP_SESSION Sessions[16];
+  UINTN ReadyCountEntry;
+  BOOLEAN ReadyCountHasDigits;
+  STATIC NETCLONE_DHCP_LEASE Leases[NETCLONE_MAX_CLIENTS];
+  STATIC NETCLONE_TFTP_SESSION Sessions[NETCLONE_MAX_CONCURRENT_TFTP];
 
   UINTN i;
   UINT32 TickMs;
-  NETCLONE_SERVER_STATS Stats;
+  STATIC NETCLONE_SERVER_STATS Stats;
   BOOLEAN Quiet;
   // Final sender pacing settings.
   // Defaults are conservative; auto-negotiation will override when clients report.
@@ -6192,6 +6196,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   ZeroMem(ReadyClients, sizeof(ReadyClients));
   RequiredReadyClients = 1;
   SelectingReadyCount = FALSE;
+  ReadyCountEntry = 0;
+  ReadyCountHasDigits = FALSE;
   ZeroMem(Leases, sizeof(Leases));
   ZeroMem(Sessions, sizeof(Sessions));
 
@@ -6353,7 +6359,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
         Mask.Addr[0], Mask.Addr[1], Mask.Addr[2], Mask.Addr[3],
         PoolStart.Addr[0], PoolStart.Addr[1], PoolStart.Addr[2], PoolStart.Addr[3],
         PoolEnd.Addr[0], PoolEnd.Addr[1], PoolEnd.Addr[2], PoolEnd.Addr[3]);
-  Print(L"Press 'S' to send after READY quorum. N=set expected clients (1-9), R=ready status, C=calibrate, D=dashboard, Q=quit.\n");
+  Print(L"Press 'S' to send after READY quorum. N=set expected clients (1-128), R=status, C=calibrate, D=dashboard, Q=quit.\n");
   if (ImgPath != NULL)
   {
     Print(L"Selected image to send: %s\n", ImgPath);
@@ -6458,22 +6464,41 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     {
       if (SelectingReadyCount)
       {
-        SelectingReadyCount = FALSE;
-        if (K.UnicodeChar >= L'1' && K.UnicodeChar <= L'9')
+        if (K.UnicodeChar >= L'0' && K.UnicodeChar <= L'9')
         {
-          RequiredReadyClients = (UINTN)(K.UnicodeChar - L'0');
-          Print(L"REQUIRED_READY=%u\n", (UINT32)RequiredReadyClients);
+          ReadyCountHasDigits = TRUE;
+          ReadyCountEntry = ReadyCountEntry * 10u + (UINTN)(K.UnicodeChar - L'0');
+          if (ReadyCountEntry > NETCLONE_MAX_CLIENTS)
+          {
+            SelectingReadyCount = FALSE;
+            Print(L"READY count exceeds %u; unchanged.\n", (UINT32)NETCLONE_MAX_CLIENTS);
+          }
         }
-        else
+        else if (K.UnicodeChar == L'\r' || K.UnicodeChar == L'\n')
         {
-          Print(L"READY count unchanged (1-9 only).\n");
+          SelectingReadyCount = FALSE;
+          if (ReadyCountHasDigits && ReadyCountEntry >= 1u &&
+              ReadyCountEntry <= NETCLONE_MAX_CLIENTS)
+          {
+            RequiredReadyClients = ReadyCountEntry;
+            Print(L"REQUIRED_READY=%u\n", (UINT32)RequiredReadyClients);
+          }
+          else
+            Print(L"READY count unchanged; enter 1..%u.\n", (UINT32)NETCLONE_MAX_CLIENTS);
+        }
+        else if (K.ScanCode == SCAN_ESC)
+        {
+          SelectingReadyCount = FALSE;
+          Print(L"READY count edit cancelled.\n");
         }
         continue;
       }
       if (K.UnicodeChar == L'n' || K.UnicodeChar == L'N')
       {
         SelectingReadyCount = TRUE;
-        Print(L"Required ready client count (1-9): ");
+        ReadyCountEntry = 0;
+        ReadyCountHasDigits = FALSE;
+        Print(L"Required ready client count (1-%u), then Enter: ", (UINT32)NETCLONE_MAX_CLIENTS);
         continue;
       }
       if (K.UnicodeChar == L'r' || K.UnicodeChar == L'R')
