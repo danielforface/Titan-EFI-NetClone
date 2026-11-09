@@ -929,8 +929,8 @@ def main() -> int:
             # are already READY, a quorum of nine can never be satisfied by the
             # two provisioned VMs. S MUST refuse to transmit.
             _send_keys(server_sock, "n")
-            _wait_tail(server_stats, "Required ready client count (1-9):", timeout_s=15)
-            _send_keys(server_sock, "9")
+            _wait_tail(server_stats, "Required ready client count (1-128), then Enter:", timeout_s=15)
+            _send_keys(server_sock, "9\r")
             _wait_tail(server_stats, "REQUIRED_READY=9", timeout_s=15)
             _send_keys(server_sock, "s")
             _wait_tail(server_stats, "WAITING_FOR_READY active=", timeout_s=15)
@@ -939,8 +939,8 @@ def main() -> int:
             # PXE/DHCP are active; now configure actual receiver quorum and
             # await both RX pumps and registered READY heartbeats.
             _send_keys(server_sock, "n")
-            _wait_tail(server_stats, "Required ready client count (1-9):", timeout_s=15)
-            _send_keys(server_sock, str(args.clients))
+            _wait_tail(server_stats, "Required ready client count (1-128), then Enter:", timeout_s=15)
+            _send_keys(server_sock, str(args.clients) + "\r")
             _wait_tail(server_stats, f"REQUIRED_READY={args.clients}", timeout_s=15)
 
             ready_marker = "Waiting for stream (Calibration Mode or Real Stream)..."
