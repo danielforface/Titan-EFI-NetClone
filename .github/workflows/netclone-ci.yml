@@ -1,0 +1,61 @@
+name: NetClone CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-transport:
+    name: Transport protocol tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python syntax validation
+        run: python -m compileall -q server tests setup_env.py test_runner.py
+      - name: Deterministic transport and safety tests
+        run: python -m unittest discover -s tests -v
+
+  uefi-edk2-build:
+    name: EDK II X64 RELEASE GCC5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install EDK II toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git python3 python3-setuptools uuid-dev nasm acpica-tools
+      - name: Checkout pinned EDK II
+        run: |
+          git clone --depth 1 --branch edk2-stable202505 https://github.com/tianocore/edk2.git "$RUNNER_TEMP/edk2"
+          git -C "$RUNNER_TEMP/edk2" submodule update --init --recursive --depth 1
+      - name: Build EDK II BaseTools and NetCloneApp.efi
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C "$RUNNER_TEMP/edk2/BaseTools" -j 2
+          cp -a NetClonePkg "$RUNNER_TEMP/edk2/NetClonePkg"
+          export WORKSPACE="$RUNNER_TEMP/edk2"
+          export PACKAGES_PATH="$WORKSPACE"
+          cd "$WORKSPACE"
+          source edksetup.sh BaseTools
+          build -a X64 -p NetClonePkg/NetClonePkg.dsc -b RELEASE -t GCC5 -n 2
+          cp Build/NetClonePkg/RELEASE_GCC5/X64/NetCloneApp.efi "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
+          file "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: NetCloneApp-CI.efi
+          if-no-files-found: error
+          retention-days: 14
