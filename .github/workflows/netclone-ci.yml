@@ -2,6 +2,7 @@ name: NetClone CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -93,13 +94,21 @@ jobs:
           python setup_env.py --source-mb 8 --dest-mb 8
       - name: Two-client multicast restore and source/destination SHA-256 comparison
         run: python test_runner.py --no-build --clients 2 --timeout 180
-      - name: Upload diagnostic logs even when QEMU fails
+      - name: Upload QEMU report and text logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: NetClone-QEMU-Diagnostics
           path: |
             virtual_lab/report.json
-            virtual_lab/logs/
+            virtual_lab/logs/*.txt
           if-no-files-found: ignore
           retention-days: 14
+      - name: Upload full Ethernet packet captures on QEMU failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetClone-Failed-Network-PCAPs
+          path: virtual_lab/logs/*.pcap
+          if-no-files-found: ignore
+          retention-days: 7
