@@ -3388,6 +3388,9 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
   if (Stats != NULL)
   {
+    NcGovInit(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull),
+              NcGovMax((UINT32)Stats->DashReadyRequired, 1u), (UINT32)EffDelayUs);
+    Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
     Stats->McastSends++;
     Stats->McastSending = TRUE;
     MarkedSending = TRUE;
@@ -3497,6 +3500,16 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             EffDelayUs = BaseDelayUs;
           }
 
+          // Receiver-limited pacing: no acceleration without all cohort reports.
+          if (Stats->Governor.ExpectedClients != 0u)
+          {
+            UINT32 GovernorDelayUs = NcGovTune(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull));
+            if (Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
+              EffDelayUs = (UINTN)GovernorDelayUs;
+            else if (GovernorDelayUs > (UINT32)EffDelayUs)
+              EffDelayUs = (UINTN)GovernorDelayUs;
+          }
+          Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
           Stats->McastLastDelayUs = (UINT32)EffDelayUs;
           Stats->McastLastBurst = (UINT32)EffBurst;
         }
@@ -3641,6 +3654,16 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
               EffDelayUs = BaseDelayUs;
             }
 
+            // Receiver-limited pacing: no acceleration without all cohort reports.
+            if (Stats->Governor.ExpectedClients != 0u)
+            {
+              UINT32 GovernorDelayUs = NcGovTune(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull));
+              if (Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
+                EffDelayUs = (UINTN)GovernorDelayUs;
+              else if (GovernorDelayUs > (UINT32)EffDelayUs)
+                EffDelayUs = (UINTN)GovernorDelayUs;
+            }
+            Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
             Stats->McastLastDelayUs = (UINT32)EffDelayUs;
             Stats->McastLastBurst = (UINT32)EffBurst;
           }
@@ -3765,6 +3788,16 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
                 EffDelayUs = BaseDelayUs;
               }
 
+              // Receiver-limited pacing: no acceleration without all cohort reports.
+              if (Stats->Governor.ExpectedClients != 0u)
+              {
+                UINT32 GovernorDelayUs = NcGovTune(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull));
+                if (Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
+                  EffDelayUs = (UINTN)GovernorDelayUs;
+                else if (GovernorDelayUs > (UINT32)EffDelayUs)
+                  EffDelayUs = (UINTN)GovernorDelayUs;
+              }
+              Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
               Stats->McastLastDelayUs = (UINT32)EffDelayUs;
               Stats->McastLastBurst = (UINT32)EffBurst;
             }
@@ -6631,6 +6664,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
             else
             {
               ZeroMem(ReadyClients, sizeof(ReadyClients));
+              if (gServerStats != NULL) gServerStats->DashReadyRequired = RequiredReadyClients;
               Print(L"READY_QUORUM_OK=%u; calibrated multicast authorized\n", (UINT32)ActiveReady);
             }
           }
@@ -6698,6 +6732,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           continue;
         }
         ZeroMem(ReadyClients, sizeof(ReadyClients));
+        if (gServerStats != NULL) gServerStats->DashReadyRequired = RequiredReadyClients;
         Print(L"READY_QUORUM_OK=%u; multicast authorized\n", (UINT32)ActiveReady);
         EFI_HANDLE UdpChild;
         EFI_UDP4_PROTOCOL *Udp4;
