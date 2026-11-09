@@ -998,6 +998,7 @@ STATIC VOID NetCloneServerServeNacks(
   UINT8 MsgBuf[64];
   UINTN CopyLen;
   UINT32 Frag;
+  UINTN Processed;
   STATIC UINT32 LastDbgSummaryTickMs = 0;
   STATIC UINT32 LastDbgRetxTickMs = 0;
   STATIC UINT64 LastDbgNackRx = 0;
@@ -1016,15 +1017,22 @@ STATIC VOID NetCloneServerServeNacks(
 
   (VOID) CtrlSock->Udp4->Poll(CtrlSock->Udp4);
 
-  while (CtrlSock->RxDone)
+  // Strict per-call RX budget: under real packet loss, servicing unlimited
+  // NACKs starves the forward multicast and makes the loss worse.
+  for (Processed = 0; Processed < 16u && CtrlSock->RxDone; Processed++)
   {
+    EFI_IPv4_ADDRESS ClientIp;
     CtrlSock->RxDone = FALSE;
     Rx = CtrlSock->RxToken.Packet.RxData;
     CopyLen = 0;
+    ZeroMem(&ClientIp, sizeof(ClientIp));
     ZeroMem(MsgBuf, sizeof(MsgBuf));
 
     if (Rx != NULL)
     {
+      // Keep source address BEFORE signalling RecycleSignal: the UDP4
+      // implementation owns Rx and may immediately overwrite/reuse it.
+      ClientIp = Rx->UdpSession.SourceAddress;
       for (Frag = 0; Frag < Rx->FragmentCount && CopyLen < sizeof(MsgBuf); Frag++)
       {
         UINT32 ThisLen = Rx->FragmentTable[Frag].FragmentLength;
@@ -1057,7 +1065,6 @@ STATIC VOID NetCloneServerServeNacks(
           UINT64 Want = SwapBytes64(M->SeqBe);
           UINTN Mask = (UINTN)Cache->Slots - 1u;
           UINTN Slot = (UINTN)Want & Mask;
-          EFI_IPv4_ADDRESS ClientIp = Rx->UdpSession.SourceAddress;
           BOOLEAN AllowPrint;
           UINT32 NowMs;
 
@@ -1100,51 +1107,12 @@ STATIC VOID NetCloneServerServeNacks(
             {
               RetxOk = TRUE;
             }
-            else
-            {
-              // If unicast repair fails, fall back to multicast repair (safe: clients ignore duplicates).
-              RetxStatus = NetCloneUdp4SendBlockingFrom(
-                  RetxUdp4,
-                  (UINT16)NETCLONE_CTRL_PORT,
-                  mMulticastIp,
-                  (UINT16)NETCLONE_UDP_PORT,
-                  Cache->Packets + (Slot * (UINTN)NETCLONE_PACKET_MAX),
-                  Cache->Lens[Slot]);
-              if (!EFI_ERROR(RetxStatus))
-              {
-                RetxOk = TRUE;
-              }
-            }
-
-            // Last-ditch fallback: try the TX socket too (some stacks have weird per-socket constraints).
-            if (!RetxOk && (TxUdp4 != NULL) && (TxUdp4 != RetxUdp4))
-            {
-              RetxStatus = NetCloneUdp4SendBlockingFrom(
-                  TxUdp4,
-                  (UINT16)NETCLONE_UDP_PORT,
-                  ClientIp,
-                  (UINT16)NETCLONE_UDP_PORT,
-                  Cache->Packets + (Slot * (UINTN)NETCLONE_PACKET_MAX),
-                  Cache->Lens[Slot]);
-              if (!EFI_ERROR(RetxStatus))
-              {
-                RetxOk = TRUE;
-              }
-              else
-              {
-                RetxStatus = NetCloneUdp4SendBlockingFrom(
-                    TxUdp4,
-                    (UINT16)NETCLONE_UDP_PORT,
-                    mMulticastIp,
-                    (UINT16)NETCLONE_UDP_PORT,
-                    Cache->Packets + (Slot * (UINTN)NETCLONE_PACKET_MAX),
-                    Cache->Lens[Slot]);
-                if (!EFI_ERROR(RetxStatus))
-                {
-                  RetxOk = TRUE;
-                }
-              }
-            }
+            // Never multicast a per-client NACK repair: replaying all
+            // missing packets to the whole LAN multiplies congestion and
+            // can starve the original stream. A unicast failure is counted
+            // and the receiver may safely retry after pacing backs off.
+            if (EFI_ERROR(RetxStatus))
+              RetxOk = FALSE;
 
             if (Stats != NULL)
             {
