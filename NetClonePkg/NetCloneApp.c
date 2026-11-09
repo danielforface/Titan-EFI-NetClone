@@ -2226,10 +2226,7 @@ typedef struct
   volatile BOOLEAN GapHint;
   volatile UINT64 HighestSeqSeen;
 
-  // Observable transport truth for diagnosing firmware/driver differences.
-  volatile UINT64 PollCalls;
-  volatile UINT64 PollErrors;
-  volatile EFI_STATUS LastPollStatus;
+  // Receive-path telemetry. Poll() is performed only from application TPL.
   volatile UINT64 CompletedTokens;
   volatile UINT64 ValidDatagrams;
   volatile UINT64 ReceiveRearmErrors;
@@ -2464,14 +2461,9 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
     return;
   }
 
-  // Priority rule: keep the NIC drained.
-  {
-    EFI_STATUS PollStatus = P->Udp4->Poll(P->Udp4);
-    P->PollCalls++;
-    P->LastPollStatus = PollStatus;
-    if (EFI_ERROR(PollStatus) && PollStatus != EFI_NOT_READY)
-      P->PollErrors++;
-  }
+  // IMPORTANT: no Udp4->Poll() here. This notification is already
+  // dispatched at TPL_CALLBACK; polling MNP from a higher TPL violates
+  // CoreRaiseTpl(TPL_CALLBACK). The application worker polls at TPL_APPLICATION.
 
   // RxRing element type is local in NetCloneRun; treat as opaque and only access common layout.
   // We rely on the exact layout used by NetCloneRun's NETCLONE_RX_SLOT.
@@ -2670,9 +2662,10 @@ STATIC EFI_STATUS NetCloneInitPump(
   Tank->Tail = 0;
   Tank->CriticalOverflow = 0;
 
-  // Timer-driven Pump at high priority.
+  // Defer RX-token processing at TPL_CALLBACK. Receive() uses firmware
+  // RaiseTPL(TPL_CALLBACK), so it must never be called at TPL_NOTIFY.
   TimerEvent = NULL;
-  Status = gBS->CreateEvent(EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_NOTIFY, NetClonePumpTimerHandler, (VOID *)OutCtx, &TimerEvent);
+  Status = gBS->CreateEvent(EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetClonePumpTimerHandler, (VOID *)OutCtx, &TimerEvent);
   if (EFI_ERROR(Status))
   {
     (VOID) gBS->FreePages(Base, Pages);
@@ -2690,8 +2683,8 @@ STATIC EFI_STATUS NetCloneInitPump(
 
   // Now that context is ready, re-bind the event notify context.
   // (CreateEvent stores the NotifyContext pointer; we pass OutCtx address which is stable).
-  // Start Pump: 100us periodic.
-  Status = gBS->SetTimer(TimerEvent, TimerPeriodic, 1000ull);
+  // One millisecond: avoids a high-frequency event storm on OVMF.
+  Status = gBS->SetTimer(TimerEvent, TimerPeriodic, 10000ull);
   if (EFI_ERROR(Status))
   {
     gBS->CloseEvent(TimerEvent);
@@ -10632,8 +10625,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     if (!RealStreamStarted && NetCloneGetTimeUs() - LastRxDiagUs >= 10000000ull)
     {
       LastRxDiagUs = NetCloneGetTimeUs();
-      Print(L"RX_DIAG polls=%lu pollErr=%lu lastPoll=%r workerPolls=%lu workerErr=%lu workerLast=%r completed=%lu framed=%lu worker=%lu overflow=%lu\n",
-            Pump.PollCalls, Pump.PollErrors, (EFI_STATUS)Pump.LastPollStatus,
+      Print(L"RX_DIAG workerPolls=%lu workerErr=%lu workerLast=%r completed=%lu framed=%lu worker=%lu overflow=%lu\n",
             WorkerPollCalls, WorkerPollErrors, WorkerLastPoll,
             Pump.CompletedTokens, Pump.ValidDatagrams, RxPacketCount, Tank.CriticalOverflow);
     }
