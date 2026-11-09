@@ -925,9 +925,19 @@ def main() -> int:
             if marker != "Press 'S'":
                 raise RuntimeError("Server could not start UDP4 (UEFI Network Stack likely disabled)")
 
-            # PXE/DHCP are active now; configure the receiver quorum without
-            # blocking server networking, then await both RX pumps and registered
-            # READY heartbeats before granting a destructive multicast send.
+            # Negative safety proof on real UEFI firmware: even if both clients
+            # are already READY, a quorum of nine can never be satisfied by the
+            # two provisioned VMs. S MUST refuse to transmit.
+            _send_keys(server_sock, "n")
+            _wait_tail(server_stats, "Required ready client count (1-9):", timeout_s=15)
+            _send_keys(server_sock, "9")
+            _wait_tail(server_stats, "REQUIRED_READY=9", timeout_s=15)
+            _send_keys(server_sock, "s")
+            _wait_tail(server_stats, "WAITING_FOR_READY active=", timeout_s=15)
+            print("[qemu] PASS: firmware refused multicast below READY quorum", flush=True)
+
+            # PXE/DHCP are active; now configure actual receiver quorum and
+            # await both RX pumps and registered READY heartbeats.
             _send_keys(server_sock, "n")
             _wait_tail(server_stats, "Required ready client count (1-9):", timeout_s=15)
             _send_keys(server_sock, str(args.clients))
