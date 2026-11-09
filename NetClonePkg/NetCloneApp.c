@@ -5128,6 +5128,29 @@ STATIC UINT8 NetCloneDhcpGetMsgType(IN CONST UINT8 *Options, IN UINTN OptionsLen
   return 0;
 }
 
+// Only Ethernet BOOTREQUEST/DISCOVER or REQUEST packets are eligible for
+// DHCP/ProxyDHCP replies. Never respond to our own OFFER/ACK BOOTREPLY packets:
+// in OVMF multicast labs that caused a 1,000-packet/s amplification loop and
+// crowded out the actual disk multicast traffic.
+STATIC BOOLEAN NetCloneDhcpIsBootRequest(IN CONST NETCLONE_DHCP_HDR *Req, IN UINTN PacketLen)
+{
+  UINTN OptionOffset;
+  UINT8 Type;
+
+  if (Req == NULL || PacketLen < sizeof(NETCLONE_DHCP_HDR) ||
+      Req->Op != 1 || Req->Htype != 1 || Req->Hlen != 6)
+  {
+    return FALSE;
+  }
+  OptionOffset = (UINTN)((CONST UINT8 *)Req->Options - (CONST UINT8 *)Req);
+  if (PacketLen <= OptionOffset)
+  {
+    return FALSE;
+  }
+  Type = NetCloneDhcpGetMsgType(Req->Options, PacketLen - OptionOffset);
+  return (BOOLEAN)(Type == 1 || Type == 3);
+}
+
 STATIC UINTN NetCloneDhcpAppendOption(IN OUT UINT8 *Opt, IN UINTN Cap, IN UINTN Off, IN UINT8 Code, IN CONST VOID *Data, IN UINT8 Len)
 {
   if ((Opt == NULL) || (Off + 2u + (UINTN)Len > Cap))
@@ -6524,14 +6547,19 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
       EFI_UDP4_RECEIVE_DATA *Rx = Dhcp.RxToken.Packet.RxData;
       Dhcp.RxDone = FALSE;
 
-      if ((Rx != NULL) && (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
+      if ((Rx != NULL) && (Rx->FragmentCount == 1) &&
+        (Rx->FragmentTable[0].FragmentBuffer != NULL) &&
+        (Rx->FragmentTable[0].FragmentLength >= Rx->DataLength) &&
+        (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
       {
         UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
         UINTN Len = Rx->DataLength;
         NETCLONE_DHCP_HDR *Req = (NETCLONE_DHCP_HDR *)Buf;
         UINT32 Magic = SwapBytes32(Req->Magic);
 
-        if (Magic == NETCLONE_DHCP_MAGIC_COOKIE)
+        if ((Magic == NETCLONE_DHCP_MAGIC_COOKIE) &&
+            NetCloneDhcpIsBootRequest(Req, Len) &&
+            (CompareMem(&Rx->UdpSession.SourceAddress, &ServerIp, sizeof(ServerIp)) != 0))
         {
           UINT8 MsgType;
           UINTN OptOff;
@@ -6700,14 +6728,19 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
       EFI_UDP4_RECEIVE_DATA *Rx = Proxy.RxToken.Packet.RxData;
       Proxy.RxDone = FALSE;
 
-      if ((Rx != NULL) && (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
+      if ((Rx != NULL) && (Rx->FragmentCount == 1) &&
+        (Rx->FragmentTable[0].FragmentBuffer != NULL) &&
+        (Rx->FragmentTable[0].FragmentLength >= Rx->DataLength) &&
+        (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
       {
         UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
         UINTN Len = Rx->DataLength;
         NETCLONE_DHCP_HDR *Req = (NETCLONE_DHCP_HDR *)Buf;
         UINT32 Magic = SwapBytes32(Req->Magic);
 
-        if (Magic == NETCLONE_DHCP_MAGIC_COOKIE)
+        if ((Magic == NETCLONE_DHCP_MAGIC_COOKIE) &&
+            NetCloneDhcpIsBootRequest(Req, Len) &&
+            (CompareMem(&Rx->UdpSession.SourceAddress, &ServerIp, sizeof(ServerIp)) != 0))
         {
           UINT8 MsgType;
           UINTN OptOff;
