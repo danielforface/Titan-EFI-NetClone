@@ -6583,6 +6583,22 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
 
           if (StartReal && ImgPath != NULL)
           {
+            UINTN ActiveReady = NetCloneReadyActiveCount(
+                ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
+            if (ActiveReady < RequiredReadyClients)
+            {
+              Print(L"WAITING_FOR_READY active=%u required=%u; calibration cannot start real disk multicast\n",
+                    (UINT32)ActiveReady, (UINT32)RequiredReadyClients);
+              StartReal = FALSE;
+            }
+            else
+            {
+              ZeroMem(ReadyClients, sizeof(ReadyClients));
+              Print(L"READY_QUORUM_OK=%u; calibrated multicast authorized\n", (UINT32)ActiveReady);
+            }
+          }
+          if (StartReal && ImgPath != NULL)
+          {
             // Flush any calibration-era control traffic by reopening the control socket.
             // This avoids spending the first seconds of the real stream servicing old calibration NACKs.
             NetCloneCtrlSockCloseOnController(Controller, &CtrlSock);
@@ -7300,7 +7316,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     TickMs++;
   }
 
-  // Cleanup.
+  // Cleanup: release the persistent READY/9002 service binding child.
+  NetCloneCtrlSockCloseOnController(Controller, (NETCLONE_CTRL_SOCKET *)&ReadyListen);
   for (i = 0; i < (sizeof(Sessions) / sizeof(Sessions[0])); i++)
   {
     if (Sessions[i].Active)
