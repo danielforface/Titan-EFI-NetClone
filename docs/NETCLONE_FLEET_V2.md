@@ -336,3 +336,15 @@ requires direct firmware logs showing a v2 ZERO packet actually processed
 by the server and each receiver, an exact announced length, and independent
 Python disk SHA256 equality. Reports/logs retained separately. This remains
 a small emulated test, not proof of 500GB physical disk throughput.
+
+## Adaptive multicast pacing – receiver-gated acceleration
+
+The original 4000us/4-packet startup permitted ~12 Mb/s before protocol
+and firmware overhead. Start is now 1000us/4 packets (~47 Mb/s nominal).
+The governor can gradually reduce spacing to a 250us floor, with 4–16
+packet bursts. The mathematical best-case envelope at 16x1460B/250us is
+~750 Mb/s *not* measured physical throughput. Increased burst rate now
+requires fresh feedback from **all** frozen READY receivers: absence of
+NACKs alone cannot justify ramping. Congestion, late feedback, NACKs and
+slow writes cause backoff; 15-client hardware throughput remains unproven.
+READY v2 protocol tests check explicit admission and wire-frame version.

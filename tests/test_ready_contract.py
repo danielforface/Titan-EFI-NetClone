@@ -14,16 +14,16 @@ import test_runner
 
 SRC = (pathlib.Path(__file__).resolve().parents[1] / "NetClonePkg" / "NetCloneApp.c").read_text(encoding="utf-8")
 READY_MAGIC = 0x4E435244  # ASCII NCRD
-READY_VERSION = 1
+READY_VERSION = 2
 
 
 class ReadyContract(unittest.TestCase):
     def test_ready_frame_is_versioned_and_exactly_eight_bytes(self):
         frame = struct.pack(">II", READY_MAGIC, READY_VERSION)
-        self.assertEqual(frame, b"NCRD\x00\x00\x00\x01")
+        self.assertEqual(frame, b"NCRD\x00\x00\x00\x02")
         self.assertEqual(len(frame), 8)
         self.assertIn("#define NETCLONE_READY_MAGIC 0x4E435244u", SRC)
-        self.assertIn("#define NETCLONE_READY_VERSION 1u", SRC)
+        self.assertIn("#define NETCLONE_READY_VERSION 2u", SRC)
         self.assertIn("Rx->DataLength == 8u", SRC)
 
     def test_ready_is_persistent_and_uses_correct_port(self):
@@ -36,6 +36,14 @@ class ReadyContract(unittest.TestCase):
         self.assertIn("WAITING_FOR_READY", SRC)
         self.assertIn("READY_QUORUM_OK", SRC)
         self.assertIn("REQUIRED_READY=", SRC)
+
+    def test_only_ready_v2_clients_join_frozen_transfer_cohort(self):
+        # DHCP leases, Windows boots and TFTP requests are not READY.
+        self.assertIn("NetCloneReadyActiveCount(", SRC)
+        self.assertIn("NetCloneFreezeCohort(", SRC)
+        self.assertIn("NetCloneCohortContains(Stats, ClientIp)", SRC)
+        self.assertIn("C->ReadySeen = TRUE;", SRC)
+        self.assertIn("C->ReadyLastSeenMs = TickMs;", SRC)
 
     def test_client_announces_after_rx_pump_and_buffers(self):
         # READY messages may only be issued from the active network loop:

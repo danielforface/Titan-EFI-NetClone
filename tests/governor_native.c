@@ -59,12 +59,31 @@ static void verify_bounded_slots_and_rate(void) {
     assert(G.DelayUs >= NC_GOV_MIN_DELAY_US && G.DelayUs <= NC_GOV_MAX_DELAY_US);
   }
 }
+static void verify_feedback_required_before_gigabit_ramp(void) {
+  UINT32 t, prior;
+  NcGovInit(&G, 1000u, 2u, NC_GOV_START_DELAY_US);
+  assert(NcGovTune(&G, 3000u) == NC_GOV_START_DELAY_US);
+  assert(NcGovTune(&G, 4250u) > NC_GOV_START_DELAY_US);
+  for (t = 4500u; t <= 21000u; t += 250u) {
+    assert(NcGovReport(&G, 1u, t, t, 5u, 0u));
+    assert(NcGovReport(&G, 2u, t, t, 5u, 0u));
+    (void)NcGovTune(&G, t);
+  }
+  assert(G.DelayUs < NC_GOV_START_DELAY_US);
+  assert(G.DelayUs >= NC_GOV_MIN_DELAY_US);
+  prior = G.DelayUs;
+  assert(NcGovReport(&G, 2u, 21500u, 21500u, 95u, 11u));
+  assert(NcGovTune(&G, 21500u) > prior);
+  assert(G.LimitingClientKey == 2u);
+}
+
 int main(void) {
   verify_capacity_and_dedupe();
   verify_worst_receiver_caps_rate();
   verify_slow_start_and_recovery();
   verify_stale_and_invalid_feedback();
   verify_bounded_slots_and_rate();
-  puts("NetClone 128-client congestion governor: 5/5 PASS");
+  verify_feedback_required_before_gigabit_ramp();
+  puts("NetClone 128-client congestion governor: 6/6 PASS");
   return 0;
 }

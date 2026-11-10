@@ -3825,8 +3825,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
   MarkedSending = FALSE;
 
-  // Start from a gentle, stable pacing baseline.
-  // User request: 5us delay, 4 packet burst.
+  // Start at 1ms/4 packets; adjust toward the receiver's demonstrated
+  // capacity. Never interpret absence of NACKs as proof of low congestion.
   BaseDelayUs = (StallMicros < 5u) ? 5u : StallMicros;
   BaseBurst = (BurstSize < 4u) ? 4u : BurstSize;
   EffDelayUs = BaseDelayUs;
@@ -3968,7 +3968,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
               }
             }
           }
-          else
+          else if (Stats != NULL && Stats->Governor.ExpectedClients != 0u &&
+                   Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
           {
             // Stable: ramp up slowly.
             StableWindows++;
@@ -4149,7 +4150,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
                 }
               }
             }
-            else
+            else if (Stats != NULL && Stats->Governor.ExpectedClients != 0u &&
+                     Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
             {
               StableWindows++;
               if (StableWindows >= 4u)
@@ -4284,7 +4286,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
                   }
                 }
               }
-              else
+              else if (Stats != NULL && Stats->Governor.ExpectedClients != 0u &&
+                       Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
               {
                 StableWindows++;
                 if (StableWindows >= 4u)
@@ -4936,10 +4939,9 @@ STATIC EFI_STATUS NetCloneServerAutoNegotiate(
   (VOID) CtrlSock;
   (VOID) Stats;
 
-  // Client reporting removed. Use conservative defaults.
-  // Baseline requested: 5us delay, 4 packet burst.
+  // Start moderately: accelerate only with fresh feedback from the READY cohort.
   if (OutSuggestedDelayUs != NULL)
-    *OutSuggestedDelayUs = 5u;
+    *OutSuggestedDelayUs = NC_GOV_START_DELAY_US;
   if (OutSuggestedBurst != NULL)
     *OutSuggestedBurst = 4u;
   return EFI_SUCCESS;
@@ -6812,9 +6814,9 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   // Final sender pacing settings.
   // Defaults are conservative; auto-negotiation will override when clients report.
   // 50
-  // 4ms per four packets (~11.7 Mbps) prevents OVMF/slow NIC receive-ring
-  // overflow during startup. Adaptive backoff can tune beyond this baseline.
-  UINTN FinalDelay = 4000u;
+  // Begin at ~47 Mbps (1ms per 4x1460 bytes). AIMD gates acceleration
+  // on reports from the entire READY cohort and backs off on loss/stale.
+  UINTN FinalDelay = NC_GOV_START_DELAY_US;
   // 1
   UINTN FinalBurst = 4u;
 
@@ -7242,8 +7244,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           }
 
           // Ensure we have a sane starting point.
-          if (FinalDelay < 4000u)
-            FinalDelay = 4000u;
+          if (FinalDelay < NC_GOV_START_DELAY_US)
+            FinalDelay = NC_GOV_START_DELAY_US;
           if (FinalBurst < 4u)
             FinalBurst = 4u;
 
