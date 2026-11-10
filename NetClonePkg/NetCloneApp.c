@@ -3464,9 +3464,16 @@ STATIC EFI_STATUS NetCloneProbeLogicalImage(IN EFI_FILE_PROTOCOL *Root,
 STATIC VOID NetCloneHashProgress(IN OUT NETCLONE_SERVER_STATS *Stats,
              IN UINT64 Hashed, IN OUT UINT64 *LastShown)
 {
-  if (Stats == NULL || LastShown == NULL || Hashed - *LastShown < 64ull * 1024ull * 1024ull)
+  UINT64 Cadence = (Stats == NULL) ? (1024ull * 1024ull * 1024ull) :
+                                (64ull * 1024ull * 1024ull);
+  if (LastShown == NULL || Hashed - *LastShown < Cadence)
     return;
   *LastShown = Hashed;
+  if (Stats == NULL)
+  {
+    Print(L"IMAGE_PREFLIGHT_PROGRESS=%lu MiB (read-only)\n", Hashed >> 20);
+    return;
+  }
   Stats->PreflightHashedBytes = Hashed;
   Stats->ProgressRevision++;
   NetCloneServerMaybeRenderDashboard(Stats);
@@ -3483,7 +3490,6 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
 {
   EFI_STATUS Result;
   UINT8 *Scratch;
-  UINT8 Zeros[4096];
   UINT64 Done = 0ull;
   UINT64 Hashed = 0ull;
   UINT64 LastShown = 0ull;
@@ -3494,7 +3500,6 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
   Scratch = AllocatePool(1024u * 1024u);
   if (Scratch == NULL)
     return EFI_OUT_OF_RESOURCES;
-  ZeroMem(Zeros, sizeof(Zeros));
   NcSha256Init(&Ctx);
   Result = NetCloneMpReaderReset(Mp);
   if (EFI_ERROR(Result))
@@ -3527,10 +3532,11 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
       Remaining = Rec.Length;
       if (Rec.Kind == NETCLONE_REC_ZERO)
       {
+        ZeroMem(Scratch, 1024u * 1024u);
         while (Remaining != 0ull)
         {
-          UINTN Take = (Remaining > sizeof(Zeros)) ? sizeof(Zeros) : (UINTN)Remaining;
-          NcSha256Update(&Ctx, Zeros, Take);
+          UINTN Take = (Remaining > (1024u * 1024u)) ? (1024u * 1024u) : (UINTN)Remaining;
+          NcSha256Update(&Ctx, Scratch, Take);
           Hashed += Take;
           NetCloneHashProgress(Stats, Hashed, &LastShown);
           Remaining -= Take;
@@ -7991,6 +7997,8 @@ STATIC BOOLEAN NetCloneEndsWithInsensitive(IN CONST CHAR16 *Str, IN CONST CHAR16
  * expose "used bytes" (encrypted/unsupported file systems are opaque). */
 STATIC EFI_HANDLE gNcBootVolumeHandle = NULL;
 STATIC EFI_HANDLE gNcImageSourceVolumeHandle = NULL;
+STATIC UINT64 gNcRequiredTargetBytes = 0ull;
+STATIC UINT32 gNcRequiredTargetBlockSize = 0u;
 STATIC BOOLEAN NetCloneImageVolumeIsSeparateDisk(IN EFI_HANDLE DiskHandle, IN EFI_HANDLE FsHandle);
 
 STATIC VOID NcAtaString(IN CONST UINT8 *Raw, IN UINTN RawBytes,
@@ -8133,6 +8141,21 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
         !BlockIo->Media->MediaPresent || (Destructive && BlockIo->Media->ReadOnly))
       continue;
     if (Destructive &&
+        (BlockIo->Media->BlockSize == 0u ||
+         BlockIo->Media->LastBlock == ~(UINT64)0 ||
+         BlockIo->Media->LastBlock + 1ull >
+            (~(UINT64)0) / (UINT64)BlockIo->Media->BlockSize))
+      continue;
+    if (Destructive && gNcRequiredTargetBytes != 0ull &&
+        ((BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockIo->Media->BlockSize <
+          gNcRequiredTargetBytes ||
+         (gNcRequiredTargetBlockSize != 0u &&
+          BlockIo->Media->BlockSize != gNcRequiredTargetBlockSize)))
+    {
+      Print(L"TARGET_EXCLUDED: capacity or logical sector incompatible with source image\n");
+      continue;
+    }
+    if (Destructive &&
         ((gNcBootVolumeHandle != NULL &&
           !NetCloneImageVolumeIsSeparateDisk(Handles[Index], gNcBootVolumeHandle)) ||
          (gNcImageSourceVolumeHandle != NULL &&
@@ -8185,7 +8208,7 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
     if (Destructive)
     {
       EFI_INPUT_KEY Confirm;
-      Print(L"WARNING: Disk [%u] will be OVERWRITTEN. Press uppercase W to authorize: ", (UINT32)Chosen);
+      Print(L"WARNING: Disk [%u] will be OVERWRITTEN. Press W/w (no Enter) to authorize: ", (UINT32)Chosen);
       do {
         Confirm = NetCloneReadKey();
       } while (Confirm.UnicodeChar == L'\r' || Confirm.UnicodeChar == L'\n');
@@ -9012,6 +9035,72 @@ STATIC EFI_STATUS NetClonePickImageFileFromRoot(IN EFI_FILE_PROTOCOL *Root, OUT 
   return EFI_SUCCESS;
 }
 
+
+/* Read back the PHYSICAL target after a successful FlushBlocks and compare
+ * the exact expanded source digest. No integrity claim without this pass. */
+STATIC EFI_STATUS NetCloneVerifyDiskReadback(
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo, IN UINT64 ExpandedBytes,
+    IN CONST UINT8 Expected[NC_SHA256_BYTES])
+{
+  EFI_STATUS Status;
+  NETCLONE_BUFFER Buffer;
+  NC_SHA256_CONTEXT Hash;
+  UINT8 Digest[NC_SHA256_BYTES];
+  UINT64 Position = 0ull;
+  UINT64 NextReport = 1024ull * 1024ull * 1024ull;
+  UINT32 BlockSize;
+  if (BlockIo == NULL || BlockIo->Media == NULL || Expected == NULL)
+    return EFI_INVALID_PARAMETER;
+  BlockSize = BlockIo->Media->BlockSize;
+  if (BlockSize == 0u || ExpandedBytes == 0ull ||
+      ExpandedBytes % (UINT64)BlockSize != 0ull ||
+      ExpandedBytes > (BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize)
+    return EFI_BAD_BUFFER_SIZE;
+  ZeroMem(&Buffer, sizeof(Buffer));
+  Status = NetCloneAllocAlignedPages(1024u * 1024u, BlockIo->Media->IoAlign, &Buffer);
+  if (EFI_ERROR(Status)) return Status;
+  NcSha256Init(&Hash);
+  while (Position < ExpandedBytes)
+  {
+    UINT64 Left = ExpandedBytes - Position;
+    UINTN Take = (Left > (UINT64)Buffer.Size) ? Buffer.Size : (UINTN)Left;
+    if (Take == 0u || Take % BlockSize != 0u)
+    {
+      Status = EFI_BAD_BUFFER_SIZE;
+      break;
+    }
+    Status = BlockIo->ReadBlocks(BlockIo, BlockIo->Media->MediaId,
+                                 Position / (UINT64)BlockSize,
+                                 Take, Buffer.Aligned);
+    if (EFI_ERROR(Status))
+    {
+      Print(L"DISK_READBACK_READ_FAILURE offset=%lu status=%r\n", Position, Status);
+      break;
+    }
+    NcSha256Update(&Hash, Buffer.Aligned, Take);
+    Position += Take;
+    if (Position >= NextReport)
+    {
+      Print(L"DISK_READBACK_PROGRESS=%lu/%lu MiB\n",
+            Position >> 20, ExpandedBytes >> 20);
+      NextReport += 1024ull * 1024ull * 1024ull;
+    }
+  }
+  if (!EFI_ERROR(Status))
+  {
+    NcSha256Final(&Hash, Digest);
+    if (!NcSha256Equal(Expected, Digest))
+    {
+      Print(L"DISK_READBACK_SHA256_MISMATCH: restore NOT verified!\n");
+      Status = EFI_COMPROMISED_DATA;
+    }
+    else
+      Print(L"DISK_READBACK_SHA256_MATCH bytes=%lu\n", ExpandedBytes);
+  }
+  NetCloneFreeBuffer(&Buffer);
+  return Status;
+}
+
 STATIC EFI_STATUS NetCloneRestoreFromImageFile(
     IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
     IN EFI_FILE_PROTOCOL *Root,
@@ -9114,7 +9203,12 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
     Print(L"Format: raw multipart source=%lu MiB; target=%lu MiB\n",
           FileSize >> 20, ((BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize) >> 20);
     if (FileSize != (BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize)
-      Print(L"WARNING: source RAW smaller than disk. Tail will not be overwritten.\n");
+    {
+      Print(L"REFUSED: legacy RAW bytes=%lu do not cover entire target=%lu bytes.\n",
+            FileSize, (BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize);
+      NetCloneMpReaderClose(&Mp);
+      return EFI_SECURITY_VIOLATION;
+    }
   }
 
   Status = NetCloneAllocAlignedPages(4u * 1024u * 1024u, BlockIo->Media->IoAlign, &Buf);
@@ -9318,7 +9412,7 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
     if (EFI_ERROR(Status))
       Print(L"RESTORE_FLUSH_FAILED=%r (not complete)\n", Status);
     else
-      Print(L"RESTORE COMPLETE. Total written: %lu MiB (flush OK)\n",
+      Print(L"RESTORE_WRITE_FLUSH_OK. Written=%lu MiB; disk read-back still required.\n",
             BytesWritten / (1024ull * 1024ull));
   }
 
@@ -12538,29 +12632,90 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       NetClonePause();
       return EFI_ERROR(Status) ? Status : EFI_NOT_FOUND;
     }
-    gNcImageSourceVolumeHandle = FsHandle;
-    Status = NetCloneSelectTargetDisk(TRUE, &DiskHandle, &BlockIo);
-    gNcImageSourceVolumeHandle = NULL;
-    if (EFI_ERROR(Status))
+
+    // Validate and hash all expanded source bytes BEFORE presenting a
+    // destructive target choice. Invalid/truncated multipart is rejected.
     {
-      Print(L"Destination disk selection rejected: %r\n", Status);
-      FreePool(ImgPath);
-      (VOID) Root->Close(Root);
-      NetClonePause();
-      return Status;
+      UINT64 ExpandedBytes = 0ull;
+      UINT32 SectorBytes = 0u;
+      UINT8 SourceDigest[NC_SHA256_BYTES];
+      BOOLEAN Sparse = FALSE;
+      NETCLONE_MP_READER VerifyReader;
+      NETCLONE_SPARSE_HEADER ImgHeader;
+      UINTN HeaderSize = sizeof(ImgHeader);
+      Status = NetCloneProbeLogicalImage(Root, ImgPath, &ExpandedBytes);
+      if (EFI_ERROR(Status))
+      {
+        Print(L"RESTORE_SOURCE_METADATA_INVALID=%r\n", Status);
+        FreePool(ImgPath);
+        (VOID) Root->Close(Root);
+        return Status;
+      }
+      ZeroMem(&VerifyReader, sizeof(VerifyReader));
+      Status = NetCloneMpReaderInit(&VerifyReader, Root, ImgPath);
+      if (EFI_ERROR(Status))
+      {
+        FreePool(ImgPath);
+        (VOID) Root->Close(Root);
+        return Status;
+      }
+      ZeroMem(&ImgHeader, sizeof(ImgHeader));
+      Status = NetCloneMpReaderRead(&VerifyReader, &HeaderSize, &ImgHeader);
+      if (!EFI_ERROR(Status) && HeaderSize == sizeof(ImgHeader) &&
+          NetCloneIsSparseMagic(ImgHeader.Magic))
+      {
+        Sparse = TRUE;
+        SectorBytes = ImgHeader.BlockSize;
+      }
+      if (!EFI_ERROR(Status))
+      {
+        Print(L"RESTORE_SOURCE_PREFLIGHT type=%s expanded=%lu MiB (read-only)\n",
+              Sparse ? L"SPARSE" : L"RAW", ExpandedBytes >> 20);
+        Status = NetCloneHashExpandedImage(&VerifyReader, Sparse, ExpandedBytes,
+                         SectorBytes, SourceDigest, NULL);
+      }
+      NetCloneMpReaderClose(&VerifyReader);
+      if (EFI_ERROR(Status))
+      {
+        Print(L"RESTORE_PREFLIGHT_FAILED=%r; no disk has been authorized.\n", Status);
+        FreePool(ImgPath);
+        (VOID) Root->Close(Root);
+        return Status;
+      }
+      gNcRequiredTargetBytes = ExpandedBytes;
+      gNcRequiredTargetBlockSize = SectorBytes;
+      gNcImageSourceVolumeHandle = FsHandle;
+      Status = NetCloneSelectTargetDisk(TRUE, &DiskHandle, &BlockIo);
+      gNcImageSourceVolumeHandle = NULL;
+      gNcRequiredTargetBytes = 0ull;
+      gNcRequiredTargetBlockSize = 0u;
+      if (EFI_ERROR(Status))
+      {
+        Print(L"Destination disk selection rejected: %r\n", Status);
+        FreePool(ImgPath);
+        (VOID) Root->Close(Root);
+        NetClonePause();
+        return Status;
+      }
+      if (!NetCloneImageVolumeIsSeparateDisk(DiskHandle, FsHandle) ||
+          (gNcBootVolumeHandle != NULL &&
+           !NetCloneImageVolumeIsSeparateDisk(DiskHandle, gNcBootVolumeHandle)))
+      {
+        Print(L"REFUSED: target contains image or EFI boot device.\n");
+        FreePool(ImgPath);
+        (VOID) Root->Close(Root);
+        return EFI_SECURITY_VIOLATION;
+      }
+      NetClonePrintDiskInfo(DiskHandle, BlockIo);
+      Status = NetCloneRestoreFromImageFile(BlockIo, Root, ImgPath);
+      if (!EFI_ERROR(Status))
+      {
+        Print(L"RESTORE_READBACK_SHA256 verifying the physical disk...\n");
+        Status = NetCloneVerifyDiskReadback(BlockIo, ExpandedBytes, SourceDigest);
+        if (!EFI_ERROR(Status))
+          Print(L"RESTORE VERIFIED COMPLETE: source==physical target SHA256 bytes=%lu\n", ExpandedBytes);
+      }
     }
-    // Redundant independent safety check, even if target list filtering fails.
-    if (!NetCloneImageVolumeIsSeparateDisk(DiskHandle, FsHandle) ||
-        (gNcBootVolumeHandle != NULL &&
-         !NetCloneImageVolumeIsSeparateDisk(DiskHandle, gNcBootVolumeHandle)))
-    {
-      Print(L"REFUSED: target contains image or EFI boot device.\n");
-      FreePool(ImgPath);
-      (VOID) Root->Close(Root);
-      return EFI_SECURITY_VIOLATION;
-    }
-    NetClonePrintDiskInfo(DiskHandle, BlockIo);
-    Status = NetCloneRestoreFromImageFile(BlockIo, Root, ImgPath);
     FreePool(ImgPath);
     (VOID) Root->Close(Root);
   }

@@ -236,3 +236,22 @@ Large sparse images require SHA-256 of every expanded logical byte; this can
 take a long time even when the stored .img is small. The server reports
 PREFLIGHT SHA256 progress before packet 0. This progress is NOT receiver
 transmission. SHA-256 handles complete blocks directly for improved throughput.
+
+## Offline restore: source hash before authorization, physical read-back afterward
+
+A local restore now computes SHA-256 over the *entire expanded image* before
+showing any destructive disk selection. Sparse source validation checks record
+completeness, expected expanded bytes and EOF; RAW multipart is preflighted
+against its complete available size. For legacy RAW images with no trusted
+original-disk manifest, this release fails closed if file length is not exactly
+the target physical disk capacity: it will not silently report success after
+restoring only 64 MiB into a 256-GB target.
+
+After writes and successful FlushBlocks, the app reopens the target through
+UEFI BlockIo, hashes the exact target bytes and compares with the source
+digest. It only prints RESTORE VERIFIED COMPLETE on hash equality. This
+provides an actual local read-back integrity check; it does not provide
+authenticated network sessions, signed manifests or client ACKs yet. This
+adds substantial read-only time for hundreds of GB. The image source still
+must be captured from a stable, offline disk; preflight does not provide an
+atomic snapshot if the source filesystem is being modified by another device.
