@@ -154,7 +154,11 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 // without dropping the first real packets.
 #define NETCLONE_PRE_STREAM_DELAY_US 500000u
 #define NETCLONE_EOF_REPAIR_GRACE_US 5000000ull
-#define NETCLONE_REAL_STREAM_STALL_ABORT_US 30000000ull
+#define NETCLONE_REAL_STREAM_STALL_ABORT_US 120000000ull
+/* After stream start: probe the first missing tail seq even if no higher
+ * packet has been received (NACK gap detection cannot catch that case). */
+#define NC_TAIL_NACK_AFTER_US 1500000ull
+#define NC_TAIL_NACK_INTERVAL_US 2000000ull
 // Absolute upper bound on how long we wait for a missing packet.
 // Increased to tolerate real hardware loss + retransmit delay without aborting.
 #define NETCLONE_RX_GAP_ABORT_PKTS 2000000u
@@ -2941,6 +2945,12 @@ STATIC EFI_STATUS NetCloneAsyncDiskInit(
   D->BlockIo2 = NULL;
   D->Event = NULL;
 
+  /* Explicit safety gate. Async BlockIo2 in-flight backpressure can stop the
+   * reorder drain before a sequenced packet has been committed. Disable the
+   * pipeline until it has a properly resumable per-packet state machine. */
+  if (NETCLONE_ALLOW_BLOCKIO2_PIPELINE == 0u)
+    return EFI_SUCCESS;
+
   Status = gBS->HandleProtocol(DiskHandle, &gEfiBlockIo2ProtocolGuid, (VOID **)&D->BlockIo2);
   if (EFI_ERROR(Status) || (D->BlockIo2 == NULL))
   {
@@ -3856,6 +3866,10 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->McastSends++;
     Stats->McastSending = TRUE;
     MarkedSending = TRUE;
+    UnicodeSPrint(Stats->UiEvent, sizeof(Stats->UiEvent),
+                 L"SENDING v2 seq=0 zero-run enabled (not client-verified)");
+    Stats->ProgressRevision++;
+    NetCloneServerMaybeRenderDashboard(Stats);
   }
 
   // Out-of-band length declaration uses [BE uint64 expanded length]
@@ -4086,7 +4100,11 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           if (ZeroExtent && Stats != NULL)
           {
             Stats->McastZeroBytesElided += This;
-            Stats->ProgressRevision++;
+            if ((Stats->McastZeroBytesElided % (16ull * 1024ull * 1024ull)) == 0ull)
+            {
+              Stats->ProgressRevision++;
+              NetCloneServerMaybeRenderDashboard(Stats);
+            }
           }
           NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
 
@@ -11748,6 +11766,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   BOOLEAN RealStreamStarted;
   UINT64 LastRealProgressUs;
   UINT64 LastRxDiagUs;
+  UINT64 LastTailNackUs;
+  UINT32 TailProbeCount;
   UINT64 LastReadySentUs;
   UINT64 LastFeedbackSentUs;
   UINT64 WorkerPollCalls;
@@ -11813,6 +11833,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   RealStreamStarted = FALSE;
   LastRealProgressUs = 0;
   LastRxDiagUs = 0;
+  LastTailNackUs = 0ull;
+  TailProbeCount = 0u;
   LastReadySentUs = 0;
   LastFeedbackSentUs = 0;
   gNetCloneClientNackRequests = 0u;
@@ -11912,8 +11934,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
 
   // Physical safety: firmware may own the NVMe controller. No controller
   // reset or PCI MMIO during standard restores. Use firmware BlockIo/BlockIo2.
-  Print(L"STORAGE_POLICY=UEFI_BLOCK_IO direct_nvme_mmio=%u\n",
-        (UINT32)NETCLONE_ALLOW_DIRECT_NVME_MMIO);
+  Print(L"STORAGE_POLICY=UEFI_BLOCK_IO direct_nvme_mmio=%u async_blockio2=%u\n",
+        (UINT32)NETCLONE_ALLOW_DIRECT_NVME_MMIO,
+        (UINT32)NETCLONE_ALLOW_BLOCKIO2_PIPELINE);
   // Experimental direct NVMe path is disabled in production builds.
   // If enabled in a controlled hardware test, bind it only to the selected disk.
   // This avoids accidentally writing to the wrong NVMe controller in multi-disk systems.
@@ -12067,8 +12090,27 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         (NetCloneGetTimeUs() - LastRealProgressUs > NETCLONE_REAL_STREAM_STALL_ABORT_US))
     {
       Status = EFI_TIMEOUT;
-      NC_LOG_ERR(NC_E_TANK_OVERFLOW_ABORT, Status, L"Real stream stalled for 30 seconds; clone incomplete");
+      NC_LOG_ERRF(NC_E_TANK_OVERFLOW_ABORT, Status,
+           L"Real stream stalled 120s seq=%lu written=%lu expected=%lu (no success)",
+           ExpectedSeq, BytesWritten, ExpectedImageBytes);
       goto ExitRun;
+    }
+
+    /* A missing last packet (or EOF) cannot be detected by gap tracking,
+     * because no higher sequence number arrives. Periodically ask for the
+     * first not-yet-committed sequence; an unsent seq yields harmless cache
+     * miss, while a lost datagram can be repaired. Strict 2s bound. */
+    if (RealStreamStarted && ExpectedImageBytes != 0ull &&
+        NetCloneGetTimeUs() - LastRealProgressUs >= NC_TAIL_NACK_AFTER_US &&
+        (LastTailNackUs == 0ull ||
+         NetCloneGetTimeUs() - LastTailNackUs >= NC_TAIL_NACK_INTERVAL_US))
+    {
+      LastTailNackUs = NetCloneGetTimeUs();
+      (VOID)NetCloneClientSendNack(Udp4, ExpectedSeq);
+      TailProbeCount++;
+      if ((TailProbeCount % 5u) == 1u)
+        Print(L"STREAM_RECOVERY_PROBE seq=%lu written=%lu MiB expected=%lu MiB\n",
+              ExpectedSeq, BytesWritten >> 20, ExpectedImageBytes >> 20);
     }
 
     // Hard safety: if the Pump had to drop anything due to Tank full, abort.
@@ -12320,6 +12362,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         RealStreamStarted = FALSE;
         LastRealProgressUs = 0;
         NcSha256Init(&ReceivedSha);
+        LastTailNackUs = 0ull;
+        TailProbeCount = 0u;
         ZeroMem(ReorderValid, (UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(BOOLEAN));
       }
       if (!StreamActive)
@@ -12336,7 +12380,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       PayloadOffset = NETCLONE_HEADER_SIZE;
       PayloadOffset = 0;
       // Ignore unknown header-only markers (out-of-range payload size).
-      if (DataSize > NETCLONE_MAX_PAYLOAD)
+      if (DataSize > NETCLONE_MAX_PAYLOAD && DataSize != NC_STREAM_ZERO_1M_MARKER)
       {
         NetCloneTankConsumeCurrent(&Tank, &TankHdr);
         continue;
@@ -12376,7 +12420,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       {
         UINTN Mask = (UINTN)NETCLONE_RX_REORDER_WINDOW - 1u;
         UINTN WSlot = (ReorderBaseIndex + (UINTN)(Seq - ExpectedSeq)) & Mask;
-        CopyMem(ReorderPayload + (WSlot * (UINTN)NETCLONE_MAX_PAYLOAD), TankPayload + PayloadOffset, DataSize);
+        if (DataSize != NC_STREAM_ZERO_1M_MARKER)
+          CopyMem(ReorderPayload + (WSlot * (UINTN)NETCLONE_MAX_PAYLOAD),
+                  TankPayload + PayloadOffset, DataSize);
         ReorderSeq[WSlot] = Seq;
         ReorderSize[WSlot] = DataSize;
         ReorderValid[WSlot] = TRUE;
@@ -12425,7 +12471,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
 
         ThisSize = ReorderSize[RSlot];
         ThisPayload = ReorderPayload + (RSlot * (UINTN)NETCLONE_MAX_PAYLOAD);
-        ReorderValid[RSlot] = FALSE;
+        /* Keep the slot present until it is fully staged/committed.
+         * Clearing it before async backpressure would lose its only copy. */
 
         if (ThisSize == 0)
         {
@@ -12442,6 +12489,72 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
           Print(L"\nEnd of stream received.\n");
           Status = EFI_SUCCESS;
           goto ExitRun;
+        }
+
+
+        /* v2 wire acceleration: one sequenced 12-byte marker expands into a
+         * physical 1 MiB zero write. It remains replayable by normal NACK.
+         * No TRIM/discard shortcut: actual zeros are written to target.
+         * Firmware BlockIo sync path is deliberate until async resume is safe. */
+        if (ThisSize == NC_STREAM_ZERO_1M_MARKER)
+        {
+          UINT64 RemainingZero = NC_STREAM_ZERO_1M_BYTES;
+          UINTN SectorBytes = BlockIo->Media->BlockSize;
+          if (SectorBytes == 0u ||
+              !NcStreamZeroRunFits(ExpectedImageBytes,
+                                   BytesScheduled, (UINT64)DiskOffset) ||
+              (BytesScheduled > DiskTotalBytes ||
+               DiskOffset > DiskTotalBytes - BytesScheduled ||
+               RemainingZero > DiskTotalBytes - BytesScheduled - DiskOffset))
+          {
+            Status = EFI_COMPROMISED_DATA;
+            Print(L"ZERO_RUN_INVALID expected=%lu committed=%lu pending=%u\n",
+                  ExpectedImageBytes, BytesScheduled, (UINT32)DiskOffset);
+            goto ExitRun;
+          }
+          while (RemainingZero != 0ull)
+          {
+            UINTN Room = NetBuf->Size - DiskOffset;
+            UINTN Take;
+            UINTN FlushSize;
+            UINTN Tail;
+            if (Room == 0u)
+            {
+              if (NetBuf->Size % SectorBytes != 0u)
+              {
+                Status = EFI_BAD_BUFFER_SIZE;
+                goto ExitRun;
+              }
+              Status = NetCloneWriteBlocksSliced(
+                  BlockIo, &BytesWritten, NetBuf->Aligned, NetBuf->Size, Udp4);
+              if (EFI_ERROR(Status)) goto ExitRun;
+              BytesScheduled = BytesWritten;
+              DiskOffset = 0u;
+              Room = NetBuf->Size;
+            }
+            Take = RemainingZero < (UINT64)Room ? (UINTN)RemainingZero : Room;
+            ZeroMem((UINT8 *)NetBuf->Aligned + DiskOffset, Take);
+            if (NcVerifyEnabled(gNcVerification))
+              NcSha256Update(&ReceivedSha, (UINT8 *)NetBuf->Aligned + DiskOffset, Take);
+            DiskOffset += Take;
+            RemainingZero -= Take;
+            FlushSize = (DiskOffset / SectorBytes) * SectorBytes;
+            if (FlushSize < FlushThresholdBytes)
+              continue;
+            Tail = DiskOffset - FlushSize;
+            Status = NetCloneWriteBlocksSliced(
+                BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
+            if (EFI_ERROR(Status)) goto ExitRun;
+            BytesScheduled = BytesWritten;
+            if (Tail != 0u)
+              CopyMem(NetBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, Tail);
+            DiskOffset = Tail;
+          }
+          ReorderValid[RSlot] = FALSE;
+          ExpectedSeq++;
+          LastRealProgressUs = NetCloneGetTimeUs();
+          ReorderBaseIndex = (ReorderBaseIndex + 1u) & Mask;
+          continue;
         }
 
         if (BlockIo->Media->BlockSize == 0)
@@ -12601,6 +12714,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
 
         if (NcVerifyEnabled(gNcVerification))
           NcSha256Update(&ReceivedSha, ThisPayload, ThisSize);
+        ReorderValid[RSlot] = FALSE;
         ExpectedSeq++;
         LastRealProgressUs = NetCloneGetTimeUs();
         ReorderBaseIndex = (ReorderBaseIndex + 1u) & Mask;

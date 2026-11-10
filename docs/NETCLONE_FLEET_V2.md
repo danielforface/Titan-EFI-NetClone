@@ -312,3 +312,18 @@ Sender disk-logical bytes and network-wire bytes are separate counters.
 Old clients must not be admitted because ignoring new markers would corrupt
 stream alignment; READY v2 is the compatibility fence. This optimization
 reduces bandwidth for zero-heavy images, not the physical disk write volume.
+
+### v2 receiver durability and repair (2026-11-10)
+
+The v2 client recognizes only the explicit 1MiB ZERO marker and reconstructs
+zero-filled blocks with firmware BlockIo writes. All zero-extent markers are
+sequenced, replayable, bounds checked against expected expanded-image length
+and included in SHA256 only when VERIFY was selected. Unrecognized markers
+remain ignored, and mismatched lengths still abort without success.
+
+The firmware BlockIo2 async pipeline is explicitly disabled pending a full
+per-packet backpressure/resumption state machine. A packet slot is no longer
+invalidated until it has been fully consumed. The receiver now issues a
+bounded 2s-period tail NACK if a started stream becomes idle for >1.5s,
+including the case where no subsequent sequence exists to prove a gap.
+A 120s hard stall limit remains; no automatic reboot or false completion.

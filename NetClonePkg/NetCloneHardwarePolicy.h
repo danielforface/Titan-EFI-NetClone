@@ -13,5 +13,8 @@
 #define NETCLONE_HARDWARE_POLICY_H
 
 #define NETCLONE_ALLOW_DIRECT_NVME_MMIO 0u
+/* BlockIo2 queue does not yet retain an in-order packet across async backpressure.
+ * Use firmware BlockIo while the receiver state machine is hardened. */
+#define NETCLONE_ALLOW_BLOCKIO2_PIPELINE 0u
 
 #endif /* NETCLONE_HARDWARE_POLICY_H */
