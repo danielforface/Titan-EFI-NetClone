@@ -222,3 +222,17 @@ exact reconstructed/written length, and successful FlushBlocks. Backup output
 requires complete source length and a successful final file Flush. Old
 incomplete RAW files without a trusted manifest cannot be proven to represent
 an entire original disk; do not reuse suspected 64MiB images as verified clones.
+
+## Physical server UX: persistent last action and source preflight
+
+The dashboard no longer clears the screen every 2 seconds. It carries a
+persistent LAST ACTION line for R/N/S events, including denied quorum, send
+acceptance, source preflight failure or send outcome. Press D to disable the
+dashboard and retain raw console events, and D again to re-enable it. The
+server now reads the logical image size at service startup, so "expanded
+image 0 MiB" no longer appears for a valid 256-GB image prior to START.
+
+Large sparse images require SHA-256 of every expanded logical byte; this can
+take a long time even when the stored .img is small. The server reports
+PREFLIGHT SHA256 progress before packet 0. This progress is NOT receiver
+transmission. SHA-256 handles complete blocks directly for improved throughput.

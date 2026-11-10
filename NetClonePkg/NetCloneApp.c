@@ -302,6 +302,9 @@ typedef struct
 
   UINT32 LastRenderTickMs;
   UINT32 DashLastClearTickMs;
+  CHAR16 UiEvent[92];
+  BOOLEAN PreflightActive;
+  UINT64 PreflightHashedBytes;
 
   // Cached dashboard context so we can render even while inside long send loops.
   EFI_IPv4_ADDRESS DashServerIp;
@@ -467,9 +470,8 @@ STATIC VOID NetCloneServerDashboardRender(
     return;
   }
 
-  // Many firmwares visibly flicker if we ClearScreen too often.
-  // Only do a full clear occasionally; otherwise just rewrite from (0,0).
-  if (S->DashLastClearTickMs == 0 || (TickMs - S->DashLastClearTickMs) >= 2000u)
+  // Do not erase status messages repeatedly. Clear only at mode entry/reset.
+  if (S->DashLastClearTickMs == 0)
   {
     (VOID) Out->ClearScreen(Out);
     S->DashLastClearTickMs = TickMs;
@@ -491,7 +493,7 @@ STATIC VOID NetCloneServerDashboardRender(
   Print(L"TFTP rrq=%lu done=%lu errors=%lu timeout=%lu\n",
         S->TftpRrqRx, S->TftpDone, S->TftpErrors, S->TftpTimeouts);
   Print(L"STREAM %s  sent=%lu MiB  delay=%u us  burst=%u\n",
-        S->McastSending ? L"SENDING" : L"IDLE",
+        S->PreflightActive ? L"HASHING" : (S->McastSending ? L"SENDING" : L"IDLE"),
         S->McastBytesSent / (1024ull * 1024ull),
         S->McastLastDelayUs, S->McastLastBurst);
   Print(L"FLOW %u kb/s  feedback=%u/%u  worst RAM=%u%%  stale=%u\n",
@@ -505,6 +507,11 @@ STATIC VOID NetCloneServerDashboardRender(
   {
     Print(L"Image: %s\n", ImgPath);
   }
+  if (S->PreflightActive && S->FleetImageBytes != 0ull)
+    Print(L"PREFLIGHT SHA256: %lu/%lu MiB; no data transmitted\n",
+          S->PreflightHashedBytes >> 20, S->FleetImageBytes >> 20);
+  else
+    Print(L"LAST ACTION: %s\n", S->UiEvent[0] ? S->UiEvent : L"Awaiting command");
 
   // Per-station fleet table. 8 rows/page works on a 25-line UEFI console.
   // Rotate every 5s so even a 128-node cohort remains observable while the
@@ -581,10 +588,10 @@ STATIC VOID NetCloneServerDashboardRender(
             (Key >> 8) & 255u, Key & 255u, Bar,
             Percent, Stage, Rate);
     }
-    Print(L"Percent = receiver-confirmed disk writes, not sender bytes; FLUSHED* is NOT SHA-verified.\n");
+    Print(L"FLUSHED* only means disk flush; NOT independently SHA-verified.\n");
   }
 
-  Print(L"Keys: N=cohort  R=ready  S=send  C=calibrate  D=dashboard  Q=quit\n");
+  Print(L"Keys: N=cohort  R=ready  S=send  C=calibrate  D=logs  Q=quit\n");
 }
 
 // Used for server-side dashboard timing.
@@ -3423,6 +3430,48 @@ STATIC EFI_STATUS NetCloneRawImageSize(IN EFI_FILE_PROTOCOL *Root,
 }
 
 
+
+/* Fast metadata discovery; never claims full image verification. */
+STATIC EFI_STATUS NetCloneProbeLogicalImage(IN EFI_FILE_PROTOCOL *Root,
+     IN CONST CHAR16 *Path, OUT UINT64 *Bytes)
+{
+  NETCLONE_MP_READER Mp;
+  NETCLONE_SPARSE_HEADER H;
+  UINTN ReadSize = sizeof(H);
+  EFI_STATUS Status;
+  if (Root == NULL || Path == NULL || Bytes == NULL) return EFI_INVALID_PARAMETER;
+  *Bytes = 0ull;
+  ZeroMem(&Mp, sizeof(Mp));
+  Status = NetCloneMpReaderInit(&Mp, Root, Path);
+  if (EFI_ERROR(Status)) return Status;
+  ZeroMem(&H, sizeof(H));
+  Status = NetCloneMpReaderRead(&Mp, &ReadSize, &H);
+  NetCloneMpReaderClose(&Mp);
+  if (EFI_ERROR(Status)) return Status;
+  if (ReadSize == sizeof(H) && NetCloneIsSparseMagic(H.Magic))
+  {
+    if (H.Version != NETCLONE_SPARSE_VERSION || H.DiskBytes == 0ull ||
+        H.BlockSize == 0u || H.DiskBytes % (UINT64)H.BlockSize != 0ull)
+      return EFI_COMPROMISED_DATA;
+    *Bytes = H.DiskBytes;
+    return EFI_SUCCESS;
+  }
+  return NetCloneRawImageSize(Root, Path, Bytes);
+}
+
+/* Show that a huge expanded sparse disk has not yet begun streaming.
+ * The 64-MiB cadence avoids excessive console I/O. */
+STATIC VOID NetCloneHashProgress(IN OUT NETCLONE_SERVER_STATS *Stats,
+             IN UINT64 Hashed, IN OUT UINT64 *LastShown)
+{
+  if (Stats == NULL || LastShown == NULL || Hashed - *LastShown < 64ull * 1024ull * 1024ull)
+    return;
+  *LastShown = Hashed;
+  Stats->PreflightHashedBytes = Hashed;
+  Stats->ProgressRevision++;
+  NetCloneServerMaybeRenderDashboard(Stats);
+}
+
 /* Hash the exact expanded disk bytes, never the compressed sparse container.
  * The preflight consumes a separate sequential pass before any data is sent.
  * A second SHA-256 is computed during send; a source modified between the
@@ -3430,12 +3479,14 @@ STATIC EFI_STATUS NetCloneRawImageSize(IN EFI_FILE_PROTOCOL *Root,
 STATIC EFI_STATUS NetCloneHashExpandedImage(
     IN OUT NETCLONE_MP_READER *Mp, IN BOOLEAN Sparse,
     IN UINT64 ExpandedBytes, IN UINT32 SparseBlockBytes,
-    OUT UINT8 Digest[NC_SHA256_BYTES])
+    OUT UINT8 Digest[NC_SHA256_BYTES], IN OUT NETCLONE_SERVER_STATS *Stats)
 {
   EFI_STATUS Result;
   UINT8 *Scratch;
   UINT8 Zeros[4096];
   UINT64 Done = 0ull;
+  UINT64 Hashed = 0ull;
+  UINT64 LastShown = 0ull;
   NC_SHA256_CONTEXT Ctx;
   if (Mp == NULL || Digest == NULL || ExpandedBytes == 0ull ||
       ExpandedBytes > NC_SHA256_MAX_INPUT_BYTES)
@@ -3480,6 +3531,8 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
         {
           UINTN Take = (Remaining > sizeof(Zeros)) ? sizeof(Zeros) : (UINTN)Remaining;
           NcSha256Update(&Ctx, Zeros, Take);
+          Hashed += Take;
+          NetCloneHashProgress(Stats, Hashed, &LastShown);
           Remaining -= Take;
         }
       }
@@ -3496,6 +3549,8 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
             goto HashExit;
           }
           NcSha256Update(&Ctx, Scratch, Take);
+          Hashed += Take;
+          NetCloneHashProgress(Stats, Hashed, &LastShown);
           Remaining -= Take;
         }
       }
@@ -3532,6 +3587,8 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
         goto HashExit;
       }
       NcSha256Update(&Ctx, Scratch, Take);
+      Hashed += Take;
+      NetCloneHashProgress(Stats, Hashed, &LastShown);
       Done += Take;
     }
   }
@@ -3655,16 +3712,20 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   }
   // Preflight both raw and sparse sources *before* announcing a length.
   // This is a content-integrity prerequisite, not sender authentication.
+  if (Stats != NULL) { Stats->PreflightHashedBytes = 0ull; Stats->PreflightActive = TRUE; Stats->ProgressRevision++; }
   Status = NetCloneHashExpandedImage(&Mp, IsSparse, ExpandedImageBytes,
-                                     IsSparse ? Hdr.BlockSize : 0u, ExpandedDigest);
+                                     IsSparse ? Hdr.BlockSize : 0u, ExpandedDigest, Stats);
+  if (Stats != NULL) { Stats->PreflightActive = FALSE; Stats->ProgressRevision++; }
   if (EFI_ERROR(Status))
   {
+    if (Stats != NULL) UnicodeSPrint(Stats->UiEvent, sizeof(Stats->UiEvent), L"S source preflight FAILED %r", Status);
     Print(L"IMAGE_EXPANDED_SHA256_PREFLIGHT_FAILED: %r\n", Status);
     NetCloneMpReaderClose(&Mp);
     NetCloneRetxCacheFree(&Retx);
     return Status;
   }
   NetClonePrintDigest(ExpandedDigest);
+  if (Stats != NULL) UnicodeSPrint(Stats->UiEvent, sizeof(Stats->UiEvent), L"Image SHA256 preflight OK; multicast preparing");
   NcSha256Init(&TransmittedSha);
   Status = NetCloneMpReaderReset(&Mp);
   if (!EFI_ERROR(Status) && IsSparse)
@@ -6694,6 +6755,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   ZeroMem(&Stats, sizeof(Stats));
   Stats.DashboardEnabled = TRUE;
   Stats.Verbose = FALSE;
+  UnicodeSPrint(Stats.UiEvent, sizeof(Stats.UiEvent), L"PXE services online; awaiting READY");
   gServerStats = &Stats;
   gServerTickMs = 0;
 
@@ -6740,6 +6802,18 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     return Status;
   }
 
+  {
+    UINT64 Expanded = 0ull;
+    Status = NetCloneProbeLogicalImage(Root, ImgPath, &Expanded);
+    if (EFI_ERROR(Status))
+    {
+      Print(L"IMAGE_PREFLIGHT_METADATA_INVALID=%r; refusing server start.\n", Status);
+      return Status;
+    }
+    Stats.FleetImageBytes = Expanded;
+    Print(L"IMAGE_DISCOVERED_EXPANDED_BYTES=%lu (%lu MiB), SHA check on S\n",
+          Expanded, Expanded >> 20);
+  }
   Print(L"\nServer mode (AUTO): this EFI runs PXE (DHCP+TFTP) and can multicast-send an image.\n");
   Print(L"No manual IP settings are required.\n");
   Print(L"Clients PXE boot this same NetClone EFI, then choose mode [3] to receive multicast.\n\n");
@@ -6969,6 +7043,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
               ReadyCountEntry <= NETCLONE_MAX_CLIENTS)
           {
             RequiredReadyClients = ReadyCountEntry;
+            UnicodeSPrint(Stats.UiEvent, sizeof(Stats.UiEvent), L"N cohort=%u clients", (UINT32)RequiredReadyClients);
             Print(L"REQUIRED_READY=%u\n", (UINT32)RequiredReadyClients);
           }
           else
@@ -6991,6 +7066,10 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
       }
       if (K.UnicodeChar == L'r' || K.UnicodeChar == L'R')
       {
+        UnicodeSPrint(Stats.UiEvent, sizeof(Stats.UiEvent), L"R READY=%u REQUIRED=%u",
+          (UINT32)NetCloneReadyActiveCount(ReadyClients, sizeof(ReadyClients)/sizeof(ReadyClients[0]), TickMs),
+          (UINT32)RequiredReadyClients);
+        Stats.ProgressRevision++;
         Print(L"READY_ACTIVE=%u REQUIRED=%u\n",
               (UINT32)NetCloneReadyActiveCount(
                   ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs),
@@ -7149,6 +7228,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
             ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
         if (ActiveReady < RequiredReadyClients)
         {
+          UnicodeSPrint(Stats.UiEvent, sizeof(Stats.UiEvent), L"S denied READY=%u REQUIRED=%u", (UINT32)ActiveReady, (UINT32)RequiredReadyClients);
+          Stats.ProgressRevision++;
           Print(L"WAITING_FOR_READY active=%u required=%u; no multicast sent\n",
                 (UINT32)ActiveReady, (UINT32)RequiredReadyClients);
           continue;
@@ -7160,6 +7241,9 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           gServerStats->DashReadyRequired = RequiredReadyClients;
         }
         ZeroMem(ReadyClients, sizeof(ReadyClients));
+        UnicodeSPrint(Stats.UiEvent, sizeof(Stats.UiEvent), L"S accepted READY=%u. Source preflight...", (UINT32)ActiveReady);
+        Stats.ProgressRevision++;
+        NetCloneServerMaybeRenderDashboard(&Stats);
         Print(L"READY_QUORUM_OK=%u; multicast authorized\n", (UINT32)ActiveReady);
         EFI_HANDLE UdpChild;
         EFI_UDP4_PROTOCOL *Udp4;
@@ -7223,6 +7307,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
 
           // Step 1: Real send using the negotiated settings
           Status = NetCloneSendImageFileMulticast(Udp4, &CtrlSock, Root, ImgPath, FinalDelay, FinalBurst, gServerStats);
+          UnicodeSPrint(Stats.UiEvent, sizeof(Stats.UiEvent), L"S finished status=%r; client verify still required", Status);
+          Stats.ProgressRevision++;
 
           NetCloneCtrlSockCloseOnController(Controller, &CtrlSock);
           NetCloneCloseUdp4ChildOnController(Controller, &UdpChild, &Udp4);

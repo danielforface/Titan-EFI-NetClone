@@ -84,15 +84,25 @@ static inline void NcSha256Init(NC_SHA256_CONTEXT *S) {
 }
 static inline void NcSha256Update(NC_SHA256_CONTEXT *S, const void *Data, UINTN Length) {
   const UINT8 *P=(const UINT8 *)Data;
-  UINTN I;
-  for(I=0;I<Length;I++) {
-    S->Pending[S->Used++]=P[I];
-    if(S->Used==64u) {
+  UINTN Left=Length, I;
+  S->TotalBytes+=(UINT64)Length;
+  if (S->Used!=0u) {
+    while (Left!=0u && S->Used<64u) {
+      S->Pending[S->Used++]=*P++;
+      Left--;
+    }
+    if (S->Used==64u) {
       NcSha256Compress(S,S->Pending);
       S->Used=0u;
     }
   }
-  S->TotalBytes+=(UINT64)Length;
+  while (Left>=64u) {
+    NcSha256Compress(S,P);
+    P+=64u;
+    Left-=64u;
+  }
+  for(I=0u;I<Left;I++) S->Pending[I]=P[I];
+  S->Used=Left;
 }
 static inline void NcSha256Final(NC_SHA256_CONTEXT *S, UINT8 Output[NC_SHA256_BYTES]) {
   UINT64 Bits=S->TotalBytes*8ull;
