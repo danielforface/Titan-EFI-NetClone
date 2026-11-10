@@ -375,3 +375,16 @@ with 100% FLUSHED acknowledgements for both receivers. This test exercises
 reordering plus synchronous BlockIo writes while multicast is in flight.
 It remains a bounded emulation test; the real 88MiB hardware stall still
 requires a single-target physical regression before fleet deployment.
+
+## UDP4 TX firmware watchdog (Nov 10)
+
+The multicast sender's previous polling loop could wait indefinitely
+for a token completion. Each packet now has a 3-second firmware TX deadline,
+and retries up to three times with **the same** sequence number. The
+receiver's ordered-replay logic ignores duplicate frames. Before reusing
+stack-allocated packet data, Cancel is issued and the completion token is
+drained. A broken UEFI that fails to retire tokens after Cancel and
+Configure(NULL) triggers a visible fail-stopped diagnostic rather than a
+use-after-free. Client feedback/control TX also drains its token before
+closing the completion event. These guard against a plausible source of
+the physical 88MiB hang, without claiming the cause has been proven.

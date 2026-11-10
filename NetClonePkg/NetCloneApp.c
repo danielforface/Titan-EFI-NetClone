@@ -3312,6 +3312,48 @@ STATIC VOID NetCloneTryLoadFileSystemDriver(IN EFI_HANDLE ImageHandle)
 // }
 
 // החלף את הפונקציה הקיימת בקוד הזה:
+
+/* Prevent unbounded firmware UDP4 transmit waits. Tokens must be retired
+ * before any memory or event referenced by the TX operation goes away. */
+#define NC_STREAM_TX_TIMEOUT_US 3000000ull
+#define NC_STREAM_TX_ATTEMPTS 3u
+#define NC_TX_DRAIN_TIMEOUT_US 500000ull
+
+STATIC EFI_STATUS NetCloneUdp4CancelAndDrain(
+    IN EFI_UDP4_PROTOCOL *Udp4, IN OUT EFI_UDP4_COMPLETION_TOKEN *Token)
+{
+  UINT64 Start;
+  if (Udp4 == NULL || Token == NULL) return EFI_INVALID_PARAMETER;
+  if (Token->Status != EFI_NOT_READY) return Token->Status;
+  (VOID) Udp4->Cancel(Udp4, Token);
+  Start = NetCloneGetTimeUs();
+  while (Token->Status == EFI_NOT_READY &&
+         NetCloneGetTimeUs() - Start < NC_TX_DRAIN_TIMEOUT_US)
+  {
+    (VOID) Udp4->Poll(Udp4);
+    gBS->Stall(25u);
+  }
+  if (Token->Status != EFI_NOT_READY) return Token->Status;
+  Print(L"UDP_TX_DRAIN: Cancel unacknowledged; resetting UDP child.\n");
+  (VOID) Udp4->Configure(Udp4, NULL);
+  Start = NetCloneGetTimeUs();
+  while (Token->Status == EFI_NOT_READY &&
+         NetCloneGetTimeUs() - Start < NC_TX_DRAIN_TIMEOUT_US)
+  {
+    (VOID) Udp4->Poll(Udp4);
+    gBS->Stall(25u);
+  }
+  if (Token->Status == EFI_NOT_READY)
+  {
+    /* Firmware still owns the stack-based token/packet buffers. Returning
+     * would be a use-after-return/DMA-lifetime violation. Fail stopped. */
+    Print(L"FATAL_UDP_FIRMWARE: pending TX token survives cancel and reset.\n");
+    Print(L"Power-cycle this station. No completion or reboot authorization.\n");
+    for (;;) gBS->Stall(1000000u);
+  }
+  return Token->Status;
+}
+
 STATIC EFI_STATUS NetCloneUdp4SendPacket(
     IN EFI_UDP4_PROTOCOL *Udp4,
     IN EFI_EVENT TxEvent,
@@ -3321,96 +3363,99 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
     IN UINT32 PayloadSize)
 {
   EFI_STATUS Status;
-  EFI_UDP4_COMPLETION_TOKEN TxToken;
+  EFI_UDP4_COMPLETION_TOKEN Token;
   EFI_UDP4_TRANSMIT_DATA *TxData;
   UINT8 Header[NETCLONE_HEADER_SIZE];
+  UINT8 Raw[sizeof(EFI_UDP4_TRANSMIT_DATA) + sizeof(EFI_UDP4_FRAGMENT_DATA)];
+  EFI_UDP4_SESSION_DATA Session;
+  UINTN Attempt;
   UINTN PacketSize;
-  EFI_UDP4_SESSION_DATA SessionData;
-
-  BOOLEAN IsMagic = (PayloadSize == NETCLONE_CALIB_MAGIC_SIZE) ||
-                    (PayloadSize == NETCLONE_BENCH_MAGIC_SIZE) ||
-                    (PayloadSize == NC_STREAM_ZERO_1M_MARKER);
-
-  if ((Udp4 == NULL) || (TxEvent == NULL) || (TxCtx == NULL) || (InOutSeq == NULL))
-  {
+  BOOLEAN Magic = (BOOLEAN)(PayloadSize == NETCLONE_CALIB_MAGIC_SIZE ||
+                             PayloadSize == NETCLONE_BENCH_MAGIC_SIZE ||
+                             PayloadSize == NC_STREAM_ZERO_1M_MARKER);
+  if (Udp4 == NULL || TxEvent == NULL || TxCtx == NULL || InOutSeq == NULL)
     return EFI_INVALID_PARAMETER;
-  }
-
-  if (IsMagic)
-    PacketSize = NETCLONE_HEADER_SIZE;
-  else
-    PacketSize = NETCLONE_HEADER_SIZE + (UINTN)PayloadSize;
-
+  if (!Magic && (PayloadSize > NETCLONE_MAX_PAYLOAD ||
+                 (PayloadSize != 0u && Payload == NULL)))
+    return EFI_INVALID_PARAMETER;
+  PacketSize = NETCLONE_HEADER_SIZE + (Magic ? 0u : (UINTN)PayloadSize);
   NetCloneStoreU64Be(Header, *InOutSeq);
-  NetCloneStoreU32Be(Header + 8, PayloadSize);
-
-  UINT8 TxDataRaw[sizeof(EFI_UDP4_TRANSMIT_DATA) + sizeof(EFI_UDP4_FRAGMENT_DATA)];
-  ZeroMem(TxDataRaw, sizeof(TxDataRaw));
-  TxData = (EFI_UDP4_TRANSMIT_DATA *)TxDataRaw;
-
-  ZeroMem(&SessionData, sizeof(SessionData));
-  // Source port zero is reserved and can be rejected by UEFI UDP4 stacks.
-  // Use the same explicit source port for stream data and EOF retries.
-  SessionData.SourcePort = (UINT16)NETCLONE_UDP_PORT;
-  SessionData.DestinationPort = NETCLONE_UDP_PORT;
-  CopyMem(&SessionData.DestinationAddress, &mMulticastIp, sizeof(EFI_IPv4_ADDRESS));
-
-  TxData->UdpSessionData = &SessionData;
+  NetCloneStoreU32Be(Header + 8u, PayloadSize);
+  ZeroMem(&Session, sizeof(Session));
+  Session.SourcePort = NETCLONE_UDP_PORT;
+  Session.DestinationPort = NETCLONE_UDP_PORT;
+  CopyMem(&Session.DestinationAddress, &mMulticastIp, sizeof(EFI_IPv4_ADDRESS));
+  ZeroMem(Raw, sizeof(Raw));
+  TxData = (EFI_UDP4_TRANSMIT_DATA *)Raw;
+  TxData->UdpSessionData = &Session;
   TxData->DataLength = (UINT32)PacketSize;
-  TxData->FragmentCount = 1;
+  TxData->FragmentCount = 1u;
   TxData->FragmentTable[0].FragmentBuffer = Header;
   TxData->FragmentTable[0].FragmentLength = NETCLONE_HEADER_SIZE;
-  if (!IsMagic && (PayloadSize != 0) && (Payload != NULL))
+  if (!Magic && PayloadSize != 0u)
   {
-    TxData->FragmentCount = 2;
+    TxData->FragmentCount = 2u;
     TxData->FragmentTable[1].FragmentBuffer = (VOID *)Payload;
     TxData->FragmentTable[1].FragmentLength = PayloadSize;
   }
-
-  ZeroMem(&TxToken, sizeof(TxToken));
-  ZeroMem(TxCtx, sizeof(*TxCtx));
-  TxToken.Event = TxEvent;
-  TxToken.Packet.TxData = TxData;
-  TxCtx->Done = FALSE;
-  TxCtx->Token = &TxToken;
-  TxToken.Status = EFI_NOT_READY;
-
-  Status = Udp4->Transmit(Udp4, &TxToken);
-  if (EFI_ERROR(Status))
-    return Status;
-
-  // --- תיקון קריטי: הסרת Stall(10) ---
-  // במקום לחכות, אנחנו עושים Poll אגרסיבי כדי לשחרר את הפאקט מיד
+  for (Attempt = 0u; Attempt < NC_STREAM_TX_ATTEMPTS; Attempt++)
   {
-    UINTN Spin = 0;
-    while (!TxCtx->Done)
+    UINT64 BeginUs;
+    UINTN Spin = 0u;
+    EFI_STATUS PollStatus = EFI_NOT_READY;
+    ZeroMem(&Token, sizeof(Token));
+    ZeroMem(TxCtx, sizeof(*TxCtx));
+    Token.Event = TxEvent;
+    Token.Packet.TxData = TxData;
+    Token.Status = EFI_NOT_READY;
+    TxCtx->Token = &Token;
+    Status = Udp4->Transmit(Udp4, &Token);
+    if (Status == EFI_NOT_READY)
     {
-      Udp4->Poll(Udp4);
-      if (TxToken.Status != EFI_NOT_READY)
-        break;
-
-      // Keep CPU from being a pure busy-spin. Still very fast, but more responsive.
-      Spin++;
-      if ((Spin & 0xFFu) == 0)
+      gBS->Stall(500u); /* token never queued, safe to retry same sequence */
+      continue;
+    }
+    if (EFI_ERROR(Status))
+      return Status;
+    BeginUs = NetCloneGetTimeUs();
+    while (!TxCtx->Done && Token.Status == EFI_NOT_READY)
+    {
+      PollStatus = Udp4->Poll(Udp4);
+      if (EFI_ERROR(PollStatus) && PollStatus != EFI_NOT_READY) break;
+      if (NetCloneGetTimeUs() - BeginUs >= NC_STREAM_TX_TIMEOUT_US) break;
+      if ((++Spin & 255u) == 0u) gBS->Stall(1u);
+    }
+    if (Token.Status == EFI_SUCCESS)
+    {
+      if (gServerStats != NULL && gServerStats->McastSending && !Magic)
       {
-        gBS->Stall(1);
+        gServerStats->McastPacketsSent++;
+        gServerStats->McastBytesSent += (UINT64)PayloadSize;
       }
+      (*InOutSeq)++;
+      return EFI_SUCCESS;
     }
-  }
-  // -------------------------------------
-
-  Status = TxToken.Status;
-  if (!EFI_ERROR(Status))
-  {
-    if (gServerStats != NULL && gServerStats->McastSending && !IsMagic)
+    if (Token.Status == EFI_NOT_READY)
     {
-      gServerStats->McastPacketsSent++;
-      gServerStats->McastBytesSent += (UINT64)PayloadSize;
+      Print(L"SERVER_TX_WATCHDOG seq=%lu try=%u poll=%r; cancel + replay\n",
+            *InOutSeq, (UINT32)(Attempt + 1u), PollStatus);
+      (VOID) NetCloneUdp4CancelAndDrain(Udp4, &Token);
+      /* Reset on failed drain leaves the socket unconfigured. Fail closed. */
+      if (PollStatus != EFI_NOT_READY && EFI_ERROR(PollStatus))
+        return PollStatus;
+      gBS->Stall(500u);
+      continue;
     }
-    (*InOutSeq)++;
+    Print(L"SERVER_TX_ERROR seq=%lu try=%u status=%r\n",
+          *InOutSeq, (UINT32)(Attempt + 1u), Token.Status);
+    if (Token.Status != EFI_ABORTED && Token.Status != EFI_TIMEOUT)
+      return Token.Status;
+    gBS->Stall(500u);
   }
-  return Status;
+  Print(L"SERVER_TX_RETRIES_EXHAUSTED seq=%lu; no EOF/success\n", *InOutSeq);
+  return EFI_TIMEOUT;
 }
+
 // All parts of a raw image are counted without loading them into RAM.
 // An unknown or incomplete multipart image is not assigned a fabricated
 // percent; it is rejected before destructive multicast begins.
@@ -5984,14 +6029,15 @@ STATIC EFI_STATUS NetCloneUdp4SendBlockingFrom(
       gBS->Stall(50);
     }
 
-    gBS->CloseEvent(Event);
-
     if (Token.Status == EFI_NOT_READY)
     {
-      (VOID) Udp4->Cancel(Udp4, &Token);
-      NC_LOG_ERR(NC_E_UDP_TX_TIMEOUT, EFI_TIMEOUT, L"UDP4 tx completion timeout");
+      /* The event and stack TX state must remain alive through cancellation. */
+      (VOID) NetCloneUdp4CancelAndDrain(Udp4, &Token);
+      gBS->CloseEvent(Event);
+      NC_LOG_ERR(NC_E_UDP_TX_TIMEOUT, EFI_TIMEOUT, L"UDP4 control tx timeout/cancelled");
       return EFI_TIMEOUT;
     }
+    gBS->CloseEvent(Event);
     if (EFI_ERROR(Token.Status))
     {
       NC_LOG_ERR(NC_E_UDP_TX_TOKEN_FAIL, Token.Status, L"UDP4 tx completion token failed");
