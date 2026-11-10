@@ -45,4 +45,6 @@
   gEfiPartTypeUnusedGuid
   gEfiDiskInfoAhciInterfaceGuid
   gEfiDiskInfoIdeInterfaceGuid
+  gEfiDiskInfoUsbInterfaceGuid
+  gEfiDiskInfoScsiInterfaceGuid
   gEfiFileSystemInfoGuid
