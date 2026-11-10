@@ -115,7 +115,14 @@ jobs:
           cp NetCloneApp-CI.efi NetCloneApp.efi
           python setup_env.py --source-mb 8 --dest-mb 8
       - name: Two-client multicast restore and source/destination SHA-256 comparison
-        run: python test_runner.py --no-build --clients 2 --timeout 180
+        run: |
+          python test_runner.py --no-build --clients 2 --timeout 180
+          cp virtual_lab/report.json virtual_lab/report_raw.json
+          cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_raw.txt
+          cp virtual_lab/logs/client_log.txt virtual_lab/logs/client_raw.txt
+          cp virtual_lab/logs/client2_log.txt virtual_lab/logs/client2_raw.txt
+          python test_runner.py --no-build --clients 2 --timeout 180 --sparse-image
+          cp virtual_lab/report.json virtual_lab/report_sparse.json
       - name: Upload QEMU report and text logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -123,6 +130,8 @@ jobs:
           name: NetClone-QEMU-Diagnostics
           path: |
             virtual_lab/report.json
+            virtual_lab/report_raw.json
+            virtual_lab/report_sparse.json
             virtual_lab/logs/*.txt
           if-no-files-found: ignore
           retention-days: 14

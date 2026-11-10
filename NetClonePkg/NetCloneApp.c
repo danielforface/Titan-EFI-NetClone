@@ -4100,6 +4100,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           if (ZeroExtent && Stats != NULL)
           {
             Stats->McastZeroBytesElided += This;
+            if (Stats->McastZeroBytesElided == This)
+              Print(L"SERVER_ZERO_RUN_V2 first sequenced 1MiB zero extent\n");
             if ((Stats->McastZeroBytesElided % (16ull * 1024ull * 1024ull)) == 0ull)
             {
               Stats->ProgressRevision++;
@@ -11768,6 +11770,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINT64 LastRxDiagUs;
   UINT64 LastTailNackUs;
   UINT32 TailProbeCount;
+  UINT64 ZeroRunCount;
   UINT64 LastReadySentUs;
   UINT64 LastFeedbackSentUs;
   UINT64 WorkerPollCalls;
@@ -11835,6 +11838,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   LastRxDiagUs = 0;
   LastTailNackUs = 0ull;
   TailProbeCount = 0u;
+  ZeroRunCount = 0ull;
   LastReadySentUs = 0;
   LastFeedbackSentUs = 0;
   gNetCloneClientNackRequests = 0u;
@@ -12500,6 +12504,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         {
           UINT64 RemainingZero = NC_STREAM_ZERO_1M_BYTES;
           UINTN SectorBytes = BlockIo->Media->BlockSize;
+          if (ZeroRunCount == 0ull)
+            Print(L"RECEIVER_ZERO_RUN_V2 first sequenced extent=1 MiB\n");
           if (SectorBytes == 0u ||
               !NcStreamZeroRunFits(ExpectedImageBytes,
                                    BytesScheduled, (UINT64)DiskOffset) ||
@@ -12550,6 +12556,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
               CopyMem(NetBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, Tail);
             DiskOffset = Tail;
           }
+          ZeroRunCount++;
           ReorderValid[RSlot] = FALSE;
           ExpectedSeq++;
           LastRealProgressUs = NetCloneGetTimeUs();

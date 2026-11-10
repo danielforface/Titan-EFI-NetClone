@@ -704,6 +704,7 @@ def main() -> int:
     ap.add_argument("--build-cmd", default="build.cmd" if _is_windows() else "./build.sh")
     ap.add_argument("--timeout", type=int, default=240, help="Max seconds to wait for test")
     ap.add_argument("--clients", type=int, choices=[1, 2], default=2, help="Number of client VMs (1 or 2)")
+    ap.add_argument("--sparse-image", action="store_true", help="Test sequenced v2 zero extents with disposable sparse source")
     ap.add_argument(
         "--auto-enable-network-stack",
         action="store_true",
@@ -731,6 +732,33 @@ def main() -> int:
         raise FileNotFoundError("Missing disks. Run setup_env.py first.")
     if args.clients == 2 and not dest2_img.is_file():
         raise FileNotFoundError("Missing dest2.img for 2-client run. Re-run setup_env.py.")
+
+    if args.sparse_image:
+        import struct
+        total = source_img.stat().st_size
+        if total < 6 * 1024 * 1024 or total % 512 != 0:
+            raise ValueError("--sparse-image requires a >=6 MiB, sector-aligned source")
+        prefix = 1024 * 1024
+        hole = 4 * 1024 * 1024
+        with source_img.open("r+b") as f:
+            f.seek(prefix)
+            f.write(b"\x00" * hole)
+        with source_img.open("rb") as f:
+            beginning = f.read(prefix)
+            f.seek(prefix + hole)
+            ending = f.read()
+        sparse_path = VMFS_SERVER / "source.img"
+        with sparse_path.open("wb") as out:
+            out.write(struct.pack("<8sIIQ", b"NCLSPRS1", 1, 512, total))
+            out.write(struct.pack("<II", 1, len(beginning)))
+            out.write(beginning)
+            out.write(struct.pack("<II", 0, hole))
+            out.write(struct.pack("<II", 1, len(ending)))
+            out.write(ending)
+            out.write(struct.pack("<II", 2, 0))
+        print(f"[qemu] v2 sparse source: {total} expanded bytes, "
+              f"{sparse_path.stat().st_size} stored bytes, 4MiB ZERO",
+              flush=True)
 
     server_vars = OVMF_DIR / "OVMF_SERVER_VARS.fd"
     client_vars = OVMF_DIR / "OVMF_CLIENT_VARS.fd"
@@ -1058,6 +1086,11 @@ def main() -> int:
         for path in contract_clients
     )
     logs_ok = not server_scan["errors"] and not client1_scan["errors"] and (True if args.clients == 1 else not client2_scan["errors"])
+    zero_marker_ok = not args.sparse_image or (
+        "SERVER_ZERO_RUN_V2" in server_log.read_text(encoding="utf-8", errors="ignore")
+        and all("RECEIVER_ZERO_RUN_V2" in path.read_text(encoding="utf-8", errors="ignore")
+                for path in [client1_log] + ([client2_log] if args.clients == 2 else []))
+    )
 
     # Verify native UEFI visual evidence from the actual server serial log,
     # not from a synthetic HTML mock or the server's own TX byte counter.
@@ -1102,7 +1135,7 @@ def main() -> int:
     )
     success = (
         (run_error is None) and integrity_ok and logs_ok
-        and stream_length_announced and firmware_source_digest_ok
+        and stream_length_announced and firmware_source_digest_ok and zero_marker_ok
         and fleet_ui["has_progress"]
         and fleet_ui["has_flushed_receipts"]
     )

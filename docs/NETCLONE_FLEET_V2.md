@@ -327,3 +327,12 @@ invalidated until it has been fully consumed. The receiver now issues a
 bounded 2s-period tail NACK if a started stream becomes idle for >1.5s,
 including the case where no subsequent sequence exists to prove a gap.
 A 120s hard stall limit remains; no automatic reboot or false completion.
+
+## RAW and v2 SPARSE QEMU qualification
+
+A single CI job runs two 8MiB two-client QEMU restores: unchanged RAW plus
+SPARSE v1 with a 4MiB ZERO record and DATA before/after. The sparse test
+requires direct firmware logs showing a v2 ZERO packet actually processed
+by the server and each receiver, an exact announced length, and independent
+Python disk SHA256 equality. Reports/logs retained separately. This remains
+a small emulated test, not proof of 500GB physical disk throughput.
