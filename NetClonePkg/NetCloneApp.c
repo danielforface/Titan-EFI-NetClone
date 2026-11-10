@@ -28,6 +28,8 @@
 #include <Protocol/ServiceBinding.h>
 #include <Protocol/Udp4.h>
 #include <Protocol/BlockIo2.h>
+#include <Protocol/DiskInfo.h>
+#include <Guid/FileSystemInfo.h>
 
 #include <Protocol/PciIo.h>
 
@@ -181,6 +183,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #include "NetCloneStreamContract.h"
 #include "NetCloneImageManifest.h"
 #include "NetCloneHardwarePolicy.h"
+#include "NetCloneRestoreGuard.h"
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -1550,14 +1553,23 @@ STATIC EFI_STATUS NetCloneMpReaderRead(IN OUT NETCLONE_MP_READER *R, IN OUT UINT
 
     if (ReadSize == 0)
     {
-      // Try next part.
+      // A missing successor is EOF; an I/O error is NOT EOF.
+      if (R->PartIndex >= 999u)
+      {
+        *InOutSize = GotTotal;
+        return EFI_COMPROMISED_DATA;
+      }
       R->PartIndex++;
       Status = NetCloneMpReaderOpenPart(R);
-      if (EFI_ERROR(Status))
+      if (Status == EFI_NOT_FOUND)
       {
-        // No next part => EOF.
         *InOutSize = GotTotal;
         return EFI_SUCCESS;
+      }
+      if (EFI_ERROR(Status))
+      {
+        *InOutSize = GotTotal;
+        return Status;
       }
       continue;
     }
@@ -7888,6 +7900,112 @@ STATIC BOOLEAN NetCloneEndsWithInsensitive(IN CONST CHAR16 *Str, IN CONST CHAR16
   return TRUE;
 }
 
+
+/* Disk identity is obtained from firmware only. Raw disks cannot in general
+ * expose "used bytes" (encrypted/unsupported file systems are opaque). */
+STATIC EFI_HANDLE gNcBootVolumeHandle = NULL;
+STATIC EFI_HANDLE gNcImageSourceVolumeHandle = NULL;
+STATIC BOOLEAN NetCloneImageVolumeIsSeparateDisk(IN EFI_HANDLE DiskHandle, IN EFI_HANDLE FsHandle);
+
+STATIC VOID NcAtaString(IN CONST UINT8 *Raw, IN UINTN RawBytes,
+                       OUT CHAR16 *Out, IN UINTN OutChars)
+{
+  UINTN I, Begin, End;
+  if (Out == NULL || OutChars == 0u) return;
+  Out[0] = 0;
+  if (Raw == NULL || RawBytes + 1u > OutChars) return;
+  for (I = 0; I < RawBytes; I++)
+  {
+    UINT8 C = Raw[I ^ 1u]; /* ATA IDENTIFY words contain byte-swapped ASCII. */
+    Out[I] = (C >= 32u && C < 127u) ? (CHAR16)C : L' ';
+  }
+  Out[RawBytes] = 0;
+  Begin = 0;
+  End = RawBytes;
+  while (Begin < End && Out[Begin] == L' ') Begin++;
+  while (End > Begin && Out[End - 1u] == L' ') End--;
+  Out[End] = 0;
+  if (Begin != 0u)
+    CopyMem(Out, Out + Begin, (End - Begin + 1u) * sizeof(CHAR16));
+}
+
+STATIC VOID NetClonePrintDiskIdentity(IN EFI_HANDLE Handle, IN EFI_BLOCK_IO_PROTOCOL *Bio)
+{
+  EFI_DEVICE_PATH_PROTOCOL *Dp = DevicePathFromHandle(Handle);
+  CHAR16 *TextDp = (Dp != NULL) ? ConvertDevicePathToText(Dp, TRUE, TRUE) : NULL;
+  EFI_DISK_INFO_PROTOCOL *Di = NULL;
+  Print(L"      MediaId=%u  LastLBA=%lu  ReadOnly=%u  Present=%u\n",
+        Bio->Media->MediaId, Bio->Media->LastBlock,
+        (UINT32)Bio->Media->ReadOnly, (UINT32)Bio->Media->MediaPresent);
+  Print(L"      Physical path: %s\n", (TextDp != NULL) ? TextDp : L"not available");
+  if (TextDp != NULL) FreePool(TextDp);
+  if (!EFI_ERROR(gBS->HandleProtocol(Handle, &gEfiDiskInfoProtocolGuid, (VOID **)&Di)) &&
+      Di != NULL &&
+      (CompareGuid(&Di->Interface, &gEfiDiskInfoAhciInterfaceGuid) ||
+       CompareGuid(&Di->Interface, &gEfiDiskInfoIdeInterfaceGuid)))
+  {
+    UINT8 Raw[512];
+    UINT32 Size = sizeof(Raw);
+    CHAR16 Model[41], Serial[21];
+    EFI_STATUS Status = Di->Identify(Di, Raw, &Size);
+    if (!EFI_ERROR(Status) && Size >= 94u)
+    {
+      NcAtaString(Raw + 54u, 40u, Model, 41u);
+      NcAtaString(Raw + 20u, 20u, Serial, 21u);
+      Print(L"      ATA model=%s  serial=%s\n", Model, Serial);
+    }
+    else
+      Print(L"      ATA model/serial not exposed by this firmware (%r)\n", Status);
+  }
+  else
+    Print(L"      Model/serial: firmware not exposing ATA identity; use physical path.\n");
+}
+
+/* Enumerate mounted filesystem volumes belonging to this raw disk. Their
+ * usage is per volume, not a claim of full-disk utilization. */
+STATIC VOID NetClonePrintDiskMountedVolumes(IN EFI_HANDLE DiskHandle)
+{
+  EFI_HANDLE *Handles = NULL;
+  UINTN Count = 0, I;
+  UINTN Found = 0;
+  EFI_STATUS Status = gBS->LocateHandleBuffer(
+      ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
+  if (EFI_ERROR(Status)) return;
+  for (I = 0; I < Count; I++)
+  {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+    EFI_FILE_PROTOCOL *Root = NULL;
+    EFI_FILE_SYSTEM_INFO *Info = NULL;
+    UINTN InfoSize = 0;
+    if (NetCloneImageVolumeIsSeparateDisk(DiskHandle, Handles[I]))
+      continue;
+    if (EFI_ERROR(gBS->HandleProtocol(Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) || Fs == NULL)
+      continue;
+    if (EFI_ERROR(Fs->OpenVolume(Fs, &Root)) || Root == NULL)
+      continue;
+    Status = Root->GetInfo(Root, &gEfiFileSystemInfoGuid, &InfoSize, NULL);
+    if (Status == EFI_BUFFER_TOO_SMALL && InfoSize >= sizeof(EFI_FILE_SYSTEM_INFO))
+    {
+      Info = AllocateZeroPool(InfoSize);
+      if (Info != NULL &&
+          !EFI_ERROR(Root->GetInfo(Root, &gEfiFileSystemInfoGuid, &InfoSize, Info)) &&
+          Info->VolumeSize >= Info->FreeSpace)
+      {
+        Print(L"      Volume %s: used=%lu MiB / %lu MiB  free=%lu MiB\n",
+              Info->VolumeLabel,
+              (Info->VolumeSize - Info->FreeSpace) >> 20,
+              Info->VolumeSize >> 20, Info->FreeSpace >> 20);
+        Found++;
+      }
+    }
+    if (Info != NULL) FreePool(Info);
+    (VOID)Root->Close(Root);
+  }
+  if (Handles != NULL) FreePool(Handles);
+  if (Found == 0)
+    Print(L"      Filesystem utilization: unavailable (raw, encrypted or unsupported).\n");
+}
+
 STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDLE *OutHandle, OUT EFI_BLOCK_IO_PROTOCOL **OutBlockIo)
 {
   EFI_STATUS Status;
@@ -7925,8 +8043,17 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
     {
       continue;
     }
-    if (BlockIo->Media->RemovableMedia || BlockIo->Media->LogicalPartition)
+    if (BlockIo->Media->RemovableMedia || BlockIo->Media->LogicalPartition ||
+        !BlockIo->Media->MediaPresent || (Destructive && BlockIo->Media->ReadOnly))
+      continue;
+    if (Destructive &&
+        ((gNcBootVolumeHandle != NULL &&
+          !NetCloneImageVolumeIsSeparateDisk(Handles[Index], gNcBootVolumeHandle)) ||
+         (gNcImageSourceVolumeHandle != NULL &&
+          !NetCloneImageVolumeIsSeparateDisk(Handles[Index], gNcImageSourceVolumeHandle))))
     {
+      Print(L"PROTECTED_DISK_EXCLUDED: boot or source image volume
+");
       continue;
     }
 
@@ -7956,6 +8083,8 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
             Bytes / (1024ull * 1024ull),
             CandidateBios[Index]->Media->BlockSize,
             CandidateBios[Index]->Media->IoAlign);
+      NetClonePrintDiskIdentity(Candidates[Index], CandidateBios[Index]);
+      NetClonePrintDiskMountedVolumes(Candidates[Index]);
      }
 
     Print(L"Choice (press 0-%u, Enter is not accepted): ", (UINT32)(CandidateCount - 1));
@@ -7972,8 +8101,10 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
     {
       EFI_INPUT_KEY Confirm;
       Print(L"WARNING: Disk [%u] will be OVERWRITTEN. Press uppercase W to authorize: ", (UINT32)Chosen);
-      Confirm = NetCloneReadKey();
-      if (Confirm.UnicodeChar != L'W')
+      do {
+        Confirm = NetCloneReadKey();
+      } while (Confirm.UnicodeChar == L'\r' || Confirm.UnicodeChar == L'\n');
+      if (Confirm.UnicodeChar != L'W' && Confirm.UnicodeChar != L'w')
       {
         Print(L"Cancelled: destructive write was not authorized.\n");
         return EFI_ABORTED;
@@ -8633,9 +8764,18 @@ STATIC EFI_STATUS NetCloneCreateImageToFile(
     }
   }
 
+  if (!EFI_ERROR(Status) && DoneBytes != TotalBytes)
+  {
+    Status = EFI_COMPROMISED_DATA;
+    Print(L"BACKUP_INCOMPLETE: copied=%lu expected=%lu\n", DoneBytes, TotalBytes);
+  }
   if (!EFI_ERROR(Status))
   {
-    Print(L"Image creation complete: %lu MiB\n", DoneBytes / (1024ull * 1024ull));
+    Status = Mp.File->Flush(Mp.File);
+    if (EFI_ERROR(Status))
+      Print(L"BACKUP_FILE_FLUSH_FAILED=%r\n", Status);
+    else
+      Print(L"Image creation complete: %lu MiB (file flushed)\n", DoneBytes / (1024ull * 1024ull));
   }
 
   NetCloneFreeBuffer(&Buf);
@@ -8865,14 +9005,31 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
       NetCloneMpReaderClose(&Mp);
       return EFI_BAD_BUFFER_SIZE;
     }
+    if (DiskBytes > (BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize)
+    {
+      Print(L"REFUSED: expanded sparse image %lu exceeds target capacity.\n", DiskBytes);
+      NetCloneMpReaderClose(&Mp);
+      return EFI_VOLUME_FULL;
+    }
     Print(L"Format: sparse\n");
     Print(L"Disk bytes in image: %lu MiB\n", DiskBytes / (1024ull * 1024ull));
   }
   else
   {
-    Print(L"Format: raw (multipart supported)\n");
-    Print(L"Note: raw restore from multipart does not precompute total size.\n");
     FileSize = 0;
+    Status = NetCloneRawImageSize(Root, Path, &FileSize);
+    if (EFI_ERROR(Status) || FileSize == 0ull ||
+        FileSize % (UINT64)BlockSize != 0ull ||
+        FileSize > (BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize)
+    {
+      Print(L"REFUSED: RAW image multipart size invalid: bytes=%lu status=%r\n", FileSize, Status);
+      NetCloneMpReaderClose(&Mp);
+      return EFI_COMPROMISED_DATA;
+    }
+    Print(L"Format: raw multipart source=%lu MiB; target=%lu MiB\n",
+          FileSize >> 20, ((BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize) >> 20);
+    if (FileSize != (BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize)
+      Print(L"WARNING: source RAW smaller than disk. Tail will not be overwritten.\n");
   }
 
   Status = NetCloneAllocAlignedPages(4u * 1024u * 1024u, BlockIo->Media->IoAlign, &Buf);
@@ -8896,7 +9053,13 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
       }
       if (ReadSize == 0)
       {
-        Status = EFI_SUCCESS;
+        Status = NcRestoreRawSourceComplete(FileSize, DoneBytes, (UINT32)BlockSize) ? EFI_SUCCESS : EFI_COMPROMISED_DATA;
+        if (EFI_ERROR(Status)) Print(L"RAW_SOURCE_SHORT expected=%lu wrote=%lu\n", FileSize, DoneBytes);
+        break;
+      }
+      if (ReadSize > FileSize - DoneBytes)
+      {
+        Status = EFI_COMPROMISED_DATA;
         break;
       }
       if ((ReadSize % BlockSize) != 0)
@@ -9034,10 +9197,44 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
     }
   }
 
+  if (!EFI_ERROR(Status) && IsSparse)
+  {
+    NETCLONE_SPARSE_REC FinalRec;
+    UINTN FinalSize = sizeof(FinalRec);
+    UINTN ExtraSize = 1u;
+    UINT8 Extra = 0u;
+    Status = NetCloneMpReaderRead(&Mp, &FinalSize, &FinalRec);
+    if (EFI_ERROR(Status) || FinalSize != sizeof(FinalRec) ||
+        !NcRestoreSparseSourceComplete(DiskBytes, DoneBytes, BytesWritten,
+               (UINT32)BlockSize, FinalRec.Kind, FinalRec.Length))
+    {
+      Print(L"SPARSE_INCOMPLETE: expanded=%lu expected=%lu written=%lu status=%r\n",
+            DoneBytes, DiskBytes, BytesWritten, Status);
+      Status = EFI_COMPROMISED_DATA;
+    }
+    else
+    {
+      Status = NetCloneMpReaderRead(&Mp, &ExtraSize, &Extra);
+      if (EFI_ERROR(Status) || ExtraSize != 0u)
+      {
+        Print(L"SPARSE_TRAILING_BYTES_OR_PART_ERROR\n");
+        Status = EFI_COMPROMISED_DATA;
+      }
+    }
+  }
+  if (!EFI_ERROR(Status) && !IsSparse && BytesWritten != FileSize)
+  {
+    Print(L"RAW_INCOMPLETE: written=%lu expected=%lu\n", BytesWritten, FileSize);
+    Status = EFI_COMPROMISED_DATA;
+  }
   if (!EFI_ERROR(Status))
   {
-    (VOID) BlockIo->FlushBlocks(BlockIo);
-    Print(L"RESTORE COMPLETE. Total written: %lu MiB\n", BytesWritten / (1024ull * 1024ull));
+    Status = BlockIo->FlushBlocks(BlockIo);
+    if (EFI_ERROR(Status))
+      Print(L"RESTORE_FLUSH_FAILED=%r (not complete)\n", Status);
+    else
+      Print(L"RESTORE COMPLETE. Total written: %lu MiB (flush OK)\n",
+            BytesWritten / (1024ull * 1024ull));
   }
 
   NetCloneFreeBuffer(&Buf);
@@ -12157,6 +12354,14 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   EFI_HANDLE UdpChild;
   EFI_UDP4_PROTOCOL *Udp4;
 
+  // Protect the EFI boot device itself when choosing destructive targets.
+  // PXE boot devices are NICs and cannot match an NVMe physical disk path.
+  {
+    EFI_LOADED_IMAGE_PROTOCOL *Loaded = NULL;
+    if (!EFI_ERROR(gBS->HandleProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid,
+                                      (VOID **)&Loaded)) && Loaded != NULL)
+      gNcBootVolumeHandle = Loaded->DeviceHandle;
+  }
   // Best-effort: load optional filesystem driver (e.g., NTFS) from boot device.
   NetCloneTryLoadFileSystemDriver(ImageHandle);
 
@@ -12226,47 +12431,52 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   {
     EFI_HANDLE DiskHandle;
     EFI_BLOCK_IO_PROTOCOL *BlockIo;
+    CHAR16 *ImgPath = NULL;
     DiskHandle = NULL;
     BlockIo = NULL;
-    Status = NetCloneSelectTargetDisk(TRUE, &DiskHandle, &BlockIo);
-    if (EFI_ERROR(Status))
-    {
-      NC_LOG_ERR(NC_E_DISK_SELECT_FAILED, Status, L"Disk selection failed");
-      Print(L"Disk selection failed: %r\n", Status);
-      NetClonePause();
-      return Status;
-    }
-    NetClonePrintDiskInfo(DiskHandle, BlockIo);
-
-    CHAR16 *ImgPath;
     FsHandle = NULL;
     Root = NULL;
-    ImgPath = NULL;
-
+    // Select the IMAGE FIRST so the containing physical disk is excluded
+    // from destructive disk choices, not merely checked after selection.
     Status = NetCloneSelectFileSystem(&FsHandle, &Root, FALSE);
     if (EFI_ERROR(Status))
     {
       NC_LOG_ERR(NC_E_FS_SELECT_FAILED, Status, L"Volume selection failed");
-      Print(L"Volume selection failed: %r\n", Status);
       NetClonePause();
       return Status;
     }
-
-    if (!NetCloneImageVolumeIsSeparateDisk(DiskHandle, FsHandle))
+    Status = NetClonePickImageFileFromRoot(Root, &ImgPath);
+    if (EFI_ERROR(Status) || ImgPath == NULL)
     {
-      Print(L"REFUSED: image file is on the disk to be overwritten (or topology is unknown).\n");
+      Print(L"Image selection failed: %r\n", Status);
+      (VOID) Root->Close(Root);
+      NetClonePause();
+      return EFI_ERROR(Status) ? Status : EFI_NOT_FOUND;
+    }
+    gNcImageSourceVolumeHandle = FsHandle;
+    Status = NetCloneSelectTargetDisk(TRUE, &DiskHandle, &BlockIo);
+    gNcImageSourceVolumeHandle = NULL;
+    if (EFI_ERROR(Status))
+    {
+      Print(L"Destination disk selection rejected: %r\n", Status);
+      FreePool(ImgPath);
+      (VOID) Root->Close(Root);
+      NetClonePause();
+      return Status;
+    }
+    // Redundant independent safety check, even if target list filtering fails.
+    if (!NetCloneImageVolumeIsSeparateDisk(DiskHandle, FsHandle) ||
+        (gNcBootVolumeHandle != NULL &&
+         !NetCloneImageVolumeIsSeparateDisk(DiskHandle, gNcBootVolumeHandle)))
+    {
+      Print(L"REFUSED: target contains image or EFI boot device.\n");
+      FreePool(ImgPath);
       (VOID) Root->Close(Root);
       return EFI_SECURITY_VIOLATION;
     }
-    Status = NetClonePickImageFileFromRoot(Root, &ImgPath);
-    if (!EFI_ERROR(Status) && ImgPath != NULL)
-    {
-      Status = NetCloneRestoreFromImageFile(BlockIo, Root, ImgPath);
-    }
-    if (ImgPath != NULL)
-    {
-      FreePool(ImgPath);
-    }
+    NetClonePrintDiskInfo(DiskHandle, BlockIo);
+    Status = NetCloneRestoreFromImageFile(BlockIo, Root, ImgPath);
+    FreePool(ImgPath);
     (VOID) Root->Close(Root);
   }
   else if (Key.UnicodeChar == L'3')

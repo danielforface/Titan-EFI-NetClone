@@ -202,3 +202,23 @@ disposable-disk test; a failure to receive any UDP frames requires isolation
 of UDP/9002 and multicast/9000 before attempting additional disks.
 Do not deploy to valuable disks or enable auto-reboot until the manifest,
 read-back digest, authenticated ACK and physical fault gates are complete.
+
+## Physical-lab rescue: storage and source-image safety (phase pending CI)
+
+The local restore selects the image filesystem and filename **before** offering
+any destructive disk choice. Physical disks which contain the image volume or
+EFI boot volume are not listed as target candidates, with an independent
+check before writes. The inventory shows byte capacity, logical sectors,
+MediaId, read-only/medium status, the physical device path (including NVMe EUI
+when firmware reports it), ATA model/serial if DiskInfo supports IDENTIFY,
+and per-mounted-volume used/free values if a readable filesystem is available.
+Raw physical disk filesystem usage is NOT inferred when unavailable.
+
+Legacy RAW multipart restore now precomputes source sizes, validates target
+capacity and sector alignment, distinguishes next-part I/O errors from EOF,
+requires byte-exact count, and checks FlushBlocks. Sparse restore enforces
+expanded disk capacity, record integrity, final EOF marker, no trailing bytes,
+exact reconstructed/written length, and successful FlushBlocks. Backup output
+requires complete source length and a successful final file Flush. Old
+incomplete RAW files without a trusted manifest cannot be proven to represent
+an entire original disk; do not reuse suspected 64MiB images as verified clones.

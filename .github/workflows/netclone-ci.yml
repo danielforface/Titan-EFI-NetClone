@@ -43,6 +43,8 @@ jobs:
           /tmp/netclone-manifest
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/hardware_policy_native.c -o /tmp/netclone-hardware-policy
           /tmp/netclone-hardware-policy
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/restore_guard_native.c -o /tmp/netclone-restore-guard
+          /tmp/netclone-restore-guard
       - name: Native per-client progress and 50/128 station dashboard math
         if: runner.os == 'Linux'
         run: |
