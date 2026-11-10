@@ -183,3 +183,22 @@ session ID, SHA-256 and source revision; its codec and SHA vectors have native
 unit tests. **This candidate is not yet on the wire.** No receiver currently
 trusts or verifies that digest, no peer is authenticated, and automatic reboot
 remains disabled. Deploy only on isolated, disposable-target test networks.
+
+## Physical lab field finding: 2026-11-10 (not a release certification)
+
+A physical PXE client displayed `FastNvmeInitFromPciIo ... Identify controller failed: Time out`
+followed by `RX_DIAG ... completed=0 framed=0`. These are **separate failure
+surfaces**: no UDP multicast RX has been demonstrated, and the experimental
+NVMe PCI/MMIO path attempted a controller reset on a firmware-owned device.
+The direct NVMe path is now disabled by `NetCloneHardwarePolicy.h`, with
+`STORAGE_POLICY=UEFI_BLOCK_IO` emitted on each client. Disk access remains
+through standard UEFI BlockIo/BlockIo2; this does not certify a hardware restore.
+
+Client diagnostics now include its effective UDP4 IPv4 address and READY
+transmit success/failure counters. A DHCP lease or PXE TFTP transfer is **not**
+equivalent to a receiver READY registration. On the server, confirm
+`READY_ACTIVE=1 REQUIRED=1` with the R command before S in a single-client
+disposable-disk test; a failure to receive any UDP frames requires isolation
+of UDP/9002 and multicast/9000 before attempting additional disks.
+Do not deploy to valuable disks or enable auto-reboot until the manifest,
+read-back digest, authenticated ACK and physical fault gates are complete.

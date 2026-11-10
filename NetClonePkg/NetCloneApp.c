@@ -180,6 +180,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #include "NetCloneProgress.h"
 #include "NetCloneStreamContract.h"
 #include "NetCloneImageManifest.h"
+#include "NetCloneHardwarePolicy.h"
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -9457,6 +9458,25 @@ STATIC EFI_STATUS NetCloneOpenUdp4(OUT EFI_HANDLE *OutChildHandle, OUT EFI_UDP4_
     return Status;
   }
 
+  {
+    EFI_UDP4_CONFIG_DATA Effective;
+    EFI_STATUS IpStatus;
+    ZeroMem(&Effective, sizeof(Effective));
+    IpStatus = Udp4->GetModeData(Udp4, &Effective, NULL, NULL, NULL);
+    if (!EFI_ERROR(IpStatus))
+    {
+      Print(L"CLIENT_NET_CONFIG ip=%u.%u.%u.%u mask=%u.%u.%u.%u udp=%u multicast=239.0.0.1:9000\n",
+            Effective.StationAddress.Addr[0], Effective.StationAddress.Addr[1],
+            Effective.StationAddress.Addr[2], Effective.StationAddress.Addr[3],
+            Effective.SubnetMask.Addr[0], Effective.SubnetMask.Addr[1],
+            Effective.SubnetMask.Addr[2], Effective.SubnetMask.Addr[3],
+            (UINT32)Effective.StationPort);
+    }
+    else
+    {
+      Print(L"CLIENT_NET_CONFIG unavailable=%r\n", IpStatus);
+    }
+  }
   *OutChildHandle = Child;
   *OutUdp4 = Udp4;
   return EFI_SUCCESS;
@@ -11104,6 +11124,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINT64 WorkerPollCalls;
   UINT64 WorkerPollErrors;
   EFI_STATUS WorkerLastPoll;
+  UINT32 ReadySendSuccesses;
+  UINT32 ReadySendFailures;
+  EFI_STATUS ReadySendLastStatus;
 
   // משתנים למצב כיול (Calibration Mode)
   UINT64 CalibTotal = 0;
@@ -11169,6 +11192,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   WorkerPollCalls = 0;
   WorkerPollErrors = 0;
   WorkerLastPoll = EFI_NOT_READY;
+  ReadySendSuccesses = 0u;
+  ReadySendFailures = 0u;
+  ReadySendLastStatus = EFI_NOT_READY;
 
   ZeroMem(&Tank, sizeof(Tank));
   ZeroMem(&Pump, sizeof(Pump));
@@ -11254,7 +11280,12 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     goto ExitRun;
   }
 
-  // If the selected target disk is NVMe, bring up the fast MMIO NVMe path bound to THAT disk.
+  // Physical safety: firmware may own the NVMe controller. No controller
+  // reset or PCI MMIO during standard restores. Use firmware BlockIo/BlockIo2.
+  Print(L"STORAGE_POLICY=UEFI_BLOCK_IO direct_nvme_mmio=%u\n",
+        (UINT32)NETCLONE_ALLOW_DIRECT_NVME_MMIO);
+  // Experimental direct NVMe path is disabled in production builds.
+  // If enabled in a controlled hardware test, bind it only to the selected disk.
   // This avoids accidentally writing to the wrong NVMe controller in multi-disk systems.
   gFastNvmeReady = FALSE;
   ZeroMem(&gFastNvme, sizeof(gFastNvme));
@@ -11266,7 +11297,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
 
     DiskDp = DevicePathFromHandle(DiskHandle);
     NsId = 0;
-    if ((DiskDp != NULL) && NetCloneDevicePathGetNvmeNsId(DiskDp, &NsId))
+    if (NETCLONE_ALLOW_DIRECT_NVME_MMIO != 0u &&
+        (DiskDp != NULL) && NetCloneDevicePathGetNvmeNsId(DiskDp, &NsId))
     {
       PciIo = NetCloneFindPciIoForDevicePath(DiskDp);
       if (PciIo != NULL)
@@ -11394,9 +11426,10 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     if (!RealStreamStarted && NetCloneGetTimeUs() - LastRxDiagUs >= 10000000ull)
     {
       LastRxDiagUs = NetCloneGetTimeUs();
-      Print(L"RX_DIAG workerPolls=%lu workerErr=%lu workerLast=%r completed=%lu framed=%lu worker=%lu overflow=%lu\n",
+      Print(L"RX_DIAG workerPolls=%lu workerErr=%lu workerLast=%r completed=%lu framed=%lu worker=%lu overflow=%lu readyOK=%u readyFail=%u readyLast=%r\n",
             WorkerPollCalls, WorkerPollErrors, WorkerLastPoll,
-            Pump.CompletedTokens, Pump.ValidDatagrams, RxPacketCount, Tank.CriticalOverflow);
+            Pump.CompletedTokens, Pump.ValidDatagrams, RxPacketCount, Tank.CriticalOverflow,
+            ReadySendSuccesses, ReadySendFailures, ReadySendLastStatus);
     }
 
     // Firmware must never wait forever for a missing EOF or missing data.
@@ -11423,7 +11456,19 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         (LastReadySentUs == 0 || NetCloneGetTimeUs() - LastReadySentUs >= 1000000ull))
     {
       LastReadySentUs = NetCloneGetTimeUs();
-      (VOID) NetCloneClientSendReady(Udp4);
+      ReadySendLastStatus = NetCloneClientSendReady(Udp4);
+      if (EFI_ERROR(ReadySendLastStatus))
+      {
+        ReadySendFailures++;
+        if (ReadySendFailures == 1u)
+          Print(L"READY_TX_FAILURE first_status=%r server=192.168.10.1:9002\n", ReadySendLastStatus);
+      }
+      else
+      {
+        ReadySendSuccesses++;
+        if (ReadySendSuccesses == 1u)
+          Print(L"READY_TX_SUCCESS server=192.168.10.1:9002\n");
+      }
     }
 
     // One small feedback frame per second (50 clients -> ~50 UDP/s).
