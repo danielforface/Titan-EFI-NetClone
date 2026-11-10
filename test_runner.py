@@ -1055,6 +1055,16 @@ def main() -> int:
     # Verify native UEFI visual evidence from the actual server serial log,
     # not from a synthetic HTML mock or the server's own TX byte counter.
     server_text = server_log.read_text(encoding="utf-8", errors="ignore")
+    # The SHA-256 implementation running in actual UEFI firmware must agree
+    # with independent Python hashlib on the RAW source image. This is source
+    # preflight evidence, NOT a client-side disk verification or authentication.
+    firmware_digests = re.findall(
+        r"IMAGE_EXPANDED_SHA256=([0-9a-fA-F]{64})\\b", server_text
+    )
+    firmware_source_digest_ok = (
+        len(firmware_digests) == 1
+        and firmware_digests[0].lower() == src_hash.lower()
+    )
     ready_ips = list(dict.fromkeys(re.findall(
         r"READY_REGISTERED (\d+\.\d+\.\d+\.\d+)", server_text
     )))
@@ -1085,7 +1095,8 @@ def main() -> int:
     )
     success = (
         (run_error is None) and integrity_ok and logs_ok
-        and stream_length_announced and fleet_ui["has_progress"]
+        and stream_length_announced and firmware_source_digest_ok
+        and fleet_ui["has_progress"]
         and fleet_ui["has_flushed_receipts"]
     )
 
@@ -1121,6 +1132,8 @@ def main() -> int:
         },
         "integrity": {
             "source_sha256": src_hash,
+            "firmware_expanded_source_sha256": firmware_digests[0] if firmware_digests else "",
+            "firmware_digest_matches_source": firmware_source_digest_ok,
             "client1_dest_sha256": dst1_hash,
             "client2_dest_sha256": dst2_hash,
             "match_all": integrity_ok,
