@@ -5300,6 +5300,8 @@ STATIC VOID NetClonePrintDiskInfo(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROT
   NetClonePrintDiskIdentity(DiskHandle, BlockIo);
   NetClonePrintDiskMountedVolumes(DiskHandle);
 }
+STATIC EFI_INPUT_KEY NetCloneReadKey(VOID);
+
 /* Explicit operator policy for ALL four operating roles.
  * FAST skips cryptographic passes, never structural/length/write/flush checks. */
 STATIC EFI_STATUS NetCloneAskVerificationPolicy(IN CHAR16 Operation)
