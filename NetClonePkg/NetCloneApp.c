@@ -184,6 +184,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #include "NetCloneImageManifest.h"
 #include "NetCloneHardwarePolicy.h"
 #include "NetCloneRestoreGuard.h"
+#include "NetCloneVerificationPolicy.h"
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -486,6 +487,7 @@ STATIC VOID NetCloneServerDashboardRender(
         Mask.Addr[0], Mask.Addr[1], Mask.Addr[2], Mask.Addr[3],
         PoolStart.Addr[3], PoolEnd.Addr[3], (UINT32)LeaseUsed);
   Print(L"Services: DHCP67 PXE4011 TFTP69 CTRL9001 READY9002\n");
+  Print(L"VERIFY=%s (server source only, not client authentication)\n", NcVerifyEnabled(gNcVerification) ? L"ON" : L"OFF");
   Print(L"RECEIVERS ready=%u/%u required   TFTP active=%u\n",
         (UINT32)S->DashReadyActive, (UINT32)S->DashReadyRequired, (UINT32)ActiveTftp);
   Print(L"DHCP rx=%lu offer=%lu ack=%lu   PXE rx=%lu\n",
@@ -3718,9 +3720,15 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   }
   // Preflight both raw and sparse sources *before* announcing a length.
   // This is a content-integrity prerequisite, not sender authentication.
-  if (Stats != NULL) { Stats->PreflightHashedBytes = 0ull; Stats->PreflightActive = TRUE; Stats->ProgressRevision++; }
-  Status = NetCloneHashExpandedImage(&Mp, IsSparse, ExpandedImageBytes,
-                                     IsSparse ? Hdr.BlockSize : 0u, ExpandedDigest, Stats);
+  if (Stats != NULL) { Stats->PreflightHashedBytes = 0ull; Stats->PreflightActive = (BOOLEAN)NcVerifyEnabled(gNcVerification); Stats->ProgressRevision++; }
+  if (NcVerifyEnabled(gNcVerification))
+    Status = NetCloneHashExpandedImage(&Mp, IsSparse, ExpandedImageBytes,
+                                       IsSparse ? Hdr.BlockSize : 0u, ExpandedDigest, Stats);
+  else
+  {
+    Status = EFI_SUCCESS;
+    Print(L"SERVER_FAST_NO_SHA: source preflight skipped\n");
+  }
   if (Stats != NULL) { Stats->PreflightActive = FALSE; Stats->ProgressRevision++; }
   if (EFI_ERROR(Status))
   {
@@ -3730,9 +3738,15 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     NetCloneRetxCacheFree(&Retx);
     return Status;
   }
-  NetClonePrintDigest(ExpandedDigest);
-  if (Stats != NULL) UnicodeSPrint(Stats->UiEvent, sizeof(Stats->UiEvent), L"Image SHA256 preflight OK; multicast preparing");
-  NcSha256Init(&TransmittedSha);
+  if (NcVerifyEnabled(gNcVerification))
+  {
+    NetClonePrintDigest(ExpandedDigest);
+    NcSha256Init(&TransmittedSha);
+  }
+  if (Stats != NULL)
+    UnicodeSPrint(Stats->UiEvent, sizeof(Stats->UiEvent),
+                   NcVerifyEnabled(gNcVerification) ? L"Source SHA256 OK; transmitting" :
+                   L"FAST / SHA disabled; transmitting");
   Status = NetCloneMpReaderReset(&Mp);
   if (!EFI_ERROR(Status) && IsSparse)
   {
@@ -3882,7 +3896,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         if (EFI_ERROR(Status))
           break;
 
-        NcSha256Update(&TransmittedSha, Ptr + Offset, This);
+        if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, Ptr + Offset, This);
         NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
         NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
         NetCloneServerMaybeRenderDashboard(Stats);
@@ -4044,7 +4058,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, ZeroBuf.Aligned, This);
           if (EFI_ERROR(Status))
             break;
-          NcSha256Update(&TransmittedSha, ZeroBuf.Aligned, This);
+          if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, ZeroBuf.Aligned, This);
           NetCloneRetxCacheStore(&Retx, Seq - 1, ZeroBuf.Aligned, This);
           NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
 
@@ -4179,7 +4193,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             if (EFI_ERROR(Status))
               break;
 
-            NcSha256Update(&TransmittedSha, Ptr + Offset, This);
+            if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, Ptr + Offset, This);
             NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
             NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
 
@@ -4307,8 +4321,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Status = EFI_COMPROMISED_DATA;
   }
 
-  // Fail closed if the source changed between preflight and actual send.
-  if (!EFI_ERROR(Status))
+  // Only FULL mode compares the source preflight with the actual transmitted bytes.
+  if (!EFI_ERROR(Status) && NcVerifyEnabled(gNcVerification))
   {
     NcSha256Final(&TransmittedSha, TransmittedDigest);
     if (!NcSha256Equal(ExpandedDigest, TransmittedDigest))
@@ -5290,6 +5304,31 @@ STATIC VOID NetClonePrintDiskInfo(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROT
       FreePool(DpText);
     }
   }
+}
+
+
+/* Explicit operator policy for ALL four operating roles.
+ * FAST skips cryptographic passes, never structural/length/write/flush checks. */
+STATIC UINT32 gNcVerification = NC_VERIFY_FAST;
+STATIC EFI_STATUS NetCloneAskVerificationPolicy(IN CHAR16 Operation)
+{
+  EFI_INPUT_KEY K;
+  Print(L"\nVerification for mode %c:\n", Operation);
+  Print(L"[1] FAST / NO SHA256: perform copy, structural and disk checks stay ON\n");
+  Print(L"[2] VERIFY: enable source/received SHA256 and physical read-back where applicable\n");
+  if (Operation == L'4') Print(L"Server VERIFY checks source; clients choose read-back independently.\n");
+  if (Operation == L'3') Print(L"Client VERIFY compares received bytes to read-back (NOT sender authentication).\n");
+  Print(L"Choose 1 or 2 (explicit, no Enter): ");
+  K = NetCloneReadKey();
+  if (K.UnicodeChar != L'1' && K.UnicodeChar != L'2')
+  {
+    Print(L"Verification choice cancelled: no disk writes authorized.\n");
+    return EFI_ABORTED;
+  }
+  gNcVerification = (K.UnicodeChar == L'2') ? NC_VERIFY_FULL : NC_VERIFY_FAST;
+  Print(L"%c\nVERIFY_POLICY=%s\n", K.UnicodeChar,
+         NcVerifyEnabled(gNcVerification) ? L"VERIFY" : L"FAST_NO_SHA");
+  return EFI_SUCCESS;
 }
 
 STATIC VOID NetCloneInitGop(VOID)
@@ -12587,6 +12626,9 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     return Status;
   }
 
+  Status = NetCloneAskVerificationPolicy(Key.UnicodeChar);
+  if (EFI_ERROR(Status)) return Status;
+
   if (Key.UnicodeChar == L'1')
   {
     EFI_HANDLE DiskHandle;
@@ -12683,13 +12725,15 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
         Sparse = TRUE;
         SectorBytes = ImgHeader.BlockSize;
       }
-      if (!EFI_ERROR(Status))
+      if (!EFI_ERROR(Status) && NcVerifyEnabled(gNcVerification))
       {
         Print(L"RESTORE_SOURCE_PREFLIGHT type=%s expanded=%lu MiB (read-only)\n",
               Sparse ? L"SPARSE" : L"RAW", ExpandedBytes >> 20);
         Status = NetCloneHashExpandedImage(&VerifyReader, Sparse, ExpandedBytes,
                          SectorBytes, SourceDigest, NULL);
       }
+      else if (!EFI_ERROR(Status))
+        Print(L"RESTORE_FAST_NO_SHA: no source SHA pass; structure checked during copy.\n");
       NetCloneMpReaderClose(&VerifyReader);
       if (EFI_ERROR(Status))
       {
@@ -12726,13 +12770,15 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       }
       NetClonePrintDiskInfo(DiskHandle, BlockIo);
       Status = NetCloneRestoreFromImageFile(BlockIo, Root, ImgPath);
-      if (!EFI_ERROR(Status))
+      if (!EFI_ERROR(Status) && NcVerifyEnabled(gNcVerification))
       {
         Print(L"RESTORE_READBACK_SHA256 verifying the physical disk...\n");
         Status = NetCloneVerifyDiskReadback(BlockIo, ExpandedBytes, SourceDigest);
         if (!EFI_ERROR(Status))
           Print(L"RESTORE VERIFIED COMPLETE: source==physical target SHA256 bytes=%lu\n", ExpandedBytes);
       }
+      else if (!EFI_ERROR(Status))
+        Print(L"RESTORE FAST COMPLETE: NO SHA256 / NO READBACK bytes=%lu\n", ExpandedBytes);
     }
     FreePool(ImgPath);
     (VOID) Root->Close(Root);

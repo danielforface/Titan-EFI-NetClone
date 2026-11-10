@@ -255,3 +255,14 @@ authenticated network sessions, signed manifests or client ACKs yet. This
 adds substantial read-only time for hundreds of GB. The image source still
 must be captured from a stable, offline disk; preflight does not provide an
 atomic snapshot if the source filesystem is being modified by another device.
+
+## Explicit shared verification selection (modes 1-4)
+
+At mode selection each role prompts for 1 FAST (no SHA/readback) or 2 VERIFY.
+FAST never disables structural image validation, disk-source/boot isolation,
+sector sizing, bounds checks, READY cohort, exact transfer length, write
+errors or final disk flush. It does not assert integrity beyond successful
+copy/flush. Offline VERIFY preflights expanded SHA and reads back target.
+Multicast SERVER VERIFY checks expanded SHA in preflight and while sending;
+SERVER FAST skips both. Client verification is selected independently.
+The active policy is displayed in the server dashboard.

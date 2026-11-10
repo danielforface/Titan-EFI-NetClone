@@ -883,6 +883,11 @@ def main() -> int:
             _send_keys(client1_sock, "3")
             if client2_sock is not None:
                 _send_keys(client2_sock, "3")
+            _wait_tail(client1_stats, "Choose 1 or 2 (explicit", timeout_s=45)
+            _send_keys(client1_sock, "1")
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Choose 1 or 2 (explicit", timeout_s=45)
+                _send_keys(client2_sock, "1")
 
             # Client(s): choose target disk.
             _wait_tail(client1_stats, "Choice (press 0-", timeout_s=45)
@@ -906,6 +911,8 @@ def main() -> int:
 
             # Server: enter server mode.
             _send_keys(server_sock, "4")
+            _wait_tail(server_stats, "Choose 1 or 2 (explicit", timeout_s=45)
+            _send_keys(server_sock, "2")
 
             # Server: pick volume.
             _wait_tail(server_stats, "Choice (press 0-", timeout_s=45)
