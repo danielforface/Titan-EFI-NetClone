@@ -28,9 +28,9 @@ class TestNackOwnership(unittest.TestCase):
         self.assertNotIn("mMulticastIp,", NACK)
 
     def test_slow_start_must_precede_auto_tuning(self):
-        self.assertIn("UINTN FinalDelay = 4000u;", SRC)
+        self.assertIn("UINTN FinalDelay = NC_GOV_START_DELAY_US;", SRC)
         self.assertIn("if (SuggestedDelay > FinalDelay)", SRC)
-        self.assertIn("if (FinalDelay < 4000u)", SRC)
+        self.assertIn("if (FinalDelay < NC_GOV_START_DELAY_US)", SRC)
 
 
 if __name__ == "__main__":

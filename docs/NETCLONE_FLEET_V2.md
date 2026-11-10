@@ -348,3 +348,19 @@ requires fresh feedback from **all** frozen READY receivers: absence of
 NACKs alone cannot justify ramping. Congestion, late feedback, NACKs and
 slow writes cause backoff; 15-client hardware throughput remains unproven.
 READY v2 protocol tests check explicit admission and wire-frame version.
+
+## PXE-only DHCP answering on isolated LAN
+
+The built-in DHCP and ProxyDHCP now reject ordinary Windows DHCP
+DISCOVER/REQUEST packets unless the options identify a PXE boot client via
+PXEClient vendor-class (option 60) or UEFI x64 architecture option 93
+(values 7/9). Legacy BIOS architecture is denied because the EFI loader is
+x64. An unusual firmware that sends neither option cannot use NetClone's
+DHCP server until diagnosed; this is safer than replying to all Windows PCs.
+TFTP remains best effort for explicit requests. The multicast transfer
+itself *still* freezes a strict v2 READY cohort; a lease alone does not
+entitle a workstation to receive, throttle or request repair packets.
+
+Note: multicast is physically delivered by Ethernet networking to subscribed
+interfaces; application-level admission does not imply wire-level secrecy.
+Isolate the lab VLAN and do not treat the v2 READY token as authentication.

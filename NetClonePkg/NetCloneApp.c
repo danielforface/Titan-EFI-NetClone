@@ -191,6 +191,7 @@ STATIC UINT32 gNcVerification = 1u;
 #include "NetCloneHardwarePolicy.h"
 #include "NetCloneRestoreGuard.h"
 #include "NetCloneVerificationPolicy.h"
+#include "NetClonePxeBootFilter.h"
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -5811,7 +5812,11 @@ STATIC BOOLEAN NetCloneDhcpIsBootRequest(IN CONST NETCLONE_DHCP_HDR *Req, IN UIN
     return FALSE;
   }
   Type = NetCloneDhcpGetMsgType(Req->Options, PacketLen - OptionOffset);
-  return (BOOLEAN)(Type == 1 || Type == 3);
+  if (Type != 1u && Type != 3u)
+    return FALSE;
+  /* DHCP is never the multicast eligibility signal. Only serve actual UEFI
+   * PXE/UEFI x64 boot discovery here; Windows DHCP leases are ignored. */
+  return NcPxeBootEligible(Req->Options, PacketLen - OptionOffset);
 }
 
 STATIC UINTN NetCloneDhcpAppendOption(IN OUT UINT8 *Opt, IN UINTN Cap, IN UINTN Off, IN UINT8 Code, IN CONST VOID *Data, IN UINT8 Len)
