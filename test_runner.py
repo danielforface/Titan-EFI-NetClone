@@ -1059,7 +1059,7 @@ def main() -> int:
     # with independent Python hashlib on the RAW source image. This is source
     # preflight evidence, NOT a client-side disk verification or authentication.
     firmware_digests = re.findall(
-        r"IMAGE_EXPANDED_SHA256=([0-9a-fA-F]{64})\\b", server_text
+        r"IMAGE_EXPANDED_SHA256=([0-9a-fA-F]{64})", server_text
     )
     firmware_source_digest_ok = (
         len(firmware_digests) == 1
