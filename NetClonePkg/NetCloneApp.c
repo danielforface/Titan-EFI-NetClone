@@ -179,6 +179,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #include "NetCloneGovernor.h"
 #include "NetCloneProgress.h"
 #include "NetCloneStreamContract.h"
+#include "NetCloneImageManifest.h"
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -3408,6 +3409,140 @@ STATIC EFI_STATUS NetCloneRawImageSize(IN EFI_FILE_PROTOCOL *Root,
   return EFI_SUCCESS;
 }
 
+
+/* Hash the exact expanded disk bytes, never the compressed sparse container.
+ * The preflight consumes a separate sequential pass before any data is sent.
+ * A second SHA-256 is computed during send; a source modified between the
+ * passes results in no EOF and therefore no success for any receiver. */
+STATIC EFI_STATUS NetCloneHashExpandedImage(
+    IN OUT NETCLONE_MP_READER *Mp, IN BOOLEAN Sparse,
+    IN UINT64 ExpandedBytes, IN UINT32 SparseBlockBytes,
+    OUT UINT8 Digest[NC_SHA256_BYTES])
+{
+  EFI_STATUS Result;
+  UINT8 *Scratch;
+  UINT8 Zeros[4096];
+  UINT64 Done = 0ull;
+  NC_SHA256_CONTEXT Ctx;
+  if (Mp == NULL || Digest == NULL || ExpandedBytes == 0ull ||
+      ExpandedBytes > NC_SHA256_MAX_INPUT_BYTES)
+    return EFI_INVALID_PARAMETER;
+  Scratch = AllocatePool(1024u * 1024u);
+  if (Scratch == NULL)
+    return EFI_OUT_OF_RESOURCES;
+  ZeroMem(Zeros, sizeof(Zeros));
+  NcSha256Init(&Ctx);
+  Result = NetCloneMpReaderReset(Mp);
+  if (EFI_ERROR(Result))
+    goto HashExit;
+  if (Sparse)
+  {
+    NETCLONE_SPARSE_HEADER H;
+    UINTN Size = sizeof(H);
+    Result = NetCloneMpReaderRead(Mp, &Size, &H);
+    if (EFI_ERROR(Result) || Size != sizeof(H) || !NetCloneIsSparseMagic(H.Magic) ||
+        H.Version != NETCLONE_SPARSE_VERSION || H.DiskBytes != ExpandedBytes ||
+        H.BlockSize == 0u || H.BlockSize != SparseBlockBytes)
+    {
+      Result = EFI_COMPROMISED_DATA;
+      goto HashExit;
+    }
+    while (Done < ExpandedBytes)
+    {
+      NETCLONE_SPARSE_REC Rec;
+      UINT64 Remaining;
+      Size = sizeof(Rec);
+      Result = NetCloneMpReaderRead(Mp, &Size, &Rec);
+      if (EFI_ERROR(Result) || Size != sizeof(Rec) || Rec.Kind == NETCLONE_REC_EOF ||
+          Rec.Length == 0u || Rec.Length > ExpandedBytes - Done ||
+          Rec.Length % SparseBlockBytes != 0u)
+      {
+        Result = EFI_COMPROMISED_DATA;
+        goto HashExit;
+      }
+      Remaining = Rec.Length;
+      if (Rec.Kind == NETCLONE_REC_ZERO)
+      {
+        while (Remaining != 0ull)
+        {
+          UINTN Take = (Remaining > sizeof(Zeros)) ? sizeof(Zeros) : (UINTN)Remaining;
+          NcSha256Update(&Ctx, Zeros, Take);
+          Remaining -= Take;
+        }
+      }
+      else if (Rec.Kind == NETCLONE_REC_DATA)
+      {
+        while (Remaining != 0ull)
+        {
+          UINTN Take = (Remaining > 1024u * 1024u) ? 1024u * 1024u : (UINTN)Remaining;
+          UINTN Got = Take;
+          Result = NetCloneMpReaderRead(Mp, &Got, Scratch);
+          if (EFI_ERROR(Result) || Got != Take)
+          {
+            Result = EFI_COMPROMISED_DATA;
+            goto HashExit;
+          }
+          NcSha256Update(&Ctx, Scratch, Take);
+          Remaining -= Take;
+        }
+      }
+      else
+      {
+        Result = EFI_COMPROMISED_DATA;
+        goto HashExit;
+      }
+      Done += Rec.Length;
+    }
+    {
+      NETCLONE_SPARSE_REC Eof;
+      UINTN Size = sizeof(Eof);
+      Result = NetCloneMpReaderRead(Mp, &Size, &Eof);
+      if (EFI_ERROR(Result) || Size != sizeof(Eof) ||
+          Eof.Kind != NETCLONE_REC_EOF)
+      {
+        Result = EFI_COMPROMISED_DATA;
+        goto HashExit;
+      }
+    }
+  }
+  else
+  {
+    while (Done < ExpandedBytes)
+    {
+      UINTN Take = (ExpandedBytes - Done > 1024u * 1024u) ?
+                   1024u * 1024u : (UINTN)(ExpandedBytes - Done);
+      UINTN Got = Take;
+      Result = NetCloneMpReaderRead(Mp, &Got, Scratch);
+      if (EFI_ERROR(Result) || Got != Take)
+      {
+        Result = EFI_COMPROMISED_DATA;
+        goto HashExit;
+      }
+      NcSha256Update(&Ctx, Scratch, Take);
+      Done += Take;
+    }
+  }
+  NcSha256Final(&Ctx, Digest);
+  Result = EFI_SUCCESS;
+HashExit:
+  FreePool(Scratch);
+  return Result;
+}
+
+STATIC VOID NetClonePrintDigest(IN CONST UINT8 Digest[NC_SHA256_BYTES])
+{
+  STATIC CONST CHAR16 Hex[] = L"0123456789abcdef";
+  CHAR16 Value[65];
+  UINTN I;
+  for (I = 0; I < 32u; I++)
+  {
+    Value[I * 2u] = Hex[Digest[I] >> 4u];
+    Value[I * 2u + 1u] = Hex[Digest[I] & 15u];
+  }
+  Value[64] = 0;
+  Print(L"IMAGE_EXPANDED_SHA256=%s\n", Value);
+}
+
 // החלף את הפונקציה הקיימת בקוד המשודרג הזה:
 STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     IN EFI_UDP4_PROTOCOL *Udp4,
@@ -3435,6 +3570,9 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   NETCLONE_RETX_CACHE Retx;
   BOOLEAN MarkedSending;
   UINT64 ExpandedImageBytes;
+  UINT8 ExpandedDigest[NC_SHA256_BYTES];
+  UINT8 TransmittedDigest[NC_SHA256_BYTES];
+  NC_SHA256_CONTEXT TransmittedSha;
 
   // Adaptive pacing (prevents NACK storms when delay/burst are too aggressive).
   UINTN BaseDelayUs;
@@ -3502,14 +3640,37 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->FleetImageBytes = ExpandedImageBytes;
     Stats->ProgressRevision++;
   }
-  if (!IsSparse)
+  // Preflight both raw and sparse sources *before* announcing a length.
+  // This is a content-integrity prerequisite, not sender authentication.
+  Status = NetCloneHashExpandedImage(&Mp, IsSparse, ExpandedImageBytes,
+                                     IsSparse ? Hdr.BlockSize : 0u, ExpandedDigest);
+  if (EFI_ERROR(Status))
   {
-    Status = NetCloneMpReaderReset(&Mp); // Rewind
-    if (EFI_ERROR(Status))
-    {
-      NetCloneMpReaderClose(&Mp);
-      return Status;
-    }
+    Print(L"IMAGE_EXPANDED_SHA256_PREFLIGHT_FAILED: %r\n", Status);
+    NetCloneMpReaderClose(&Mp);
+    NetCloneRetxCacheFree(&Retx);
+    return Status;
+  }
+  NetClonePrintDigest(ExpandedDigest);
+  NcSha256Init(&TransmittedSha);
+  Status = NetCloneMpReaderReset(&Mp);
+  if (!EFI_ERROR(Status) && IsSparse)
+  {
+    NETCLONE_SPARSE_HEADER Again;
+    UINTN HSize = sizeof(Again);
+    Status = NetCloneMpReaderRead(&Mp, &HSize, &Again);
+    if (!EFI_ERROR(Status) &&
+        (HSize != sizeof(Again) || !NetCloneIsSparseMagic(Again.Magic) ||
+         Again.DiskBytes != ExpandedImageBytes ||
+         Again.BlockSize != Hdr.BlockSize ||
+         Again.Version != NETCLONE_SPARSE_VERSION))
+      Status = EFI_COMPROMISED_DATA;
+  }
+  if (EFI_ERROR(Status))
+  {
+    NetCloneMpReaderClose(&Mp);
+    NetCloneRetxCacheFree(&Retx);
+    return Status;
   }
 
   TxEvent = NULL;
@@ -3641,6 +3802,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         if (EFI_ERROR(Status))
           break;
 
+        NcSha256Update(&TransmittedSha, Ptr + Offset, This);
         NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
         NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
         NetCloneServerMaybeRenderDashboard(Stats);
@@ -3802,6 +3964,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, ZeroBuf.Aligned, This);
           if (EFI_ERROR(Status))
             break;
+          NcSha256Update(&TransmittedSha, ZeroBuf.Aligned, This);
           NetCloneRetxCacheStore(&Retx, Seq - 1, ZeroBuf.Aligned, This);
           NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
 
@@ -3936,6 +4099,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             if (EFI_ERROR(Status))
               break;
 
+            NcSha256Update(&TransmittedSha, Ptr + Offset, This);
             NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
             NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
 
@@ -4061,6 +4225,17 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Print(L"STREAM_SOURCE_LENGTH_MISMATCH sent=%lu expected=%lu\n",
           SentBytes, ExpandedImageBytes);
     Status = EFI_COMPROMISED_DATA;
+  }
+
+  // Fail closed if the source changed between preflight and actual send.
+  if (!EFI_ERROR(Status))
+  {
+    NcSha256Final(&TransmittedSha, TransmittedDigest);
+    if (!NcSha256Equal(ExpandedDigest, TransmittedDigest))
+    {
+      Print(L"IMAGE_SOURCE_CHANGED_AFTER_PREFLIGHT: refusing EOF.\n");
+      Status = EFI_COMPROMISED_DATA;
+    }
   }
 
   // Do not claim success or send EOF for failed/truncated input.

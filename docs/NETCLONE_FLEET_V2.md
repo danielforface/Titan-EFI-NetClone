@@ -42,7 +42,8 @@ an independent outcome; a missing/stale station remains INCOMPLETE.
 | Client-selectable server image catalog | **NOT IMPLEMENTED** | Requires versioned discover/catalog handshake |
 | Session ID, replay protection and authentication | **NOT IMPLEMENTED** | Current control relies on subnet/cohort IP checks |
 | Server-announced exact expanded-image byte count | Implemented; CI qualification pending | Three header-only marker repeats before data; premature EOF and short disk commits fail closed |
-| End-to-end image digest + commit ACK | **NOT IMPLEMENTED** | The exact byte-count contract is **not** SHA-256 and is not a trusted catalog |
+| Expanded-image SHA-256 source preflight and re-hash during send | **IMPLEMENTED (pending CI)** | Hashes expanded RAW or Sparse disk bytes; rejects source changes before EOF; digest is not yet sent or trusted by clients |
+| End-to-end image digest + commit ACK | **NOT IMPLEMENTED** | Preflight hashing does not replace authenticated manifest, target disk read-back, or completion acknowledgement |
 | Resume after loss of power/disconnect | **NOT IMPLEMENTED** | Requires durable sparse progress ledger and identity |
 | Auto reboot after verified image | **DISABLED** | MUST NOT reboot on EOF alone |
 | 50+ physical NIC/disk hardware certification | **NOT DONE** | Requires isolated LAN and disposable target disks |
@@ -169,3 +170,16 @@ menu. Support switch IGMP snooping, link speed diversity and large groups.
 
 **Release policy:** retain the existing Draft PR; do not merge to main or
 advertise 50-station production readiness while any required gate is open.
+
+## Incremental integrity preparation (source-only, no reboot authorization)
+
+The sender computes SHA-256 over the **expanded** source image before starting
+multicast, including synthesized zero extents in sparse images. It rereads
+the image for transmission, independently hashes the actual payloads sent,
+and refuses to emit EOF if the source changed between those passes. The
+new portable `NetCloneImageManifest.h` defines an 80-byte versioned, big-endian
+manifest candidate containing encoding, sector size, expanded bytes, transfer
+session ID, SHA-256 and source revision; its codec and SHA vectors have native
+unit tests. **This candidate is not yet on the wire.** No receiver currently
+trusts or verifies that digest, no peer is authenticated, and automatic reboot
+remains disabled. Deploy only on isolated, disposable-target test networks.
