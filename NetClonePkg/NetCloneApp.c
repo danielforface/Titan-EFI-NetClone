@@ -588,7 +588,7 @@ STATIC VOID NetCloneServerDashboardRender(
             (Key >> 8) & 255u, Key & 255u, Bar,
             Percent, Stage, Rate);
     }
-    Print(L"FLUSHED* only means disk flush; NOT independently SHA-verified.\n");
+    Print(L"FLUSHED* means disk flush; NOT SHA-verified by read-back.\n");
   }
 
   Print(L"Keys: N=cohort  R=ready  S=send  C=calibrate  D=logs  Q=quit\n");
