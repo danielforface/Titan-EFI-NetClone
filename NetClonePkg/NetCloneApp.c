@@ -7999,6 +7999,7 @@ STATIC EFI_HANDLE gNcBootVolumeHandle = NULL;
 STATIC EFI_HANDLE gNcImageSourceVolumeHandle = NULL;
 STATIC UINT64 gNcRequiredTargetBytes = 0ull;
 STATIC UINT32 gNcRequiredTargetBlockSize = 0u;
+STATIC BOOLEAN gNcExactTargetBytes = FALSE;
 STATIC BOOLEAN NetCloneImageVolumeIsSeparateDisk(IN EFI_HANDLE DiskHandle, IN EFI_HANDLE FsHandle);
 
 STATIC VOID NcAtaString(IN CONST UINT8 *Raw, IN UINTN RawBytes,
@@ -8150,7 +8151,9 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
         ((BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockIo->Media->BlockSize <
           gNcRequiredTargetBytes ||
          (gNcRequiredTargetBlockSize != 0u &&
-          BlockIo->Media->BlockSize != gNcRequiredTargetBlockSize)))
+          BlockIo->Media->BlockSize != gNcRequiredTargetBlockSize) ||
+         (gNcExactTargetBytes &&
+          (BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockIo->Media->BlockSize != gNcRequiredTargetBytes)))
     {
       Print(L"TARGET_EXCLUDED: capacity or logical sector incompatible with source image\n");
       continue;
@@ -8487,7 +8490,8 @@ STATIC EFI_STATUS NetCloneCreateImageToFile(
 
   Print(L"\nCreating disk image: %s\n", Path);
   Print(L"Disk size: %lu MiB\n", TotalBytes / (1024ull * 1024ull));
-  Print(L"Format: sparse\n");
+  Print(L"BACKUP_LOGICAL_SOURCE_BYTES=%lu\n", TotalBytes);
+  Print(L"Format: sparse (file size may be much smaller than source disk)\n");
 
   Print(L"\nCreate options:\n");
   Print(L"  [1] Exact sector-by-sector (do NOT interpret filesystem)\n");
@@ -8908,6 +8912,7 @@ STATIC EFI_STATUS NetClonePickImageFileFromRoot(IN EFI_FILE_PROTOCOL *Root, OUT 
   EFI_FILE_INFO *Info;
   UINTN InfoSize;
   CHAR16 *Names[10];
+  UINT64 StoredBaseBytes[10];
   UINTN NameCount;
   UINTN Index;
 
@@ -8966,6 +8971,7 @@ STATIC EFI_STATUS NetClonePickImageFileFromRoot(IN EFI_FILE_PROTOCOL *Root, OUT 
         Names[NameCount] = AllocateCopyPool(StrSize(Info->FileName), Info->FileName);
         if (Names[NameCount] != NULL)
         {
+          StoredBaseBytes[NameCount] = Info->FileSize;
           NameCount++;
         }
       }
@@ -8993,7 +8999,8 @@ STATIC EFI_STATUS NetClonePickImageFileFromRoot(IN EFI_FILE_PROTOCOL *Root, OUT 
   Print(L"\nSelect image file (0-%u):\n", (UINT32)(NameCount - 1));
   for (Index = 0; Index < NameCount; Index++)
   {
-    Print(L"  [%u] %s\n", (UINT32)Index, Names[Index]);
+    Print(L"  [%u] %s   first-part=%lu MiB (not expanded size)\n",
+          (UINT32)Index, Names[Index], StoredBaseBytes[Index] >> 20);
   }
 
   Print(L"Choice (press 0-%u): ", (UINT32)(NameCount - 1));
@@ -9025,6 +9032,15 @@ STATIC EFI_STATUS NetClonePickImageFileFromRoot(IN EFI_FILE_PROTOCOL *Root, OUT 
   // Root relative path: "\\<name>"
   (*OutPath)[0] = L'\\';
   CopyMem(*OutPath + 1, Names[Index], StrSize(Names[Index]));
+  {
+    UINT64 Logical = 0ull;
+    EFI_STATUS Inspect = NetCloneProbeLogicalImage(Root, *OutPath, &Logical);
+    if (!EFI_ERROR(Inspect))
+      Print(L"IMAGE_SELECTED first-part=%lu MiB expanded=%lu MiB bytes=%lu\n",
+            StoredBaseBytes[Index] >> 20, Logical >> 20, Logical);
+    else
+      Print(L"IMAGE_INSPECTION_FAILED=%r (will reject on preflight)\n", Inspect);
+  }
 
   for (Index = 0; Index < NameCount; Index++)
   {
@@ -12684,11 +12700,13 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       }
       gNcRequiredTargetBytes = ExpandedBytes;
       gNcRequiredTargetBlockSize = SectorBytes;
+      gNcExactTargetBytes = (BOOLEAN)!Sparse;
       gNcImageSourceVolumeHandle = FsHandle;
       Status = NetCloneSelectTargetDisk(TRUE, &DiskHandle, &BlockIo);
       gNcImageSourceVolumeHandle = NULL;
       gNcRequiredTargetBytes = 0ull;
       gNcRequiredTargetBlockSize = 0u;
+      gNcExactTargetBytes = FALSE;
       if (EFI_ERROR(Status))
       {
         Print(L"Destination disk selection rejected: %r\n", Status);
