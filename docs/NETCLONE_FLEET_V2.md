@@ -297,3 +297,18 @@ destructive target selection.
 
 The QEMU two-client regression exercises mixed policies: client 1 VERIFY
 with receiver read-back and client 2 FAST, with server source SHA VERIFY.
+
+## Fleet v2 zero-run multicast acceleration (pending integrated certification)
+
+Only a client running the exact new NetClone UEFI receives a READY v2
+admission. DHCP leases from Windows or old PXE sessions never qualify.
+The server advertises expanded image size and streams normal DATA as before,
+but encodes each 1MiB **sparse ZERO extent** as a single header-only packet:
+BE64 sequenced packet ID + BE32 0xFFFFFFFC. This is retried from the
+existing NACK cache with the same sequence number. Residual zero bytes below
+1MiB stay legacy DATA. Clients reconstruct zero blocks locally, preserving
+byte-exact target length and WRITE/FLUSH checks, and SHA256 when opted in.
+Sender disk-logical bytes and network-wire bytes are separate counters.
+Old clients must not be admitted because ignoring new markers would corrupt
+stream alignment; READY v2 is the compatibility fence. This optimization
+reduces bandwidth for zero-heavy images, not the physical disk write volume.

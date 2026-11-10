@@ -175,7 +175,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_CTRL_PORT 9001u
 #define NETCLONE_READY_PORT 9002u
 #define NETCLONE_READY_MAGIC 0x4E435244u // NCRD
-#define NETCLONE_READY_VERSION 1u
+#define NETCLONE_READY_VERSION 2u /* v2 zero-run framing; reject legacy receivers */
 #define NETCLONE_READY_TTL_MS 15000u
 #define NETCLONE_MAX_CLIENTS 128u
 STATIC UINT32 gNcVerification = 1u;
@@ -293,6 +293,8 @@ typedef struct
   UINT64 ProxySeen;
   UINT64 TftpRrqSeen;
   UINT64 NackSeen;
+  BOOLEAN ReadySeen;
+  UINT32 ReadyLastSeenMs;
 } NETCLONE_SERVER_CLIENT;
 
 typedef struct
@@ -344,6 +346,7 @@ typedef struct
   UINT64 McastSends;
   UINT64 McastPacketsSent;
   UINT64 McastBytesSent;
+  UINT64 McastZeroBytesElided;
   UINT32 McastLastDelayUs;
   UINT32 McastLastBurst;
   EFI_STATUS McastLastStatus;
@@ -496,9 +499,9 @@ STATIC VOID NetCloneServerDashboardRender(
         S->DhcpRx, S->DhcpOfferTx, S->DhcpAckTx, S->ProxyRx);
   Print(L"TFTP rrq=%lu done=%lu errors=%lu timeout=%lu\n",
         S->TftpRrqRx, S->TftpDone, S->TftpErrors, S->TftpTimeouts);
-  Print(L"STREAM %s  sent=%lu MiB  delay=%u us  burst=%u\n",
+  Print(L"STREAM %s  wire=%lu MiB zero-elided=%lu MiB delay=%u us burst=%u\n",
         S->PreflightActive ? L"HASHING" : (S->McastSending ? L"SENDING" : L"IDLE"),
-        S->McastBytesSent / (1024ull * 1024ull),
+        S->McastBytesSent >> 20, S->McastZeroBytesElided >> 20,
         S->McastLastDelayUs, S->McastLastBurst);
   Print(L"FLOW %u kb/s  feedback=%u/%u  worst RAM=%u%%  stale=%u\n",
         S->FlowKbps, S->Governor.ReportingClients,
@@ -536,7 +539,8 @@ STATIC VOID NetCloneServerDashboardRender(
     {
       for (i = 0; i < NETCLONE_MAX_CLIENTS; i++)
       {
-        if (S->Clients[i].Active)
+        if (S->Clients[i].Active && S->Clients[i].ReadySeen &&
+            (UINT32)(TickMs - S->Clients[i].ReadyLastSeenMs) <= NETCLONE_READY_TTL_MS)
         {
           Key = ((UINT32)S->Clients[i].Ip.Addr[0] << 24) |
                 ((UINT32)S->Clients[i].Ip.Addr[1] << 16) |
@@ -1076,7 +1080,9 @@ STATIC VOID NetCloneRetxCacheStore(
     return;
   }
 
-  IsMagic = (PayloadSize == NETCLONE_CALIB_MAGIC_SIZE) || (PayloadSize == NETCLONE_BENCH_MAGIC_SIZE);
+  IsMagic = (PayloadSize == NETCLONE_CALIB_MAGIC_SIZE) ||
+            (PayloadSize == NETCLONE_BENCH_MAGIC_SIZE) ||
+            (PayloadSize == NC_STREAM_ZERO_1M_MARKER);
   if (!IsMagic && (PayloadSize > (UINT32)NETCLONE_MAX_PAYLOAD))
   {
     return;
@@ -3310,7 +3316,9 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
   UINTN PacketSize;
   EFI_UDP4_SESSION_DATA SessionData;
 
-  BOOLEAN IsMagic = (PayloadSize == NETCLONE_CALIB_MAGIC_SIZE) || (PayloadSize == NETCLONE_BENCH_MAGIC_SIZE);
+  BOOLEAN IsMagic = (PayloadSize == NETCLONE_CALIB_MAGIC_SIZE) ||
+                    (PayloadSize == NETCLONE_BENCH_MAGIC_SIZE) ||
+                    (PayloadSize == NC_STREAM_ZERO_1M_MARKER);
 
   if ((Udp4 == NULL) || (TxEvent == NULL) || (TxCtx == NULL) || (InOutSeq == NULL))
   {
@@ -4052,16 +4060,34 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
       if (Rec.Kind == 0 /*ZERO*/)
       {
-        // לוגיקה קיימת לאפסים (היא מהירה ממילא כי לא קוראים מהדיסק)
+        /* No longer multicast every zero byte! A 12-byte sequenced marker
+         * reconstructs a full 1MiB on each ready v2 receiver; residual bytes
+         * below 1MiB use normal data frames. */
         UINT64 Rem = Rec.Length;
+        if (NcVerifyEnabled(gNcVerification))
+          ZeroMem(MegaBuf.Aligned, NC_STREAM_ZERO_1M_BYTES);
         while (Rem > 0)
         {
-          UINT32 This = (Rem > ZeroBuf.Size) ? (UINT32)ZeroBuf.Size : (UINT32)Rem;
-          Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, ZeroBuf.Aligned, This);
+          BOOLEAN ZeroExtent = (BOOLEAN)(Rem >= NC_STREAM_ZERO_1M_BYTES);
+          UINT32 This = ZeroExtent ? NC_STREAM_ZERO_1M_BYTES :
+                        ((Rem > ZeroBuf.Size) ? (UINT32)ZeroBuf.Size : (UINT32)Rem);
+          Status = NetCloneUdp4SendPacket(
+              Udp4, TxEvent, &TxCtx, &Seq,
+              ZeroExtent ? NULL : ZeroBuf.Aligned,
+              ZeroExtent ? NC_STREAM_ZERO_1M_MARKER : This);
           if (EFI_ERROR(Status))
             break;
-          if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, ZeroBuf.Aligned, This);
-          NetCloneRetxCacheStore(&Retx, Seq - 1, ZeroBuf.Aligned, This);
+          if (NcVerifyEnabled(gNcVerification))
+            NcSha256Update(&TransmittedSha,
+                ZeroExtent ? MegaBuf.Aligned : ZeroBuf.Aligned, This);
+          NetCloneRetxCacheStore(&Retx, Seq - 1u,
+                ZeroExtent ? NULL : ZeroBuf.Aligned,
+                ZeroExtent ? NC_STREAM_ZERO_1M_MARKER : This);
+          if (ZeroExtent && Stats != NULL)
+          {
+            Stats->McastZeroBytesElided += This;
+            Stats->ProgressRevision++;
+          }
           NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
 
           PktCounter++;
@@ -7025,6 +7051,23 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
               (ClientAddr & Subnet) == (NetCloneIpv4ToU32(ServerIp) & Subnet) &&
               ClientAddr != NetCloneIpv4ToU32(ServerIp))
           {
+            UINTN CIdx;
+            NetCloneServerStatsTouchClient(Rx->UdpSession.SourceAddress, TickMs,
+                                         FALSE, FALSE, FALSE, FALSE);
+            if (gServerStats != NULL)
+            {
+              for (CIdx = 0; CIdx < NETCLONE_MAX_CLIENTS; CIdx++)
+              {
+                NETCLONE_SERVER_CLIENT *C = &gServerStats->Clients[CIdx];
+                if (C->Active &&
+                    CompareMem(&C->Ip, &Rx->UdpSession.SourceAddress, sizeof(C->Ip)) == 0)
+                {
+                  C->ReadySeen = TRUE;
+                  C->ReadyLastSeenMs = TickMs;
+                  break;
+                }
+              }
+            }
             if (NetCloneReadyTouch(ReadyClients,
                                   sizeof(ReadyClients) / sizeof(ReadyClients[0]),
                                   Rx->UdpSession.SourceAddress, TickMs))

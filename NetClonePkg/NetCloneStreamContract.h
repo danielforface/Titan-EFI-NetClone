@@ -24,8 +24,23 @@ typedef uint8_t BOOLEAN;
 #endif
 
 #define NC_STREAM_LENGTH_MARKER 0xFFFFFFFDu
+/* v2 sequenced zero extent: header-only [u64 seq][u32 marker].
+ * One packet expands to exactly one MiB zero bytes on the client.
+ * This is a regular sequence number: NACK/retransmit is mandatory.
+ * Only peers with READY protocol v2 may join such a stream. */
+#define NC_STREAM_ZERO_1M_MARKER 0xFFFFFFFCu
+#define NC_STREAM_ZERO_1M_BYTES (1024u * 1024u)
 #define NC_STREAM_LENGTH_ANNOUNCEMENTS 3u
 #define NC_STREAM_LENGTH_GAP_US 10000u
+
+static inline BOOLEAN NcStreamZeroRunFits(
+    UINT64 ExpandedBytes, UINT64 ScheduledBytes, UINT64 PendingBytes)
+{
+  return (BOOLEAN)(ExpandedBytes != 0ull &&
+                   ScheduledBytes <= ExpandedBytes &&
+                   PendingBytes <= ExpandedBytes - ScheduledBytes &&
+                   NC_STREAM_ZERO_1M_BYTES <= ExpandedBytes - ScheduledBytes - PendingBytes);
+}
 
 static inline BOOLEAN NcStreamValidExpandedBytes(
     UINT64 ImageBytes, UINT64 DiskCapacityBytes, UINT32 DiskBlockSize)
