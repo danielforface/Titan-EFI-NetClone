@@ -27,6 +27,7 @@
   gEfiBlockIoProtocolGuid
   gEfiBlockIo2ProtocolGuid
   gEfiDiskInfoProtocolGuid
+  gEfiNvmExpressPassThruProtocolGuid
   gEfiDhcp4ProtocolGuid
   gEfiDhcp4ServiceBindingProtocolGuid
   gEfiLoadedImageProtocolGuid

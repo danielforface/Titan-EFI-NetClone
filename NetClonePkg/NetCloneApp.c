@@ -29,6 +29,7 @@
 #include <Protocol/Udp4.h>
 #include <Protocol/BlockIo2.h>
 #include <Protocol/DiskInfo.h>
+#include <Protocol/NvmExpressPassthru.h>
 #include <Guid/FileSystemInfo.h>
 
 #include <Protocol/PciIo.h>
@@ -5279,10 +5280,10 @@ STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneFindTargetDisk(OUT EFI_HANDLE *OutHand
   return EFI_SUCCESS;
 }
 
+STATIC VOID NetClonePrintDiskIdentity(IN EFI_HANDLE Handle, IN EFI_BLOCK_IO_PROTOCOL *Bio);
+STATIC VOID NetClonePrintDiskMountedVolumes(IN EFI_HANDLE DiskHandle);
 STATIC VOID NetClonePrintDiskInfo(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL *BlockIo)
 {
-  EFI_DEVICE_PATH_PROTOCOL *Dp;
-  CHAR16 *DpText;
 
   if ((DiskHandle == NULL) || (BlockIo == NULL) || (BlockIo->Media == NULL))
   {
@@ -5295,19 +5296,10 @@ STATIC VOID NetClonePrintDiskInfo(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROT
         BlockIo->Media->IoAlign,
         BlockIo->Media->MediaId);
 
-  Dp = DevicePathFromHandle(DiskHandle);
-  if (Dp != NULL)
-  {
-    DpText = ConvertDevicePathToText(Dp, TRUE, TRUE);
-    if (DpText != NULL)
-    {
-      Print(L"Target device path: %s\n", DpText);
-      FreePool(DpText);
-    }
-  }
+  Print(L"Selected physical disk identity:\n");
+  NetClonePrintDiskIdentity(DiskHandle, BlockIo);
+  NetClonePrintDiskMountedVolumes(DiskHandle);
 }
-
-
 /* Explicit operator policy for ALL four operating roles.
  * FAST skips cryptographic passes, never structural/length/write/flush checks. */
 STATIC EFI_STATUS NetCloneAskVerificationPolicy(IN CHAR16 Operation)
@@ -8063,36 +8055,145 @@ STATIC VOID NcAtaString(IN CONST UINT8 *Raw, IN UINTN RawBytes,
     CopyMem(Out, Out + Begin, (End - Begin + 1u) * sizeof(CHAR16));
 }
 
-STATIC VOID NetClonePrintDiskIdentity(IN EFI_HANDLE Handle, IN EFI_BLOCK_IO_PROTOCOL *Bio)
+
+/* Host-visible friendly identity. Never MMIO-reset the NVMe controller:
+ * standard firmware NvmExpressPassThru IDENTIFY (admin opcode 06h) is
+ * read-only, and may fail or be absent on some BIOS implementations. */
+STATIC VOID NcTrimAscii(IN CONST UINT8 *Raw, IN UINTN Length,
+                        OUT CHAR16 *Out, IN UINTN Capacity)
+{
+  UINTN Begin = 0, End = Length, I;
+  if (Capacity == 0u) return;
+  Out[0] = 0;
+  if (Raw == NULL || Capacity <= Length) return;
+  while (Begin < End && (Raw[Begin] == ' ' || Raw[Begin] == 0u)) Begin++;
+  while (End > Begin && (Raw[End - 1u] == ' ' || Raw[End - 1u] == 0u)) End--;
+  for (I = 0; I < End - Begin; I++)
+  {
+    UINT8 C = Raw[Begin + I];
+    Out[I] = (C >= 32u && C < 127u) ? (CHAR16)C : L'?';
+  }
+  Out[I] = 0;
+}
+
+STATIC BOOLEAN NcPrintNvmeControllerIdentity(IN EFI_HANDLE Handle)
 {
   EFI_DEVICE_PATH_PROTOCOL *Dp = DevicePathFromHandle(Handle);
-  CHAR16 *TextDp = (Dp != NULL) ? ConvertDevicePathToText(Dp, TRUE, TRUE) : NULL;
-  EFI_DISK_INFO_PROTOCOL *Di = NULL;
-  Print(L"      MediaId=%u  LastLBA=%lu  ReadOnly=%u  Present=%u\n",
-        Bio->Media->MediaId, Bio->Media->LastBlock,
-        (UINT32)Bio->Media->ReadOnly, (UINT32)Bio->Media->MediaPresent);
-  Print(L"      Physical path: %s\n", (TextDp != NULL) ? TextDp : L"not available");
-  if (TextDp != NULL) FreePool(TextDp);
-  if (!EFI_ERROR(gBS->HandleProtocol(Handle, &gEfiDiskInfoProtocolGuid, (VOID **)&Di)) &&
-      Di != NULL &&
-      (CompareGuid(&Di->Interface, &gEfiDiskInfoAhciInterfaceGuid) ||
-       CompareGuid(&Di->Interface, &gEfiDiskInfoIdeInterfaceGuid)))
+  EFI_DEVICE_PATH_PROTOCOL *Remaining;
+  EFI_HANDLE Controller = NULL;
+  EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL *Nvme = NULL;
+  EFI_NVM_EXPRESS_COMMAND Cmd;
+  EFI_NVM_EXPRESS_COMPLETION Cpl;
+  EFI_NVM_EXPRESS_PASS_THRU_COMMAND_PACKET Packet;
+  EFI_STATUS Status;
+  VOID *Raw;
+  CHAR16 Model[41], Serial[21];
+  if (Dp == NULL) return FALSE;
+  Remaining = Dp;
+  Status = gBS->LocateDevicePath(&gEfiNvmExpressPassThruProtocolGuid,
+                                  &Remaining, &Controller);
+  if (EFI_ERROR(Status) || Controller == NULL ||
+      EFI_ERROR(gBS->HandleProtocol(Controller,
+             &gEfiNvmExpressPassThruProtocolGuid, (VOID **)&Nvme)) ||
+      Nvme == NULL) return FALSE;
+  Raw = AllocatePages(EFI_SIZE_TO_PAGES(4096u));
+  if (Raw == NULL) return FALSE;
+  ZeroMem(Raw, 4096u);
+  ZeroMem(&Cmd, sizeof(Cmd));
+  ZeroMem(&Cpl, sizeof(Cpl));
+  ZeroMem(&Packet, sizeof(Packet));
+  Cmd.Cdw0.Opcode = 0x06u; /* NVMe Identify (READ ONLY) */
+  Cmd.Flags = CDW10_VALID;
+  Cmd.Cdw10 = 1u; /* Identify Controller */
+  Packet.CommandTimeout = 20000000ull; /* 2s bounded read-only probe */
+  Packet.TransferBuffer = Raw;
+  Packet.TransferLength = 4096u;
+  Packet.QueueType = NVME_ADMIN_QUEUE;
+  Packet.NvmeCmd = &Cmd;
+  Packet.NvmeCompletion = &Cpl;
+  Status = Nvme->PassThru(Nvme, 0u, &Packet, NULL);
+  if (!EFI_ERROR(Status) && Packet.TransferLength >= 64u)
   {
-    UINT8 Raw[512];
-    UINT32 Size = sizeof(Raw);
-    CHAR16 Model[41], Serial[21];
-    EFI_STATUS Status = Di->Identify(Di, Raw, &Size);
-    if (!EFI_ERROR(Status) && Size >= 94u)
-    {
-      NcAtaString(Raw + 54u, 40u, Model, 41u);
-      NcAtaString(Raw + 20u, 20u, Serial, 21u);
-      Print(L"      ATA model=%s  serial=%s\n", Model, Serial);
-    }
-    else
-      Print(L"      ATA model/serial not exposed by this firmware (%r)\n", Status);
+    NcTrimAscii((UINT8 *)Raw + 24u, 40u, Model, 41u);
+    NcTrimAscii((UINT8 *)Raw + 4u, 20u, Serial, 21u);
+    Print(L"      NVMe model: %s | serial: %s\n", Model, Serial);
   }
-  else
-    Print(L"      Model/serial: firmware not exposing ATA identity; use physical path.\n");
+  FreePages(Raw, EFI_SIZE_TO_PAGES(4096u));
+  return (BOOLEAN)(!EFI_ERROR(Status) && Packet.TransferLength >= 64u);
+}
+
+STATIC VOID NetClonePrintDiskIdentity(IN EFI_HANDLE Handle, IN EFI_BLOCK_IO_PROTOCOL *Bio)
+{
+  EFI_DISK_INFO_PROTOCOL *Di = NULL;
+  EFI_DEVICE_PATH_PROTOCOL *Dp = DevicePathFromHandle(Handle);
+  EFI_DEVICE_PATH_PROTOCOL *Node;
+  BOOLEAN Found = FALSE;
+  BOOLEAN IsNvme = FALSE;
+  if (Handle == NULL || Bio == NULL || Bio->Media == NULL) return;
+  if (Dp != NULL)
+  {
+    for (Node = Dp; !IsDevicePathEnd(Node); Node = NextDevicePathNode(Node))
+    {
+      if (DevicePathType(Node) == MESSAGING_DEVICE_PATH &&
+          DevicePathSubType(Node) == MSG_NVME_NAMESPACE_DP)
+      {
+        NVME_NAMESPACE_DEVICE_PATH *N = (NVME_NAMESPACE_DEVICE_PATH *)Node;
+        Print(L"      Interface: NVMe | namespace=%u | EUI/UUID=%lx\n",
+              N->NamespaceId, N->NamespaceUuid);
+        IsNvme = TRUE;
+      }
+      else if (DevicePathType(Node) == MESSAGING_DEVICE_PATH &&
+               DevicePathSubType(Node) == MSG_USB_DP)
+        Print(L"      Interface: USB removable/attached storage\n");
+    }
+  }
+  if (IsNvme)
+    Found = NcPrintNvmeControllerIdentity(Handle);
+  if (!Found &&
+      !EFI_ERROR(gBS->HandleProtocol(Handle, &gEfiDiskInfoProtocolGuid, (VOID **)&Di)) &&
+      Di != NULL)
+  {
+    if (CompareGuid(&Di->Interface, &gEfiDiskInfoAhciInterfaceGuid) ||
+        CompareGuid(&Di->Interface, &gEfiDiskInfoIdeInterfaceGuid))
+    {
+      UINT8 Raw[512];
+      UINT32 Size = sizeof(Raw);
+      CHAR16 Model[41], Serial[21];
+      EFI_STATUS Status = Di->Identify(Di, Raw, &Size);
+      if (!EFI_ERROR(Status) && Size >= 94u)
+      {
+        NcAtaString(Raw + 54u, 40u, Model, 41u);
+        NcAtaString(Raw + 20u, 20u, Serial, 21u);
+        Print(L"      SATA/ATA model: %s | serial: %s\n", Model, Serial);
+        Found = TRUE;
+      }
+    }
+    else if (CompareGuid(&Di->Interface, &gEfiDiskInfoUsbInterfaceGuid) ||
+             CompareGuid(&Di->Interface, &gEfiDiskInfoScsiInterfaceGuid))
+    {
+      UINT8 Inquiry[96];
+      UINT32 Size = sizeof(Inquiry);
+      CHAR16 Vendor[9], Model[17];
+      if (!EFI_ERROR(Di->Inquiry(Di, Inquiry, &Size)) && Size >= 36u)
+      {
+        NcTrimAscii(Inquiry + 8u, 8u, Vendor, 9u);
+        NcTrimAscii(Inquiry + 16u, 16u, Model, 17u);
+        Print(L"      USB/SCSI vendor: %s | product: %s\n", Vendor, Model);
+        Found = TRUE;
+      }
+    }
+  }
+  Print(L"      Capacity: %lu MiB | LogicalSector=%u | MediaId=%u | %s\n",
+        (Bio->Media->LastBlock + 1ull) * (UINT64)Bio->Media->BlockSize >> 20,
+        Bio->Media->BlockSize, Bio->Media->MediaId,
+        Bio->Media->ReadOnly ? L"READ-ONLY" : L"writable");
+  if (!Found)
+  {
+    CHAR16 *Text = (Dp != NULL) ? ConvertDevicePathToText(Dp, TRUE, TRUE) : NULL;
+    Print(L"      Model unavailable in firmware; physical path fallback: %s\n",
+          Text != NULL ? Text : L"unknown");
+    if (Text != NULL) FreePool(Text);
+  }
 }
 
 /* Enumerate mounted filesystem volumes belonging to this raw disk. Their
@@ -8370,13 +8471,63 @@ STATIC EFI_STATUS NetCloneSelectFileSystem(OUT EFI_HANDLE *OutFsHandle, OUT EFI_
   }
   for (Index = 0; Index < CandidateCount; Index++)
   {
-    EFI_DEVICE_PATH_PROTOCOL *Dp = DevicePathFromHandle(Candidates[Index]);
-    CHAR16 *DpText = (Dp != NULL) ? ConvertDevicePathToText(Dp, TRUE, TRUE) : NULL;
-    Print(L"  [%u] %s\n", (UINT32)Index, (DpText != NULL) ? DpText : L"(unknown)");
-    if (DpText != NULL)
+    EFI_FILE_PROTOCOL *ProbeRoot = NULL;
+    EFI_FILE_SYSTEM_INFO *Info = NULL;
+    UINTN InfoSize = 0;
+    EFI_STATUS DetailStatus;
+    EFI_HANDLE *Disks = NULL;
+    UINTN DiskCount = 0, J;
+    BOOLEAN ParentFound = FALSE;
+    Print(L"  [%u] Filesystem volume:\n", (UINT32)Index);
+    DetailStatus = CandidateSfs[Index]->OpenVolume(CandidateSfs[Index], &ProbeRoot);
+    if (!EFI_ERROR(DetailStatus) && ProbeRoot != NULL)
     {
-      FreePool(DpText);
+      DetailStatus = ProbeRoot->GetInfo(ProbeRoot, &gEfiFileSystemInfoGuid, &InfoSize, NULL);
+      if (DetailStatus == EFI_BUFFER_TOO_SMALL && InfoSize >= SIZE_OF_EFI_FILE_SYSTEM_INFO)
+      {
+        Info = AllocateZeroPool(InfoSize);
+        if (Info != NULL && !EFI_ERROR(ProbeRoot->GetInfo(ProbeRoot, &gEfiFileSystemInfoGuid,
+                                                         &InfoSize, Info)) &&
+            Info->VolumeSize >= Info->FreeSpace)
+        {
+          Print(L"      Label: %s | total=%lu MiB | used=%lu MiB | free=%lu MiB\n",
+                Info->VolumeLabel[0] ? Info->VolumeLabel : L"(no label)",
+                Info->VolumeSize >> 20, (Info->VolumeSize - Info->FreeSpace) >> 20,
+                Info->FreeSpace >> 20);
+          Print(L"      Volume writable: %s\n", Info->ReadOnly ? L"NO" : L"YES");
+        }
+        else
+          Print(L"      Label/used/free: unavailable from firmware\n");
+      }
+      else
+        Print(L"      Label/used/free: unavailable from firmware\n");
+      if (Info != NULL) FreePool(Info);
+      (VOID)ProbeRoot->Close(ProbeRoot);
     }
+    else
+      Print(L"      Cannot open volume: %r\n", DetailStatus);
+    if (!EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid,
+                                           NULL, &DiskCount, &Disks)))
+    {
+      for (J = 0; J < DiskCount; J++)
+      {
+        EFI_BLOCK_IO_PROTOCOL *Disk = NULL;
+        if (EFI_ERROR(gBS->HandleProtocol(Disks[J], &gEfiBlockIoProtocolGuid,
+                                          (VOID **)&Disk)) ||
+            Disk == NULL || Disk->Media == NULL || Disk->Media->LogicalPartition)
+          continue;
+        if (!NetCloneImageVolumeIsSeparateDisk(Disks[J], Candidates[Index]))
+        {
+          Print(L"      Backing drive:\n");
+          NetClonePrintDiskIdentity(Disks[J], Disk);
+          ParentFound = TRUE;
+          break;
+        }
+      }
+    }
+    if (Disks != NULL) FreePool(Disks);
+    if (!ParentFound)
+      Print(L"      Backing drive: not exposed (cannot safely infer model)\n");
   }
 
   for (;;)

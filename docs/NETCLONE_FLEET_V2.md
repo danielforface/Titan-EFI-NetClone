@@ -266,3 +266,20 @@ copy/flush. Offline VERIFY preflights expanded SHA and reads back target.
 Multicast SERVER VERIFY checks expanded SHA in preflight and while sending;
 SERVER FAST skips both. Client verification is selected independently.
 The active policy is displayed in the server dashboard.
+
+## Operator-facing media identification (all selectors)
+
+The physical disk picker is shared across image capture, offline restore,
+and PXE receiver restore. It prints NVMe model/serial via read-only firmware
+NVMe PassThru Identify Controller when supported, AHCI/IDE model/serial via
+firmware DiskInfo, and SCSI/USB vendor/product via Inquiry. The existing
+firmware BlockIo owns NVMe: no PCI reset or direct MMIO access. UUID/EUI,
+logical sector, capacity and firmware MediaId remain visible when no model
+is exposed, with raw device-path as **fallback**, not primary label.
+
+The filesystem-volume selector (backup destination, local image source and
+server image source) now displays volume label, total/used/free filesystem
+bytes, read-only status, and backing physical disk identity when firmware
+reports sufficient information. Used/free refers ONLY to mounted volumes;
+unsupported/encrypted filesystems cannot be reliably measured in UEFI.
+No identity, capacity or serial is ever fabricated.
