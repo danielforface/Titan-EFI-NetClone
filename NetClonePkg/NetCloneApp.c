@@ -177,6 +177,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_READY_VERSION 1u
 #define NETCLONE_READY_TTL_MS 15000u
 #define NETCLONE_MAX_CLIENTS 128u
+STATIC UINT32 gNcVerification = 1u;
 #define NETCLONE_MAX_CONCURRENT_TFTP 64u
 #include "NetCloneGovernor.h"
 #include "NetCloneProgress.h"
@@ -5309,7 +5310,6 @@ STATIC VOID NetClonePrintDiskInfo(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROT
 
 /* Explicit operator policy for ALL four operating roles.
  * FAST skips cryptographic passes, never structural/length/write/flush checks. */
-STATIC UINT32 gNcVerification = NC_VERIFY_FAST;
 STATIC EFI_STATUS NetCloneAskVerificationPolicy(IN CHAR16 Operation)
 {
   EFI_INPUT_KEY K;
@@ -11526,6 +11526,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINT64 BytesScheduled;
   UINT64 DiskTotalBytes;
   UINT64 ExpectedImageBytes;
+  NC_SHA256_CONTEXT ReceivedSha;
+  UINT8 ReceivedDigest[NC_SHA256_BYTES];
   UINT64 ExpectedSeq;
   typedef struct
   {
@@ -11586,6 +11588,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   DiskTotalBytes = (BlockIo->Media->LastBlock + 1) * (UINT64)BlockIo->Media->BlockSize;
   ExpectedSeq = 0;
   ExpectedImageBytes = 0ull;
+  NcSha256Init(&ReceivedSha);
   DiskOffset = 0;
   FlushThresholdBytes = 0;
   RxRing = NULL;
@@ -12120,6 +12123,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         StreamActive = TRUE;
         RealStreamStarted = FALSE;
         LastRealProgressUs = 0;
+        NcSha256Init(&ReceivedSha);
         ZeroMem(ReorderValid, (UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(BOOLEAN));
       }
       if (!StreamActive)
@@ -12399,6 +12403,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
           }
         }
 
+        if (NcVerifyEnabled(gNcVerification))
+          NcSha256Update(&ReceivedSha, ThisPayload, ThisSize);
         ExpectedSeq++;
         LastRealProgressUs = NetCloneGetTimeUs();
         ReorderBaseIndex = (ReorderBaseIndex + 1u) & Mask;
@@ -12541,10 +12547,31 @@ ExitRun:
     }
     else
     {
-      (VOID) NetCloneClientSendFeedback(Udp4, ExpectedSeq, 0u,
-             gNetCloneClientNackRequests, BytesWritten, NC_PROGRESS_FLUSHED);
-      Print(L"\nCLONING COMPLETE. Total written: %lu MiB\n",
-            BytesWritten / (1024ull * 1024ull));
+      if (NcVerifyEnabled(gNcVerification))
+      {
+        if (ReceivedSha.TotalBytes != ExpectedImageBytes)
+        {
+          Status = EFI_COMPROMISED_DATA;
+          Print(L"NETWORK_RECEIVED_HASH_SIZE_MISMATCH: no success\n");
+        }
+        else
+        {
+          NcSha256Final(&ReceivedSha, ReceivedDigest);
+          Print(L"NETWORK_TARGET_READBACK: read-only physical disk SHA256...\n");
+          Status = NetCloneVerifyDiskReadback(BlockIo, ExpectedImageBytes, ReceivedDigest);
+          if (!EFI_ERROR(Status))
+            Print(L"NETWORK_READBACK_MATCH_RECEIVED_BYTES (sender NOT authenticated)\n");
+        }
+      }
+      if (!EFI_ERROR(Status))
+      {
+        (VOID) NetCloneClientSendFeedback(Udp4, ExpectedSeq, 0u,
+                 gNetCloneClientNackRequests, BytesWritten, NC_PROGRESS_FLUSHED);
+        Print(L"\nCLONING COMPLETE. Total written: %lu MiB; VERIFY=%s\n",
+              BytesWritten / (1024ull * 1024ull),
+              NcVerifyEnabled(gNcVerification) ?
+                L"RECEIVED_BYTES_READBACK" : L"FAST_NO_SHA");
+      }
     }
   }
 
