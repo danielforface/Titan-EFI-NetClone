@@ -8138,8 +8138,7 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
          (gNcImageSourceVolumeHandle != NULL &&
           !NetCloneImageVolumeIsSeparateDisk(Handles[Index], gNcImageSourceVolumeHandle))))
     {
-      Print(L"PROTECTED_DISK_EXCLUDED: boot or source image volume
-");
+      Print(L"PROTECTED_DISK_EXCLUDED: boot or source image volume\n");
       continue;
     }
 

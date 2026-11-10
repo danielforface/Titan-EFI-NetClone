@@ -94,6 +94,8 @@ static inline void NcSha256Update(NC_SHA256_CONTEXT *S, const void *Data, UINTN 
     if (S->Used==64u) {
       NcSha256Compress(S,S->Pending);
       S->Used=0u;
+    } else {
+      return; /* Keep partial block; all input was absorbed. */
     }
   }
   while (Left>=64u) {
