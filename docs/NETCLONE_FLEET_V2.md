@@ -283,3 +283,17 @@ bytes, read-only status, and backing physical disk identity when firmware
 reports sufficient information. Used/free refers ONLY to mounted volumes;
 unsupported/encrypted filesystems cannot be reliably measured in UEFI.
 No identity, capacity or serial is ever fabricated.
+
+### Backup (mode 1) verification selection
+
+FAST performs normal snapshot imaging and a mandatory final file flush but
+skips cryptographic validation. VERIFY reopens the completed multipart image,
+hashes its expanded contents and reads the source disk back through firmware
+BlockIo, comparing digests. This is an optional, potentially lengthy
+source-to-image check. It does not guarantee an atomic snapshot if the source
+changes during capture. Removable media are now visible in source disk
+selection, while known boot/image-containing media are protected from
+destructive target selection.
+
+The QEMU two-client regression exercises mixed policies: client 1 VERIFY
+with receiver read-back and client 2 FAST, with server source SHA VERIFY.

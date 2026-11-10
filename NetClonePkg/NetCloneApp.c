@@ -8278,7 +8278,7 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
     {
       continue;
     }
-    if (BlockIo->Media->RemovableMedia || BlockIo->Media->LogicalPartition ||
+    if (BlockIo->Media->LogicalPartition ||
         !BlockIo->Media->MediaPresent || (Destructive && BlockIo->Media->ReadOnly))
       continue;
     if (Destructive &&
@@ -12840,6 +12840,32 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       return EFI_SECURITY_VIOLATION;
     }
     Status = NetCloneCreateImageToFile(BlockIo, Root, NETCLONE_DEFAULT_IMG_PATH);
+    if (!EFI_ERROR(Status) && NcVerifyEnabled(gNcVerification))
+    {
+      NETCLONE_MP_READER Reader;
+      UINT8 ExpectedDigest[NC_SHA256_BYTES];
+      UINT64 Expanded = (BlockIo->Media->LastBlock + 1ull) *
+                         (UINT64)BlockIo->Media->BlockSize;
+      ZeroMem(&Reader, sizeof(Reader));
+      Status = NetCloneMpReaderInit(&Reader, Root, NETCLONE_DEFAULT_IMG_PATH);
+      if (!EFI_ERROR(Status))
+      {
+        Print(L"BACKUP_VERIFY_SOURCE_IMAGE: hashing expanded image and reading back source disk\n");
+        Status = NetCloneHashExpandedImage(&Reader, TRUE, Expanded,
+                    BlockIo->Media->BlockSize, ExpectedDigest, NULL);
+        NetCloneMpReaderClose(&Reader);
+      }
+      if (!EFI_ERROR(Status))
+      {
+        Status = NetCloneVerifyDiskReadback(BlockIo, Expanded, ExpectedDigest);
+        if (!EFI_ERROR(Status))
+          Print(L"BACKUP VERIFIED: captured image == source disk SHA256\n");
+      }
+      if (EFI_ERROR(Status))
+        Print(L"BACKUP_VERIFICATION_FAILED=%r, image must not be trusted\n", Status);
+    }
+    else if (!EFI_ERROR(Status))
+      Print(L"BACKUP FAST COMPLETE: image flushed, no SHA256 validation\n");
     (VOID) Root->Close(Root);
   }
   else if (Key.UnicodeChar == L'2')

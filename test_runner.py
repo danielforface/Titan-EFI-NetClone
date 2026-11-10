@@ -884,7 +884,7 @@ def main() -> int:
             if client2_sock is not None:
                 _send_keys(client2_sock, "3")
             _wait_tail(client1_stats, "Choose 1 or 2 (explicit", timeout_s=45)
-            _send_keys(client1_sock, "1")
+            _send_keys(client1_sock, "2")  # VERIFY read-back on client 1.
             if client2_sock is not None:
                 _wait_tail(client2_stats, "Choose 1 or 2 (explicit", timeout_s=45)
                 _send_keys(client2_sock, "1")
@@ -977,7 +977,7 @@ def main() -> int:
             # An 8 MiB image fits inside the 16 MiB client write buffer: no
             # receiver-confirmed progress may exist until this final flush.
             while time.time() - start_ts < args.timeout:
-                c1_done = _tail_has(client1_stats, "CLONING COMPLETE.")
+                c1_done = _tail_has(client1_stats, "CLONING COMPLETE.") and _tail_has(client1_stats, "NETWORK_READBACK_MATCH_RECEIVED_BYTES")
                 c2_done = True if args.clients == 1 else _tail_has(client2_stats, "CLONING COMPLETE.")
                 if c1_done and c2_done:
                     server_log_text = server_log.read_text(encoding="utf-8", errors="ignore")
