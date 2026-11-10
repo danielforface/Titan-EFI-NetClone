@@ -8211,7 +8211,7 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
     if (Destructive)
     {
       EFI_INPUT_KEY Confirm;
-      Print(L"WARNING: Disk [%u] will be OVERWRITTEN. Press W/w (no Enter) to authorize: ", (UINT32)Chosen);
+      Print(L"WARNING: Disk [%u] will be OVERWRITTEN. Press uppercase W to authorize (w also accepted, no Enter): ", (UINT32)Chosen);
       do {
         Confirm = NetCloneReadKey();
       } while (Confirm.UnicodeChar == L'\r' || Confirm.UnicodeChar == L'\n');
