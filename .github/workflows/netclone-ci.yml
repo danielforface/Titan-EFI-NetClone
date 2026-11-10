@@ -115,7 +115,7 @@ jobs:
       - name: Prepare disposable test disks
         run: |
           cp NetCloneApp-CI.efi NetCloneApp.efi
-          python setup_env.py --source-mb 8 --dest-mb 8
+          python setup_env.py --source-mb 24 --dest-mb 24
       - name: Two-client multicast restore and source/destination SHA-256 comparison
         run: |
           python test_runner.py --no-build --clients 2 --timeout 180

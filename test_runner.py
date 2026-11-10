@@ -1002,8 +1002,8 @@ def main() -> int:
             # Do not terminate the virtual machines at EOF. The firmware
             # still has to commit its final disk buffer, verify the declared
             # expanded byte count, FlushBlocks, and publish receiver progress.
-            # An 8 MiB image fits inside the 16 MiB client write buffer: no
-            # receiver-confirmed progress may exist until this final flush.
+            # Even when earlier disk writes happen, require final FlushBlocks
+            # and receiver-confirmed exact bytes before accepting success.
             while time.time() - start_ts < args.timeout:
                 c1_done = _tail_has(client1_stats, "CLONING COMPLETE.") and _tail_has(client1_stats, "NETWORK_READBACK_MATCH_RECEIVED_BYTES")
                 c2_done = True if args.clients == 1 else _tail_has(client2_stats, "CLONING COMPLETE.")
@@ -1091,6 +1091,21 @@ def main() -> int:
         and all("RECEIVER_ZERO_RUN_V2" in path.read_text(encoding="utf-8", errors="ignore")
                 for path in [client1_log] + ([client2_log] if args.clients == 2 else []))
     )
+    # The old 8MiB test could complete without a meaningful extended
+    # stream of disk writes. Require observed in-stream writes strictly
+    # before the end of a >=16MiB image on EACH UEFI receiver.
+    image_mib = source_img.stat().st_size // (1024 * 1024)
+    midstream_writes: dict[str, list[int]] = {}
+    for path in contract_clients:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        midstream_writes[path.stem] = [
+            int(x) for x in re.findall(r"Written\s+(\d+)\s+MiB", text)
+            if 0 < int(x) < image_mib
+        ]
+    midstream_disk_writes_ok = (
+        image_mib < 16 or
+        all(samples for samples in midstream_writes.values())
+    )
 
     # Verify native UEFI visual evidence from the actual server serial log,
     # not from a synthetic HTML mock or the server's own TX byte counter.
@@ -1136,6 +1151,7 @@ def main() -> int:
     success = (
         (run_error is None) and integrity_ok and logs_ok
         and stream_length_announced and firmware_source_digest_ok and zero_marker_ok
+        and midstream_disk_writes_ok
         and fleet_ui["has_progress"]
         and fleet_ui["has_flushed_receipts"]
     )
@@ -1166,6 +1182,10 @@ def main() -> int:
             "client2_qemu_stderr": str(client2_qemu_stderr) if args.clients == 2 else "",
         },
         "fleet_ui": fleet_ui,
+        "midstream_disk_writes": {
+            "observed_on_all_receivers": midstream_disk_writes_ok,
+            "samples_mib": midstream_writes,
+        },
         "stream_length_contract": {
             "expected_expanded_bytes": source_img.stat().st_size,
             "announced_to_all_clients": stream_length_announced,

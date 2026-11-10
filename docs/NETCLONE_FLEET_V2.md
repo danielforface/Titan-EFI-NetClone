@@ -364,3 +364,14 @@ entitle a workstation to receive, throttle or request repair packets.
 Note: multicast is physically delivered by Ethernet networking to subscribed
 interfaces; application-level admission does not imply wire-level secrecy.
 Isolate the lab VLAN and do not treat the v2 READY token as authentication.
+
+## QEMU mandatory mid-stream physical writes
+
+The CI dual-receiver RAW+SPARSE data test now uses disposable 24MiB disk
+images, larger than the 16MiB receiver buffer. Each recipient must record
+firmware-confirmed disk writes before EOF, not just a final FlushBlocks.
+The complete source and both physical destinations must still match SHA256,
+with 100% FLUSHED acknowledgements for both receivers. This test exercises
+reordering plus synchronous BlockIo writes while multicast is in flight.
+It remains a bounded emulation test; the real 88MiB hardware stall still
+requires a single-target physical regression before fleet deployment.
