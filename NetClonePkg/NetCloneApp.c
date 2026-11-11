@@ -12024,6 +12024,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINTN GapNoProgressCount;
   BOOLEAN StreamActive;
   BOOLEAN RealStreamStarted;
+  BOOLEAN CalibrationSeen;
   UINT64 LastRealProgressUs;
   UINT64 LastRxDiagUs;
   UINT64 LastTailNackUs;
@@ -12094,6 +12095,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   GapNoProgressCount = 0;
   StreamActive = FALSE;
   RealStreamStarted = FALSE;
+  CalibrationSeen = FALSE;
   LastRealProgressUs = 0;
   LastRxDiagUs = 0;
   LastTailNackUs = 0ull;
@@ -12521,6 +12523,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
           continue;
         }
         StreamActive = TRUE;
+        CalibrationSeen = TRUE;
         CalibTotal++;
 
         // Treat calibration as a "no-write" stream that still exercises NACK/gap behavior.
@@ -12620,8 +12623,15 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         StaleRealStartLogged = TRUE;
       }
 
-      // Transition calibration -> real stream at most once per receiver run.
-      if (NcStreamMayEnterRealFromCalibration(RealStreamStarted, Seq, ExpectedSeq))
+      // Validate real framing before changing any packet-stream epoch.
+      if (DataSize > NETCLONE_MAX_PAYLOAD && DataSize != NC_STREAM_ZERO_1M_MARKER)
+      {
+        NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+        continue;
+      }
+      /* Seq0 can be lost: an early Seq1+ still starts the real epoch.
+       * Keep it in the reorder window and NACK missing Seq0 normally. */
+      if (NcStreamMayEnterRealFromCalibration(CalibrationSeen, RealStreamStarted))
       {
         /* Calibration performs no disk writes. A nonzero byte ledger or
          * pending BlockIo2 operation here means we would overwrite existing
@@ -12668,13 +12678,6 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       }
       PayloadOffset = NETCLONE_HEADER_SIZE;
       PayloadOffset = 0;
-      // Ignore unknown header-only markers (out-of-range payload size).
-      if (DataSize > NETCLONE_MAX_PAYLOAD && DataSize != NC_STREAM_ZERO_1M_MARKER)
-      {
-        NetCloneTankConsumeCurrent(&Tank, &TankHdr);
-        continue;
-      }
-
       if (Seq < ExpectedSeq)
       {
         // Old/duplicate packet; drop and consume.
