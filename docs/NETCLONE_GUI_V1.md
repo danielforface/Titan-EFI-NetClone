@@ -52,3 +52,16 @@ Image and disk state must come only from verified live data, never mock UI.
 
 No user data is modified by the display layer. Preserve the CLI and do
 not merge Draft PR until EDK II and QEMU CI gates pass.
+
+## Keyboard, provenance, and QEMU screenshot smoke
+
+Keyboard 1..4 chooses cockpit views; [ and ] paginate the eight visible
+station rows without a firmware mouse. N, C and D close GOP before any
+legacy text prompt so operators never enter hidden input. G toggles the
+cockpit; S uses the original READY-gated send control, never one-click
+approval. The flow figure is an *estimated pacing rate*, not measured
+NIC bit-rate. DATA TX reports data payload excluding Ethernet headers.
+GUI drawing during transfer is invoked only from existing sampled sender
+windows, with frame-rate throttling. QEMU --gui-probe opens the real GOP
+framebuffer, checks a cyan screenshot pixel, returns to CLI, then exercises
+the READY refusal and two-receiver byte-exact clone as before.

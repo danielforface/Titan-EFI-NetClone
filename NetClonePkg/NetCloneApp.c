@@ -4047,6 +4047,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     // Show the effective (clamped) values immediately; otherwise the dashboard may show the raw args.
     Stats->McastLastDelayUs = (UINT32)EffDelayUs;
     Stats->McastLastBurst = (UINT32)EffBurst;
+    if(gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
   }
 
   if (Stats != NULL)
@@ -4204,6 +4205,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
           Stats->McastLastDelayUs = (UINT32)EffDelayUs;
           Stats->McastLastBurst = (UINT32)EffBurst;
+          if(gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
         }
 
         // Periodic pause (but keep servicing NACKs during the pause).
@@ -4384,6 +4386,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
             Stats->McastLastDelayUs = (UINT32)EffDelayUs;
             Stats->McastLastBurst = (UINT32)EffBurst;
+            if(gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
           }
 
           if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
@@ -4520,6 +4523,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
               Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
               Stats->McastLastDelayUs = (UINT32)EffDelayUs;
               Stats->McastLastBurst = (UINT32)EffBurst;
+              if(gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
             }
 
             if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
@@ -7380,6 +7384,37 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           }
         }
         continue;
+      }
+      if(gNcGui.Enabled)
+      {
+        if(K.UnicodeChar>=L'1' && K.UnicodeChar<=L'4')
+        {
+          gNcGui.Tab=(UINT32)(K.UnicodeChar-L'1');
+          Stats.ProgressRevision++;
+          NetCloneServerMaybeRenderDashboard(&Stats);
+          continue;
+        }
+        if(K.UnicodeChar==L'[' || K.UnicodeChar==L']')
+        {
+          UINT32 Count=(UINT32)(Stats.AuthorizedCount ?
+              Stats.AuthorizedCount:Stats.DashReadyActive);
+          if(K.UnicodeChar==L'[' && gNcGui.Page>0u)
+            gNcGui.Page--;
+          else if(K.UnicodeChar==L']')
+            gNcGui.Page=NcGuiClampPage(gNcGui.Page+1u,Count);
+          Stats.ProgressRevision++;
+          NetCloneServerMaybeRenderDashboard(&Stats);
+          continue;
+        }
+        if(K.UnicodeChar==L'N' || K.UnicodeChar==L'n' ||
+           K.UnicodeChar==L'C' || K.UnicodeChar==L'c' ||
+           K.UnicodeChar==L'D' || K.UnicodeChar==L'd')
+        {
+          NcServerGuiClose(&gNcGui);
+          Stats.LastRenderTickMs=0u;
+          Stats.DashLastClearTickMs=0u;
+          Print(L"GUI_EXIT_FOR_TEXT_CONTROL\n");
+        }
       }
       if (SelectingReadyCount)
       {

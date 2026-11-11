@@ -252,8 +252,8 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
   NcRect(G,W-178,21,154,26,S->Sending?NC_CYAN:(S->Preflight?NC_AMBER:NC_SURFACE2));
   NcText(G,W-167,29,1,S->Sending?"STREAMING":S->Preflight?"HASHING":"STANDBY",S->Sending||S->Preflight?NC_BG:NC_TEXT,20);
   NcMetric(G,BX,88,CardW,"RECEIVERS READY",S->Ready,"NODES",NC_CYAN);
-  NcMetric(G,BX+CardW+12,88,CardW,"FLOW",S->FlowKbps,"KBPS",NC_GREEN);
-  NcMetric(G,BX+2*(CardW+12),88,CardW,"WIRE SENT",S->WireBytes>>20,"MIB",NC_AMBER);
+  NcMetric(G,BX+CardW+12,88,CardW,"PACING EST.",S->FlowKbps,"KBPS",NC_GREEN);
+  NcMetric(G,BX+2*(CardW+12),88,CardW,"DATA TX",S->WireBytes>>20,"MIB",NC_AMBER);
   NcRect(G,BX,198,BW,30,NC_SURFACE);
   NcText(G,BX+12,208,1,"IMAGE",NC_CYAN,8);
   NcText(G,BX+64,208,1,S->ImageName[0]?S->ImageName:"NOT SELECTED",NC_TEXT,(UINTN)(BW>160?(BW-80)/6:10));
@@ -313,14 +313,14 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
   NcText(G,TX+11,TY+212,1,"SHA VERIFIED",NC_MUTED,21);
   NcRect(G,BX,ChartY,BW,91,NC_SURFACE);
   NcOutline(G,BX,ChartY,BW,91,NC_BORDER);
-  NcText(G,BX+12,ChartY+10,1,"LIVE FLOW HISTORY / KBPS",NC_MUTED,39);
+  NcText(G,BX+12,ChartY+10,1,"PACING ESTIMATE / KBPS",NC_MUTED,39);
   G->Rates[G->HistoryIndex]=S->FlowKbps;
   G->HistoryIndex=(G->HistoryIndex+1u)%NC_GUI_GRAPH_SAMPLES;
   if(G->HistoryCount<NC_GUI_GRAPH_SAMPLES) G->HistoryCount++;
   NcGraph(G,BX+18,ChartY+28,BW-36,49);
   NcText(G,BX,H-38,1,"STATUS:",NC_CYAN,7);
   NcText(G,BX+61,H-38,1,S->EventText,NC_TEXT,(UINTN)((BW-70)/6));
-  NcText(G,BX,H-18,1,"MONITOR ONLY - S REQUIRES READY QUORUM - G RETURNS TO CONSOLE",NC_MUTED,(UINTN)(BW/6));
+  NcText(G,BX,H-18,1,"TABS 1-4  [ ] PAGES  N COHORT  S SEND  G CONSOLE",NC_MUTED,(UINTN)(BW/6));
   /* Cursor drawing is part of the backbuffer and never blocks receive IRQ. */
   if (G->Pointer!=NULL || G->Touch!=NULL)
   {

@@ -122,7 +122,7 @@ jobs:
           python setup_env.py --source-mb 24 --dest-mb 24
       - name: Two-client multicast restore and source/destination SHA-256 comparison
         run: |
-          python test_runner.py --no-build --clients 2 --timeout 180
+          python test_runner.py --no-build --clients 2 --timeout 180 --gui-probe
           cp virtual_lab/report.json virtual_lab/report_raw.json
           cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_raw.txt
           cp virtual_lab/logs/client_log.txt virtual_lab/logs/client_raw.txt
@@ -139,6 +139,7 @@ jobs:
             virtual_lab/report_raw.json
             virtual_lab/report_sparse.json
             virtual_lab/logs/*.txt
+            virtual_lab/logs/*.ppm
           if-no-files-found: ignore
           retention-days: 14
       - name: Upload full Ethernet packet captures on QEMU failure

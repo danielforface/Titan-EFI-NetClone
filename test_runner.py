@@ -706,6 +706,8 @@ def main() -> int:
     ap.add_argument("--clients", type=int, choices=[1, 2], default=2, help="Number of client VMs (1 or 2)")
     ap.add_argument("--sparse-image", action="store_true", help="Test sequenced v2 zero extents with disposable sparse source")
     ap.add_argument("--async-client1", action="store_true", help="Opt client1 into firmware BlockIo2 (when supported)")
+    ap.add_argument("--gui-probe", action="store_true", help="Open real GOP server cockpit, screenshot it, then return to CLI before cloning")
+    ap.add_argument("--gui-monitor-port", type=int, default=5099)
     ap.add_argument(
         "--auto-enable-network-stack",
         action="store_true",
@@ -811,6 +813,11 @@ def main() -> int:
         mac="52:54:00:12:34:01",
         mem_mb=args.mem_mb,
     )
+    if args.gui_probe:
+        # No OS desktop: QEMU HMP screenshots its virtual UEFI GOP framebuffer.
+        # The monitor is a diagnostic socket, NOT a NetClone product service.
+        at = server_cmd.index("-monitor")
+        server_cmd[at + 1] = f"tcp:127.0.0.1:{args.gui_monitor_port},server,nowait"
     client_cmd = qemu_cmd(
         name="netclone-client1",
         firmware=firmware,
@@ -966,6 +973,34 @@ def main() -> int:
             )
             if marker != "Press 'S'":
                 raise RuntimeError("Server could not start UDP4 (UEFI Network Stack likely disabled)")
+
+            if args.gui_probe:
+                # Opening a REAL EFI framebuffer dashboard must not kill DHCP,
+                # TFTP, READY or the native CLI used for destructive approval.
+                _send_keys(server_sock, "g")
+                _wait_tail(server_stats, "GOP_GUI_ACTIVE", timeout_s=15)
+                time.sleep(0.8)
+                screenshot = LOGS_DIR / "server_gui.ppm"
+                if screenshot.exists():
+                    screenshot.unlink()
+                with socket.create_connection(("127.0.0.1", args.gui_monitor_port), timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {screenshot.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.9)
+                    try:
+                        reply=mon.recv(8192).decode("utf-8",errors="replace")
+                        if "Error" in reply or "error" in reply:
+                            raise RuntimeError(f"HMP screendump error: {reply[-250:]}")
+                    except socket.timeout:
+                        pass
+                if not screenshot.is_file() or screenshot.stat().st_size < 100_000:
+                    raise RuntimeError("GOP GUI screenshot absent/too small: no proof that actual pixels rendered")
+                image = screenshot.read_bytes()
+                if not image.startswith(b"P6") or b"\x57\xe0\xd9" not in image:
+                    raise RuntimeError("GOP screenshot lacks TITAN cyan pixels or valid PPM header")
+                print(f"[qemu] GOP UI PASS: firmware display screenshot {screenshot.stat().st_size} bytes",flush=True)
+                _send_keys(server_sock, "g")
+                _wait_tail(server_stats, "GUI_EXIT_CONSOLE", timeout_s=10)
 
             # Negative safety proof on real UEFI firmware: even if both clients
             # are already READY, a quorum of nine can never be satisfied by the
