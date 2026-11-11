@@ -30,18 +30,22 @@ int main(void) {
    * Seq0 cannot roll back the receiver after real writes have started. */
   assert(NcStreamAcceptCalibration(FALSE));
   assert(!NcStreamAcceptCalibration(TRUE));
-  assert(NcStreamMayEnterRealFromCalibration(FALSE, 0u, 50u));
-  assert(!NcStreamMayEnterRealFromCalibration(FALSE, 0u, 0u));
-  assert(!NcStreamMayEnterRealFromCalibration(FALSE, 1u, 50u));
-  assert(!NcStreamMayEnterRealFromCalibration(TRUE, 0u, 50u));
-  assert(!NcStreamMayEnterRealFromCalibration(TRUE, 0u, UINT64_MAX));
-  assert(!NcStreamMayEnterRealFromCalibration(TRUE, 50u, 50u));
+  assert(!NcStreamMayEnterRealFromCalibration(FALSE, FALSE));
+  assert(NcStreamMayEnterRealFromCalibration(TRUE, FALSE));
+  assert(!NcStreamMayEnterRealFromCalibration(FALSE, TRUE));
+  assert(!NcStreamMayEnterRealFromCalibration(TRUE, TRUE));
 
-  /* Thousands of duplicate stale starts do not change the one-way rule. */
-  for (UINT64 OldSeq = 0ull; OldSeq < 2048ull; OldSeq++)
+  /* Any initial real packet, including Seq1+ when Seq0 is lost, must
+   * transition once and then forbid further resets or late calibration. */
+  for (UINT64 FirstSeq = 0ull; FirstSeq < 2048ull; FirstSeq++)
   {
-    assert(!NcStreamAcceptCalibration(TRUE));
-    assert(!NcStreamMayEnterRealFromCalibration(TRUE, OldSeq, 2048ull));
+    BOOLEAN CalibrationSeen = TRUE;
+    BOOLEAN RealStarted = FALSE;
+    (void)FirstSeq;
+    assert(NcStreamMayEnterRealFromCalibration(CalibrationSeen, RealStarted));
+    RealStarted = TRUE;
+    assert(!NcStreamMayEnterRealFromCalibration(CalibrationSeen, RealStarted));
+    assert(!NcStreamAcceptCalibration(RealStarted));
   }
 
   puts("NetClone exact stream size contract: PASS");
