@@ -368,8 +368,8 @@ EFI_STATUS NcGuiRenderOperator(NC_SERVER_GUI *G,
     NcText(G,X+24,PanelY+75,1,S->Description,S->Warning?NC_AMBER:NC_MUTED,
            (UINTN)((PanelW-50)/6));
   RowY=PanelY+105;
-  RowH=H>=750?48:35;
   Shown=S->ItemCount>10u?10u:S->ItemCount;
+  RowH=(INT32)NcGuiFitChoiceRowHeight(G->Height,Shown);
   for(I=0;I<Shown;I++)
   {
     INT32 Y=RowY+(INT32)I*RowH;
@@ -381,10 +381,10 @@ EFI_STATUS NcGuiRenderOperator(NC_SERVER_GUI *G,
            (I&1u)?NC_SURFACE:NC_SURFACE2);
     NcRect(G,X+26,Y+7,24,22,NC_BORDER);
     NcText(G,X+35,Y+13,1,Index,NC_TEXT,2);
-    NcText(G,X+62,Y+7,1,E->Title,NC_TEXT,(UINTN)((PanelW-160)/6));
-    NcText(G,X+62,Y+20,1,E->Description,NC_MUTED,
+    NcText(G,X+62,Y+(RowH<=30?2:7),1,E->Title,NC_TEXT,(UINTN)((PanelW-160)/6));
+    NcText(G,X+62,Y+(RowH<=30?15:20),1,E->Description,NC_MUTED,
            (UINTN)((PanelW-140)/6));
-    NcText(G,X+PanelW-154,Y+7,1,E->Meta,Accent,24);
+    NcText(G,X+PanelW-154,Y+(RowH<=30?2:7),1,E->Meta,Accent,24);
   }
   if(S->TotalBytes!=0ull)
   {

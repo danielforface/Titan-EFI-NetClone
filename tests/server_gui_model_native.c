@@ -26,6 +26,11 @@ int main(void)
   assert(NcGuiClampPage(55, 8) == 0);
   assert(NcGuiClampPage(55, 128) == 15);
   assert(NcGuiBoundPercent(301) == 100);
+  assert(NcGuiFitChoiceRowHeight(800u,4u)==48u);
+  assert(NcGuiFitChoiceRowHeight(800u,10u)==46u);
+  assert(NcGuiFitChoiceRowHeight(600u,10u)==26u);
+  assert(NcGuiFitChoiceRowHeight(600u,10u)*10u<=600u-333u);
+  assert(NcGuiFitChoiceRowHeight(800u,10u)*10u<=800u-333u);
   puts("NetClone GOP GUI view-model bounds and pagination: PASS");
   return 0;
 }

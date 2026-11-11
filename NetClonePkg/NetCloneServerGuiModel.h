@@ -48,6 +48,15 @@ static inline BOOLEAN NcGuiValidSurface(UINT32 Width,UINT32 Height)
     return FALSE;
   return (BOOLEAN)((UINT64)Width*(UINT64)Height<=NC_GUI_MAX_PIXELS);
 }
+static inline UINT32 NcGuiFitChoiceRowHeight(UINT32 Height, UINT32 Choices)
+{
+  UINT32 Space=(Height>333u)?Height-333u:0u;
+  UINT32 Default=(Height>=750u)?48u:35u;
+  UINT32 Max;
+  if(Choices==0u) return Default;
+  Max=Space/Choices;
+  return (Max<Default)?Max:Default;
+}
 static inline UINT32 NcGuiBoundPercent(UINT32 Value)
 {
   return Value>100u?100u:Value;
