@@ -8645,6 +8645,98 @@ STATIC BOOLEAN NcPrintNvmeControllerIdentity(IN EFI_HANDLE Handle)
   return (BOOLEAN)(!EFI_ERROR(Status) && Packet.TransferLength >= 64u);
 }
 
+
+/* Firmware-originated disk identity for graphical destructive confirmation.
+ * No model/serial guesses: a failed firmware probe is shown as unavailable.
+ * Discovery is READ-ONLY (NVMe admin IDENTIFY, ATA identify, SCSI inquiry). */
+STATIC BOOLEAN NcGuiDiskIdentify(IN EFI_HANDLE Handle,
+                                 OUT CHAR8 *Model, IN UINTN ModelCap,
+                                 OUT CHAR8 *Serial, IN UINTN SerialCap)
+{
+  EFI_DEVICE_PATH_PROTOCOL *Dp=DevicePathFromHandle(Handle);
+  EFI_DEVICE_PATH_PROTOCOL *Remain;
+  EFI_HANDLE Controller=NULL;
+  EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL *Nvme=NULL;
+  EFI_DISK_INFO_PROTOCOL *Di=NULL;
+  EFI_STATUS S;
+  if(Model==NULL||Serial==NULL||ModelCap==0u||SerialCap==0u) return FALSE;
+  AsciiSPrint(Model,ModelCap,"MODEL NOT REPORTED BY FIRMWARE");
+  AsciiSPrint(Serial,SerialCap,"SERIAL UNAVAILABLE");
+  if(Dp!=NULL)
+  {
+    Remain=Dp;
+    S=gBS->LocateDevicePath(&gEfiNvmExpressPassThruProtocolGuid,&Remain,&Controller);
+    if(!EFI_ERROR(S)&&Controller!=NULL &&
+       !EFI_ERROR(gBS->HandleProtocol(Controller,&gEfiNvmExpressPassThruProtocolGuid,(VOID**)&Nvme)) &&
+       Nvme!=NULL)
+    {
+      VOID *Raw=AllocatePages(EFI_SIZE_TO_PAGES(4096u));
+      if(Raw!=NULL)
+      {
+        EFI_NVM_EXPRESS_COMMAND Cmd;
+        EFI_NVM_EXPRESS_COMPLETION Cpl;
+        EFI_NVM_EXPRESS_PASS_THRU_COMMAND_PACKET Packet;
+        CHAR16 WModel[41],WSerial[21];
+        ZeroMem(Raw,4096u);
+        ZeroMem(&Cmd,sizeof(Cmd));ZeroMem(&Cpl,sizeof(Cpl));
+        ZeroMem(&Packet,sizeof(Packet));
+        Cmd.Cdw0.Opcode=0x06u;
+        Cmd.Flags=CDW10_VALID;
+        Cmd.Cdw10=1u;
+        Packet.CommandTimeout=20000000ull;
+        Packet.TransferBuffer=Raw;
+        Packet.TransferLength=4096u;
+        Packet.QueueType=NVME_ADMIN_QUEUE;
+        Packet.NvmeCmd=&Cmd;
+        Packet.NvmeCompletion=&Cpl;
+        S=Nvme->PassThru(Nvme,0u,&Packet,NULL);
+        if(!EFI_ERROR(S)&&Packet.TransferLength>=64u)
+        {
+          NcTrimAscii((UINT8*)Raw+24u,40u,WModel,41u);
+          NcTrimAscii((UINT8*)Raw+4u,20u,WSerial,21u);
+          NcGuiAscii(Model,ModelCap,WModel);
+          NcGuiAscii(Serial,SerialCap,WSerial);
+          FreePages(Raw,EFI_SIZE_TO_PAGES(4096u));
+          return TRUE;
+        }
+        FreePages(Raw,EFI_SIZE_TO_PAGES(4096u));
+      }
+    }
+  }
+  if(!EFI_ERROR(gBS->HandleProtocol(Handle,&gEfiDiskInfoProtocolGuid,(VOID**)&Di)) &&
+     Di!=NULL)
+  {
+    CHAR16 WModel[41],WSerial[21];
+    if(CompareGuid(&Di->Interface,&gEfiDiskInfoAhciInterfaceGuid) ||
+       CompareGuid(&Di->Interface,&gEfiDiskInfoIdeInterfaceGuid))
+    {
+      UINT8 Raw[512];UINT32 Size=sizeof(Raw);
+      if(!EFI_ERROR(Di->Identify(Di,Raw,&Size)) && Size>=94u)
+      {
+        NcAtaString(Raw+54u,40u,WModel,41u);
+        NcAtaString(Raw+20u,20u,WSerial,21u);
+        NcGuiAscii(Model,ModelCap,WModel);
+        NcGuiAscii(Serial,SerialCap,WSerial);
+        return TRUE;
+      }
+    }
+    if(CompareGuid(&Di->Interface,&gEfiDiskInfoUsbInterfaceGuid) ||
+       CompareGuid(&Di->Interface,&gEfiDiskInfoScsiInterfaceGuid))
+    {
+      UINT8 Raw[96];UINT32 Size=sizeof(Raw);
+      if(!EFI_ERROR(Di->Inquiry(Di,Raw,&Size)) && Size>=36u)
+      {
+        NcTrimAscii(Raw+8u,8u,WSerial,21u);
+        NcTrimAscii(Raw+16u,16u,WModel,41u);
+        NcGuiAscii(Model,ModelCap,WModel);
+        NcGuiAscii(Serial,SerialCap,WSerial);
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
 STATIC VOID NetClonePrintDiskIdentity(IN EFI_HANDLE Handle, IN EFI_BLOCK_IO_PROTOCOL *Bio)
 {
   EFI_DISK_INFO_PROTOCOL *Di = NULL;
@@ -8862,6 +8954,30 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
      }
 
     Print(L"Choice (press 0-%u, Enter is not accepted): ", (UINT32)(CandidateCount - 1));
+    {
+      NC_GUI_FLOW_ITEM Items[10];
+      ZeroMem(Items,sizeof(Items));
+      for(Index=0u;Index<CandidateCount;Index++)
+      {
+        CHAR8 Model[52],Serial[25];
+        BOOLEAN IdentityOk=NcGuiDiskIdentify(Candidates[Index],Model,sizeof(Model),
+                                               Serial,sizeof(Serial));
+        UINT64 Capacity=(CandidateBios[Index]->Media->LastBlock+1ull) *
+                         CandidateBios[Index]->Media->BlockSize;
+        AsciiSPrint(Items[Index].Title,sizeof(Items[Index].Title),"%a",Model);
+        AsciiSPrint(Items[Index].Description,sizeof(Items[Index].Description),
+              "%lu MiB | Sector %u | MediaId %u | %a",
+              Capacity>>20,CandidateBios[Index]->Media->BlockSize,
+              CandidateBios[Index]->Media->MediaId,Serial);
+        AsciiSPrint(Items[Index].Meta,sizeof(Items[Index].Meta),"%a",
+              IdentityOk?"IDENTIFIED":"CHECK CONSOLE");
+      }
+      NcGuiPresentOperator(NcGuiScopeDisk,
+          Destructive?"CHOOSE DISK TO ERASE":"SELECT SOURCE DISK",
+          "PHYSICAL DISKS / NEVER AUTOPICK",
+          "MODEL, CAPACITY, SECTOR AND SERIAL SHOWN WHEN FIRMWARE REPORTS THEM",
+          Items,CandidateCount,0ull,0ull,Destructive);
+    }
     EFI_INPUT_KEY Key = NetCloneReadKey();
     UINTN Chosen;
     if (Key.UnicodeChar < L'0' || Key.UnicodeChar > (CHAR16)(L'0' + (CandidateCount - 1)))
@@ -8875,6 +8991,33 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
     {
       EFI_INPUT_KEY Confirm;
       Print(L"WARNING: Disk [%u] will be OVERWRITTEN. Press uppercase W to authorize (w also accepted, no Enter): ", (UINT32)Chosen);
+      {
+        NC_GUI_FLOW_ITEM Selected;
+        CHAR8 Model[52],Serial[25];
+        BOOLEAN Known;
+        UINT64 Capacity=(CandidateBios[Chosen]->Media->LastBlock+1ull) *
+                          CandidateBios[Chosen]->Media->BlockSize;
+        ZeroMem(&Selected,sizeof(Selected));
+        Known=NcGuiDiskIdentify(Candidates[Chosen],Model,sizeof(Model),
+                                Serial,sizeof(Serial));
+        AsciiSPrint(Selected.Title,sizeof(Selected.Title),"%a",Model);
+        AsciiSPrint(Selected.Description,sizeof(Selected.Description),
+             "%lu MiB / Sector %u / Serial %a",Capacity>>20,
+             CandidateBios[Chosen]->Media->BlockSize,Serial);
+        AsciiSPrint(Selected.Meta,sizeof(Selected.Meta),"DISK %u",(UINT32)Chosen);
+        if(!Known && gNcGui.Enabled)
+        {
+          /* Do not hide an unresolved hardware identity inside a GUI.
+           * The existing console prints full firmware device paths. */
+          NcServerGuiClose(&gNcGui);
+          Print(L"GUI DISK ID UNAVAILABLE: see raw physical path above before W\n");
+        }
+        else
+          NcGuiPresentOperator(NcGuiScopeAuthorize,"DESTRUCTIVE DISK ERASE",
+             "AUTHORIZE ONLY THE EXACT DISK IDENTIFIED BELOW",
+             "W = IRREVERSIBLE WRITE  /  ANY OTHER KEY = CANCEL",
+             &Selected,1u,0ull,0ull,TRUE);
+      }
       do {
         Confirm = NetCloneReadKey();
       } while (Confirm.UnicodeChar == L'\r' || Confirm.UnicodeChar == L'\n');
