@@ -13,6 +13,8 @@
 #define NC_GUI_STAGE_WRITING 1u
 #define NC_GUI_STAGE_STALE 2u
 #define NC_GUI_STAGE_FLUSHED 3u
+#define NC_GUI_IMAGE_MAX 16u
+#define NC_GUI_IMAGE_NAME 64u
 
 typedef struct {
   UINT32 Ipv4;            /* network-order bit presentation: a.b.c.d */
@@ -21,6 +23,13 @@ typedef struct {
   UINT8 Stage;            /* NC_GUI_STAGE_*; FLUSHED != verified */
   UINT64 CommittedBytes;
 } NC_GUI_STATION;
+typedef struct {
+  CHAR8 Name[NC_GUI_IMAGE_NAME];
+  UINT64 FirstPartBytes;
+  UINT64 ExpandedBytes;
+  BOOLEAN MetadataOk;
+  BOOLEAN Selected;
+} NC_GUI_IMAGE;
 typedef struct {
   UINT32 ServerIp;
   UINT32 Ready;
@@ -39,6 +48,16 @@ typedef struct {
   UINT64 NackCacheMiss;
   UINT64 RetxPackets;
   UINT64 DhcpOffers;
+  UINT64 DhcpRequests;
+  UINT64 ProxyRequests;
+  UINT64 TftpRequests;
+  UINT64 TftpDone;
+  UINT64 TftpErrors;
+  UINT64 NackCacheHits;
+  UINT64 MulticastPackets;
+  UINT32 ImageCount;
+  UINT32 CatalogTruncated;
+  NC_GUI_IMAGE Images[NC_GUI_IMAGE_MAX];
   BOOLEAN Preflight;
   BOOLEAN Sending;
   BOOLEAN VerifySource;

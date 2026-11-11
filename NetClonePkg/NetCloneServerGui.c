@@ -215,6 +215,88 @@ static VOID NcGraph(NC_SERVER_GUI *G, INT32 X, INT32 Y, INT32 W, INT32 H)
     LastX=Px;LastY=Py;
   }
 }
+
+/* Each tab renders only live server facts. No controls here can launch a
+ * destructive write or change the data source. */
+STATIC VOID NcGuiValue(NC_SERVER_GUI *G, INT32 X, INT32 Y,
+                       CONST CHAR8 *Name, UINT64 Value, UINT32 Accent)
+{
+  CHAR8 Buf[24];
+  NcText(G,X,Y,1,Name,NC_MUTED,36);
+  NcNumber(Buf,sizeof(Buf),Value);
+  NcText(G,X+248,Y,1,Buf,Accent,19);
+}
+STATIC VOID NcGuiCatalog(NC_SERVER_GUI *G, CONST NC_GUI_SNAPSHOT *S,
+                         INT32 X, INT32 Y, INT32 W, INT32 H)
+{
+  UINT32 Page=NcGuiClampPage(G->Page,S->ImageCount);
+  UINTN I;
+  CHAR8 Num[24];
+  NcRect(G,X,Y,W,H,NC_SURFACE);
+  NcOutline(G,X,Y,W,H,NC_BORDER);
+  NcText(G,X+12,Y+12,1,"IMAGE LIBRARY - READ ONLY",NC_TEXT,32);
+  NcText(G,X+12,Y+30,1,"METADATA ONLY: NO SHA256 VERIFICATION",NC_AMBER,45);
+  NcText(G,X+12,Y+48,1,"FILE",NC_MUTED,8);
+  NcText(G,X+W/2,Y+48,1,"FIRST MIB",NC_MUTED,15);
+  NcText(G,X+(W*3)/4,Y+48,1,"EXPANDED MIB",NC_MUTED,18);
+  if(S->ImageCount==0u) NcText(G,X+12,Y+79,1,"NO IMAGE FOUND IN ROOT",NC_AMBER,40);
+  for(I=0u;I<NC_GUI_MAX_VISIBLE;I++)
+  {
+    UINT32 Index=Page*NC_GUI_MAX_VISIBLE+(UINT32)I;
+    CONST NC_GUI_IMAGE *Entry;
+    INT32 Row=Y+67+(INT32)I*17;
+    if(Index>=S->ImageCount || Row+9>=Y+H) break;
+    Entry=&S->Images[Index];
+    if(Entry->Selected)
+      NcRect(G,X+8,Row-3,W-16,15,NC_SURFACE2);
+    NcText(G,X+13,Row,1,Entry->Name,Entry->Selected?NC_CYAN:NC_TEXT,
+           (UINTN)(W>250?(W/2-26)/6:20));
+    NcNumber(Num,sizeof(Num),Entry->FirstPartBytes>>20);
+    NcText(G,X+W/2,Row,1,Num,NC_MUTED,13);
+    if(Entry->MetadataOk)
+    {
+      NcNumber(Num,sizeof(Num),Entry->ExpandedBytes>>20);
+      NcText(G,X+(W*3)/4,Row,1,Num,NC_GREEN,14);
+    }
+    else
+      NcText(G,X+(W*3)/4,Row,1,"INVALID",NC_RED,10);
+  }
+  if(S->CatalogTruncated)
+    NcText(G,X+12,Y+H-16,1,"CATALOG LIMIT REACHED - SEE CLI",NC_AMBER,42);
+  else
+    NcText(G,X+12,Y+H-16,1,"COLUMNS ARE SIZES, NOT DISK UTILIZATION",NC_MUTED,46);
+}
+STATIC VOID NcGuiNetworkPanel(NC_SERVER_GUI *G, CONST NC_GUI_SNAPSHOT *S,
+                              INT32 X, INT32 Y, INT32 W, INT32 H)
+{
+  NcRect(G,X,Y,W,H,NC_SURFACE); NcOutline(G,X,Y,W,H,NC_BORDER);
+  NcText(G,X+16,Y+15,1,"PXE NETWORK / REAL COUNTERS",NC_TEXT,46);
+  NcGuiValue(G,X+20,Y+51,"DHCP RX",S->DhcpRequests,NC_CYAN);
+  NcGuiValue(G,X+20,Y+75,"DHCP OFFERS",S->DhcpOffers,NC_CYAN);
+  NcGuiValue(G,X+20,Y+99,"PROXY REQUESTS",S->ProxyRequests,NC_CYAN);
+  NcGuiValue(G,X+20,Y+123,"TFTP RRQ",S->TftpRequests,NC_CYAN);
+  NcGuiValue(G,X+W/2,Y+51,"TFTP COMPLETE",S->TftpDone,NC_GREEN);
+  NcGuiValue(G,X+W/2,Y+75,"TFTP ERRORS",S->TftpErrors,NC_AMBER);
+  NcGuiValue(G,X+W/2,Y+99,"NACK RX",S->NackRequests,NC_AMBER);
+  NcGuiValue(G,X+W/2,Y+123,"CACHE MISS",S->NackCacheMiss,NC_RED);
+  NcText(G,X+20,Y+H-25,1,"PXE SERVICES CONTINUE WHILE UI IS OPEN",NC_MUTED,58);
+}
+STATIC VOID NcGuiOperationsPanel(NC_SERVER_GUI *G, CONST NC_GUI_SNAPSHOT *S,
+                                 INT32 X, INT32 Y, INT32 W, INT32 H)
+{
+  NcRect(G,X,Y,W,H,NC_SURFACE); NcOutline(G,X,Y,W,H,NC_BORDER);
+  NcText(G,X+16,Y+15,1,"OPERATIONS / CONTROL POLICY",NC_TEXT,44);
+  NcText(G,X+16,Y+47,1,"SOURCE HASH POLICY",NC_MUTED,32);
+  NcText(G,X+248,Y+47,1,S->VerifySource?"VERIFY":"FAST",S->VerifySource?NC_GREEN:NC_AMBER,18);
+  NcText(G,X+16,Y+73,1,"MULTICAST SEND",NC_MUTED,32);
+  NcText(G,X+248,Y+73,1,S->Sending?"ACTIVE":S->Preflight?"HASHING":"IDLE",S->Sending?NC_GREEN:NC_AMBER,18);
+  NcGuiValue(G,X+16,Y+100,"REQUIRED READY",S->Required,NC_CYAN);
+  NcGuiValue(G,X+16,Y+123,"ACTIVE READY",S->Ready,S->Ready>=S->Required?NC_GREEN:NC_AMBER);
+  NcGuiValue(G,X+16,Y+146,"RETRANSMITTED",S->RetxPackets,NC_AMBER);
+  NcText(G,X+16,Y+H-40,1,"S = EXISTING READY-GATED SEND  /  N = COHORT",NC_TEXT,68);
+  NcText(G,X+16,Y+H-24,1,"FLUSHED != VERIFIED. NO ONE-CLICK CLONE.",NC_AMBER,60);
+}
+
 EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *S)
 {
   INT32 W,H,BX,BW,CardW,TableW,TX,TY,Rows,Row,ChartY;
@@ -233,8 +315,8 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
   NcText(G,22,62,1,"EFI / NETCLONE",NC_CYAN,20);
   NcRect(G,16,98,156,1,NC_BORDER);
   {
-    static const CHAR8 *Tabs[]={"OVERVIEW","FLEET","NETWORK","OPERATIONS"};
-    for(I=0;I<4;I++)
+    static const CHAR8 *Tabs[]={"OVERVIEW","FLEET","NETWORK","IMAGES","OPERATIONS"};
+    for(I=0;I<5;I++)
     {
       INT32 YY=123+(INT32)I*44;
       if (G->Tab==I) NcRect(G,12,YY-8,164,35,NC_SURFACE2);
@@ -318,9 +400,15 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
   G->HistoryIndex=(G->HistoryIndex+1u)%NC_GUI_GRAPH_SAMPLES;
   if(G->HistoryCount<NC_GUI_GRAPH_SAMPLES) G->HistoryCount++;
   NcGraph(G,BX+18,ChartY+28,BW-36,49);
+  if (G->Tab==2u)
+    NcGuiNetworkPanel(G,S,BX,TY,BW,ChartY-TY-10);
+  else if (G->Tab==3u)
+    NcGuiCatalog(G,S,BX,TY,BW,ChartY-TY-10);
+  else if (G->Tab==4u)
+    NcGuiOperationsPanel(G,S,BX,TY,BW,ChartY-TY-10);
   NcText(G,BX,H-38,1,"STATUS:",NC_CYAN,7);
   NcText(G,BX+61,H-38,1,S->EventText,NC_TEXT,(UINTN)((BW-70)/6));
-  NcText(G,BX,H-18,1,"TABS 1-4  [ ] PAGES  N COHORT  S SEND  G CONSOLE",NC_MUTED,(UINTN)(BW/6));
+  NcText(G,BX,H-18,1,"TABS 1-5  [ ] PAGES  N COHORT  S SEND  G CONSOLE",NC_MUTED,(UINTN)(BW/6));
   /* Cursor drawing is part of the backbuffer and never blocks receive IRQ. */
   if (G->Pointer!=NULL || G->Touch!=NULL)
   {
@@ -377,10 +465,10 @@ NC_GUI_ACTION NcServerGuiPollInput(IN OUT NC_SERVER_GUI *G, IN UINT32 Count)
   if(G->MouseX<180u)
   {
     if(G->MouseY>=G->Height-50u) return NcGuiExitToConsole;
-    if(G->MouseY>=114u && G->MouseY<300u)
+    if(G->MouseY>=114u && G->MouseY<345u)
     {
       G->Tab=(G->MouseY-114u)/44u;
-      if(G->Tab>3u) G->Tab=3u;
+      if(G->Tab>4u) G->Tab=4u;
       return NcGuiNavigationChanged;
     }
   }

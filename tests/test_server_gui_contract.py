@@ -18,6 +18,15 @@ class GuiContract(unittest.TestCase):
             self.assertNotIn(token,GUI)
         self.assertIn("EfiBltBufferToVideo",GUI)
         self.assertIn("NcGuiValidSurface",GUI)
+    def test_real_catalog_is_read_only_and_bounded(self):
+        self.assertIn("NcGuiScanImageCatalog(Root,&Stats,ImgPath)",APP)
+        self.assertIn("Root->Read(Root,&Length,Info)",APP)
+        self.assertIn("Root->SetPosition(Root,0ull)",APP)
+        self.assertIn("NC_GUI_IMAGE_MAX",APP)
+        self.assertIn("GuiImageTruncated",APP)
+        self.assertIn("NetCloneProbeLogicalImage(Root,Path,&Expanded)",APP)
+        self.assertIn("metadata only; no SHA",APP)
+        self.assertIn("NcGuiCatalog(",GUI)
     def test_existing_ready_safeguards_unchanged(self):
         self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
         self.assertIn("NetCloneFreezeCohort(",APP)

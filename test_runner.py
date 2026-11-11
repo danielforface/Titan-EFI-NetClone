@@ -999,6 +999,33 @@ def main() -> int:
                 if not image.startswith(b"P6") or b"\x57\xe0\xd9" not in image:
                     raise RuntimeError("GOP screenshot lacks TITAN cyan pixels or valid PPM header")
                 print(f"[qemu] GOP UI PASS: firmware display screenshot {screenshot.stat().st_size} bytes",flush=True)
+                # Inspect an actual non-default tab: the image library is
+                # generated from EFI_FILE_INFO of the selected source volume.
+                _send_keys(server_sock, "4")
+                time.sleep(0.7)
+                library_shot = LOGS_DIR / "server_gui_images.ppm"
+                if library_shot.exists():
+                    library_shot.unlink()
+                with socket.create_connection(("127.0.0.1", args.gui_monitor_port), timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {library_shot.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.9)
+                    try:
+                        reply = mon.recv(8192).decode("utf-8", errors="replace")
+                        if "Error" in reply or "error" in reply:
+                            raise RuntimeError(f"Image catalog screenshot failed: {reply[-250:]}")
+                    except socket.timeout:
+                        pass
+                if not library_shot.is_file() or library_shot.stat().st_size != screenshot.stat().st_size:
+                    raise RuntimeError("No valid image catalog screenshot from GOP")
+                images_frame = library_shot.read_bytes()
+                different = sum(a != b for a, b in zip(images_frame, image))
+                if different < 3000:
+                    raise RuntimeError("Image-library tab did not repaint firmware GOP framebuffer")
+                catalog = re.search(r"GUI_IMAGE_CATALOG count=(\d+)", server_log.read_text(encoding="utf-8",errors="ignore"))
+                if catalog is None or int(catalog.group(1)) < 1:
+                    raise RuntimeError("No real .img catalogue discovered from EFI filesystem")
+                print(f"[qemu] GOP IMAGE LIBRARY PASS: {catalog.group(1)} source images, {different} changed screenshot bytes", flush=True)
                 _send_keys(server_sock, "g")
                 _wait_tail(server_stats, "GUI_EXIT_CONSOLE", timeout_s=10)
 

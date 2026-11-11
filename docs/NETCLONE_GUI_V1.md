@@ -65,3 +65,24 @@ GUI drawing during transfer is invoked only from existing sampled sender
 windows, with frame-rate throttling. QEMU --gui-probe opens the real GOP
 framebuffer, checks a cyan screenshot pixel, returns to CLI, then exercises
 the READY refusal and two-receiver byte-exact clone as before.
+
+## Real read-only image library (v2)
+
+The server scans up to 1,024 entries in the *selected filesystem root* once
+**before starting DHCP/PXE/TFTP services**, recording at most 16 .img files.
+Every entry displays the real first-part file size, logical expanded image
+size from the existing RAW/multipart/sparse metadata probe, explicit
+metadata-invalid status and which file was selected by the operator.
+No SHA-256 pass is silently triggered. This bounded read-only catalogue
+never changes the source image, never selects a new destructive target, and
+never alters the current READY-gated multicast send path. Extended or
+truncated directories show a warning rather than inventing entries.
+
+Five visual tabs now include Overview, Fleet, Network, Images and Operations.
+The source counters are authoritative live firmware state, including DHCP,
+TFTP, NACK and disk-confirmed write progress. The QEMU GUI gate additionally
+switches to the Images tab, captures a second actual GOP screenshot, asserts
+that the frame changed, and requires at least one .img item discovered on the
+real EFI filesystem. It then returns to CLI and runs ordinary two-receiver
+byte-exact cloning and safety/quorum checks. This does not yet implement
+image selection or modification from the GUI.

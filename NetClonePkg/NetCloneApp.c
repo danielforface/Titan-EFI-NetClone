@@ -380,6 +380,11 @@ typedef struct
   UINT32 AuthorizedClientKeys[NETCLONE_MAX_CLIENTS];
   UINT32 AuthorizedCount;
   UINT32 TransferCohortSize;
+  /* Read-only discovered image metadata: built once before PXE sockets
+   * start; never used for disk authorization or stream selection. */
+  UINT32 GuiImageCount;
+  UINT32 GuiImageTruncated;
+  NC_GUI_IMAGE GuiImages[NC_GUI_IMAGE_MAX];
 } NETCLONE_SERVER_STATS;
 
 STATIC NETCLONE_SERVER_STATS *gServerStats = NULL;
@@ -652,6 +657,16 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
   V.NackCacheMiss=S->NackCacheMiss;
   V.RetxPackets=S->NackRetxTx;
   V.DhcpOffers=S->DhcpOfferTx;
+  V.DhcpRequests=S->DhcpRx;
+  V.ProxyRequests=S->ProxyRx;
+  V.TftpRequests=S->TftpRrqRx;
+  V.TftpDone=S->TftpDone;
+  V.TftpErrors=S->TftpErrors;
+  V.NackCacheHits=S->NackCacheHit;
+  V.MulticastPackets=S->McastPacketsSent;
+  V.ImageCount=S->GuiImageCount;
+  V.CatalogTruncated=S->GuiImageTruncated;
+  CopyMem(V.Images,S->GuiImages,sizeof(V.Images));
   V.Preflight=S->PreflightActive;
   V.Sending=S->McastSending;
   V.VerifySource=(BOOLEAN)NcVerifyEnabled(gNcVerification);
@@ -6997,6 +7012,9 @@ STATIC VOID NetCloneTftpHandleAck(
   }
 }
 
+STATIC VOID NcGuiScanImageCatalog(IN EFI_FILE_PROTOCOL *Root,
+                                  IN OUT NETCLONE_SERVER_STATS *S,
+                                  IN CONST CHAR16 *Active);
 STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *ImgPath)
 {
   EFI_STATUS Status;
@@ -7114,6 +7132,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
       return Status;
     }
     Stats.FleetImageBytes = Expanded;
+    NcGuiScanImageCatalog(Root,&Stats,ImgPath);
     Print(L"IMAGE_DISCOVERED_EXPANDED_BYTES=%lu (%lu MiB), SHA check on S\n",
           Expanded, Expanded >> 20);
   }
@@ -7344,7 +7363,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     if(gNcGui.Enabled)
     {
       NC_GUI_ACTION Action=NcServerGuiPollInput(
-          &gNcGui,(UINT32)(Stats.AuthorizedCount!=0u ?
+          &gNcGui,(gNcGui.Tab==3u) ? Stats.GuiImageCount :
+             (UINT32)(Stats.AuthorizedCount!=0u ?
                Stats.AuthorizedCount:Stats.DashReadyActive));
       if(Action==NcGuiExitToConsole)
       {
@@ -7387,7 +7407,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
       }
       if(gNcGui.Enabled)
       {
-        if(K.UnicodeChar>=L'1' && K.UnicodeChar<=L'4')
+        if(K.UnicodeChar>=L'1' && K.UnicodeChar<=L'5')
         {
           gNcGui.Tab=(UINT32)(K.UnicodeChar-L'1');
           Stats.ProgressRevision++;
@@ -7396,7 +7416,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
         }
         if(K.UnicodeChar==L'[' || K.UnicodeChar==L']')
         {
-          UINT32 Count=(UINT32)(Stats.AuthorizedCount ?
+          UINT32 Count=(gNcGui.Tab==3u) ? Stats.GuiImageCount :
+             (UINT32)(Stats.AuthorizedCount ?
               Stats.AuthorizedCount:Stats.DashReadyActive);
           if(K.UnicodeChar==L'[' && gNcGui.Page>0u)
             gNcGui.Page--;
@@ -8391,6 +8412,75 @@ STATIC BOOLEAN NetCloneEndsWithInsensitive(IN CONST CHAR16 *Str, IN CONST CHAR16
   return TRUE;
 }
 
+
+
+/* Bounded, read-only scan of image files from the already-selected source
+ * volume. Runs before opening PXE services; never scans in the hot RX loop.
+ * An OK probe confirms basic image metadata, NOT byte integrity. */
+STATIC VOID NcGuiScanImageCatalog(IN EFI_FILE_PROTOCOL *Root,
+                                  IN OUT NETCLONE_SERVER_STATS *S,
+                                  IN CONST CHAR16 *Active)
+{
+  EFI_FILE_INFO *Info;
+  UINTN BufferSize=4096u, Iterations=0u;
+  EFI_STATUS Status;
+  if (Root==NULL || S==NULL) return;
+  S->GuiImageCount=0u;
+  S->GuiImageTruncated=0u;
+  ZeroMem(S->GuiImages,sizeof(S->GuiImages));
+  Status=Root->SetPosition(Root,0ull);
+  if (EFI_ERROR(Status)) return;
+  Info=AllocateZeroPool(BufferSize);
+  if(Info==NULL) return;
+  for(Iterations=0u;Iterations<1024u;Iterations++)
+  {
+    UINTN Length=BufferSize,NameCap,NameLen=0u;
+    CHAR16 Path[NC_GUI_IMAGE_NAME+2u];
+    NC_GUI_IMAGE *E;
+    UINT64 Expanded=0ull;
+    Status=Root->Read(Root,&Length,Info);
+    if(Status==EFI_BUFFER_TOO_SMALL)
+    {
+      /* Skip oversized directory entries safely; never parse a partial
+       * variable-length EFI_FILE_INFO allocation. */
+      S->GuiImageTruncated=1u;
+      break;
+    }
+    if(EFI_ERROR(Status) || Length==0u) break;
+    if(Length<OFFSET_OF(EFI_FILE_INFO,FileName)+sizeof(CHAR16) ||
+       (Info->Attribute&EFI_FILE_DIRECTORY)!=0u) continue;
+    NameCap=(Length-OFFSET_OF(EFI_FILE_INFO,FileName))/sizeof(CHAR16);
+    for(NameLen=0u;NameLen<NameCap && Info->FileName[NameLen]!=0;NameLen++) {}
+    if(NameLen==0u || NameLen>=NameCap || NameLen>=NC_GUI_IMAGE_NAME)
+    {
+      S->GuiImageTruncated=1u;
+      continue;
+    }
+    if(!NetCloneEndsWithInsensitive(Info->FileName,L".img")) continue;
+    if(S->GuiImageCount>=NC_GUI_IMAGE_MAX)
+    {
+      S->GuiImageTruncated=1u;
+      break;
+    }
+    E=&S->GuiImages[S->GuiImageCount++];
+    NcGuiAscii(E->Name,sizeof(E->Name),Info->FileName);
+    E->FirstPartBytes=Info->FileSize;
+    ZeroMem(Path,sizeof(Path));
+    Path[0]=L'\\';
+    CopyMem(Path+1,Info->FileName,(NameLen+1u)*sizeof(CHAR16));
+    Status=NetCloneProbeLogicalImage(Root,Path,&Expanded);
+    if(!EFI_ERROR(Status))
+    {
+      E->MetadataOk=TRUE;
+      E->ExpandedBytes=Expanded;
+    }
+    E->Selected=(BOOLEAN)(Active!=NULL && StrCmp(Path,Active)==0);
+  }
+  if(Iterations>=1024u) S->GuiImageTruncated=1u;
+  FreePool(Info);
+  Print(L"GUI_IMAGE_CATALOG count=%u truncated=%u (metadata only; no SHA)\\n",
+        S->GuiImageCount,S->GuiImageTruncated);
+}
 
 /* Disk identity is obtained from firmware only. Raw disks cannot in general
  * expose "used bytes" (encrypted/unsupported file systems are opaque). */
