@@ -15,7 +15,7 @@ RUN = SRC[SRC.index("STATIC EFI_STATUS NetCloneRun("):]
 class StreamEpochRegression(unittest.TestCase):
     def test_late_calibration_is_consumed_before_reorder_mutations(self):
         begin = RUN.index("// --- Calibration Mode ---")
-        end = RUN.index("// Transition calibration -> real stream at most once", begin)
+        end = RUN.index("if (NcStreamMayEnterRealFromCalibration(CalibrationSeen, RealStreamStarted))", begin)
         stage = RUN[begin:end]
         self.assertIn("if (!NcStreamAcceptCalibration(RealStreamStarted))", stage)
         self.assertIn("STALE_CALIBRATION_IGNORED", stage)
@@ -25,7 +25,7 @@ class StreamEpochRegression(unittest.TestCase):
                         stage.index("CalibTotal++"))
 
     def test_duplicate_seq_zero_cannot_reset_written_bytes(self):
-        begin = RUN.index("// Transition calibration -> real stream at most once")
+        begin = RUN.index("if (NcStreamMayEnterRealFromCalibration(CalibrationSeen, RealStreamStarted))")
         end = RUN.index("// --- Reorder window (real stream) ---", begin)
         stage = RUN[begin:end]
         self.assertIn("NcStreamMayEnterRealFromCalibration(CalibrationSeen, RealStreamStarted)", stage)
