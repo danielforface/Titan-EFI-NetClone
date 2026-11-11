@@ -49,6 +49,14 @@ class GuiContract(unittest.TestCase):
         self.assertIn("NcGuiScopeServerCount",GUI)
         self.assertIn("ESC CANCELS WITHOUT CHANGING COHORT",GUI)
         self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
+    def test_firmware_fleet_and_client_graphics_have_real_disk_progress(self):
+        self.assertIn('NcGuiClientProgress("CAPTURE DISK IMAGE"',APP)
+        self.assertIn('NcGuiClientProgress("LOCAL RAW RESTORE"',APP)
+        self.assertIn('NcGuiClientProgress("LOCAL SPARSE RESTORE"',APP)
+        self.assertIn('NcGuiClientProgress("PXE DISK RESTORE"',APP)
+        self.assertIn('NcGuiScopeClientCopy',GUI)
+        self.assertIn('S->EditingCount?NcGuiScopeServerCount',GUI)
+        self.assertIn('GUI DISK ID UNAVAILABLE',APP)
     def test_existing_ready_safeguards_unchanged(self):
         self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
         self.assertIn("NetCloneFreezeCohort(",APP)

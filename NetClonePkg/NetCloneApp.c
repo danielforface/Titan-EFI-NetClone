@@ -673,15 +673,16 @@ STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
   }
 }
 STATIC VOID NcGuiClientProgress(CONST CHAR8 *Step,UINT64 Committed,
-                               UINT64 Total,BOOLEAN Warning)
+                               UINT64 Total,BOOLEAN Network,BOOLEAN Warning)
 {
   UINT64 Now=NetCloneGetTimeUs();
   if(!gNcGuiClientRole || !gNcGui.Enabled) return;
   if(Now-gNcGuiClientLastDrawUs < 1000000ull && Committed!=Total) return;
   gNcGuiClientLastDrawUs=Now;
-  NcGuiPresentOperator(NcGuiScopeClientReceive,
-                       Step,"DISK WRITES / VERIFIED COMPLETION",
-                       "NETWORK BYTES ARE NOT DISK-COMMITTED BYTES",
+  NcGuiPresentOperator(Network?NcGuiScopeClientReceive:NcGuiScopeClientCopy,
+                       Step,Network?"PXE NETWORK / DISK WRITE PIPELINE":
+                                    "OFFLINE IMAGE / LOCAL DISK I/O",
+                       "WRITE PROGRESS IS NOT FINAL FLUSH OR SHA VERIFICATION",
                        NULL,0u,Committed,Total,Warning);
 }
 
@@ -9782,6 +9783,7 @@ STATIC EFI_STATUS NetCloneCreateImageToFile(
 
     DoneBytes += BytesThis;
     Lba += BlocksThis;
+    NcGuiClientProgress("CAPTURE DISK IMAGE",DoneBytes,TotalBytes,FALSE,FALSE);
 
     if (DoneBytes >= ReportAt)
     {
@@ -10214,6 +10216,7 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
         break;
       }
       DoneBytes += ReadSize;
+      NcGuiClientProgress("LOCAL RAW RESTORE",DoneBytes,FileSize,FALSE,FALSE);
       if (DoneBytes >= ReportAt)
       {
         Print(L"Progress: %lu MiB\n", DoneBytes / (1024ull * 1024ull));
@@ -10328,6 +10331,7 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
 
       RestoredBytes += Rec.Length;
       DoneBytes = RestoredBytes;
+      NcGuiClientProgress("LOCAL SPARSE RESTORE",DoneBytes,DiskBytes,FALSE,FALSE);
       if (DoneBytes >= ReportAt)
       {
         Print(L"Progress: %lu MiB / %lu MiB\n", DoneBytes / (1024ull * 1024ull), DiskBytes / (1024ull * 1024ull));
@@ -13459,7 +13463,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
             Print(L"\rWritten %lu MiB (scheduled=%lu MiB)   ",
                   BytesWritten >> 20, BytesScheduled >> 20);
             NcGuiClientProgress("PXE DISK RESTORE",BytesWritten,
-                                ExpectedImageBytes,FALSE);
+                                ExpectedImageBytes,TRUE,FALSE);
           }
         }
 
@@ -13991,7 +13995,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
 
     Print(L"Listening on multicast %d.%d.%d.%d:%u\n", mMulticastIp.Addr[0], mMulticastIp.Addr[1], mMulticastIp.Addr[2], mMulticastIp.Addr[3], (UINT32)NETCLONE_UDP_PORT);
     gNcGuiClientLastDrawUs=0ull;
-    NcGuiClientProgress("RECEIVING NETWORK IMAGE",0ull,0ull,FALSE);
+    NcGuiClientProgress("RECEIVING NETWORK IMAGE",0ull,0ull,TRUE,FALSE);
     Status = NetCloneRun(DiskHandle, BlockIo, Udp4);
     if (EFI_ERROR(Status))
     {

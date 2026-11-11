@@ -24,6 +24,7 @@ typedef enum {
   NcGuiScopeDisk,
   NcGuiScopeAuthorize,
   NcGuiScopeClientReceive,
+  NcGuiScopeClientCopy,
   NcGuiScopeClientResult,
   NcGuiScopeServerIdle,
   NcGuiScopeServerCount,
@@ -83,6 +84,9 @@ static inline UINTN NcGuiContextCommands(
       break;
     case NcGuiScopeClientReceive:
       NcGuiAppend(Out,&N,"--","RECEIVING - WAIT",FALSE);
+      break;
+    case NcGuiScopeClientCopy:
+      NcGuiAppend(Out,&N,"--","COPY / WAIT",FALSE);
       break;
     case NcGuiScopeClientResult:
       NcGuiAppend(Out,&N,"ANY","CONTINUE",TRUE);

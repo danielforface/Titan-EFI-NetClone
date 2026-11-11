@@ -126,3 +126,18 @@ not yet claim typographic parity with a desktop TrueType engine: a future
 UTF-8/HII font adapter with tested glyph metrics and optional RTL layout is
 required for non-ASCII labels. Layout is bounded at 800x600..1920x1080,
 with a permanent bottom action key strip and a status/step hierarchy.
+
+## Additional GOP two-role acceptance gate
+
+CI --gui-probe now captures client GOP at role selection and again at
+physical disk erase confirmation. Both frames must show the client's violet
+accent, and the hardware W authorization remains a distinct input after the
+second screenshot. Server tests still capture the cyan operations cockpit
+and its IMAGE library view; then the same QEMU run exercises READY gating,
+full byte-accurate two-disk restore and checksum comparison. A failed image
+render or hidden client erase prompt fails the QEMU gate.
+
+Offline capture and RAW/SPARSE restore expose 1Hz-throttled progress from
+completed image or BlockIo writes. This progress does NOT imply a complete
+FlushBlocks nor SHA256 verification. The fixed keyboard action bar shows no
+input shortcuts during blocked transfer loops.

@@ -310,7 +310,7 @@ STATIC VOID NcGuiCommandBar(NC_SERVER_GUI *G, NC_GUI_SCOPE Scope,
   UINTN Count = NcGuiContextCommands(Scope,Choices,Ready,Required,Actions);
   UINTN I;
   INT32 W=(INT32)G->Width,H=(INT32)G->Height;
-  INT32 PerRow=5,Slot,Cols,BaseX,Row,Y,CardWidth,KeyW;
+  INT32 Slot,Cols,BaseX,Row,Y,CardWidth,KeyW;
   NcRect(G,0,H-108,W,108,NC_SURFACE);
   NcRect(G,0,H-108,W,2,Accent);
   NcText(G,24,H-99,1,"ACTIVE KEYS IN THIS STEP",NC_MUTED,34);
@@ -391,7 +391,10 @@ EFI_STATUS NcGuiRenderOperator(NC_SERVER_GUI *G,
     INT32 PBarY=H-168;
     Progress=NcGuiPercent(S->CommittedBytes,S->TotalBytes);
     NcRect(G,X+25,PBarY-28,PanelW-50,58,NC_SURFACE2);
-    NcText(G,X+38,PBarY-17,1,"DISK-COMMITTED PROGRESS",NC_MUTED,34);
+    NcText(G,X+38,PBarY-17,1,
+           S->Scope==NcGuiScopeClientCopy?"COPY BYTES PROCESSED / FLUSH PENDING":
+                                            "DISK WRITES RETURNED",
+           NC_MUTED,42);
     NcGuiThinBar(G,X+38,PBarY+2,PanelW-150,Progress,Accent);
     NcNumber(Num,sizeof(Num),Progress);
     NcText(G,X+PanelW-92,PBarY,2,Num,NC_TEXT,6);

@@ -34,6 +34,8 @@ int main(void)
   assert(N==2 && !enabled(C,N,"--"));
   N=NcGuiContextCommands(NcGuiScopeClientReceive,0,0,0,C);
   assert(N==1 && !enabled(C,N,"--"));
+  N=NcGuiContextCommands(NcGuiScopeClientCopy,0,0,0,C);
+  assert(N==1 && !enabled(C,N,"--"));
   N=NcGuiContextCommands(NcGuiScopeServerCount,0,0,0,C);
   assert(enabled(C,N,"ENTER") && enabled(C,N,"ESC"));
   puts("TITAN context keybar: role/state/READY gates 11/11 PASS");
