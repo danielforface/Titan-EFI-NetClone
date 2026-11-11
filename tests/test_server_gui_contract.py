@@ -1,0 +1,28 @@
+"""Guard isolation and fallback properties of the UEFI GOP cockpit."""
+from pathlib import Path
+import unittest
+ROOT=Path(__file__).resolve().parents[1]
+APP=(ROOT/"NetClonePkg"/"NetCloneApp.c").read_text(encoding="utf-8")
+GUI=(ROOT/"NetClonePkg"/"NetCloneServerGui.c").read_text(encoding="utf-8")
+INF=(ROOT/"NetClonePkg"/"NetCloneApp.inf").read_text(encoding="utf-8")
+class GuiContract(unittest.TestCase):
+    def test_gui_is_opt_in_and_fallback_preserved(self):
+        self.assertIn("K.UnicodeChar==L'g'",APP)
+        self.assertIn("NcServerGuiOpen(&gNcGui)",APP)
+        self.assertIn("GOP_RENDER_FAILED",APP)
+        self.assertIn("NcServerGuiClose(&gNcGui)",APP)
+        self.assertIn("NetCloneServerDashboardRender(",APP)
+        self.assertIn("NC_GUI_ACTION Action=NcServerGuiPollInput(",APP)
+    def test_gui_has_no_disk_or_network_authority(self):
+        for token in ("WriteBlocks(", "WriteBlocksEx(", "ResetSystem(", "Udp4->Transmit(", "NetCloneSendImageFileMulticast("):
+            self.assertNotIn(token,GUI)
+        self.assertIn("EfiBltBufferToVideo",GUI)
+        self.assertIn("NcGuiValidSurface",GUI)
+    def test_existing_ready_safeguards_unchanged(self):
+        self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
+        self.assertIn("NetCloneFreezeCohort(",APP)
+        self.assertIn("GOP_GUI_ACTIVE",APP)
+        self.assertIn("NetCloneServerGui.c",INF)
+        self.assertIn("gEfiSimplePointerProtocolGuid",INF)
+        self.assertIn("gEfiAbsolutePointerProtocolGuid",INF)
+if __name__=="__main__": unittest.main()

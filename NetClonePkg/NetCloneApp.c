@@ -21,6 +21,7 @@
 #include <Protocol/BlockIo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/GraphicsOutput.h>
+#include "NetCloneServerGui.h"
 #include <Protocol/Ip4Config2.h>
 #include <Protocol/Dhcp4.h>
 #include <Protocol/PxeBaseCode.h>
@@ -381,6 +382,7 @@ typedef struct
 } NETCLONE_SERVER_STATS;
 
 STATIC NETCLONE_SERVER_STATS *gServerStats = NULL;
+STATIC NC_SERVER_GUI gNcGui;
 STATIC volatile UINT32 gServerTickMs = 0;
 
 STATIC VOID NetCloneServerStatsTouchClient(
@@ -605,11 +607,94 @@ STATIC VOID NetCloneServerDashboardRender(
     Print(L"FLUSHED* means disk flush; NOT SHA-verified by read-back.\n");
   }
 
-  Print(L"Keys: N=cohort  R=ready  S=send  C=calibrate  D=logs  Q=quit\n");
+  Print(L"Keys: G=graphics  N=cohort  R=ready  S=send  C=calibrate  D=logs  Q=quit\n");
 }
 
 // Used for server-side dashboard timing.
 STATIC UINT64 NetCloneGetTimeUs(VOID);
+
+STATIC VOID NcGuiAscii(CHAR8 *Dst, UINTN Cap, CONST CHAR16 *Src)
+{
+  UINTN I;
+  if (Dst == NULL || Cap == 0u) return;
+  Dst[0]=0; if(Src==NULL) return;
+  for(I=0;I+1u<Cap && Src[I]!=0;I++)
+    Dst[I]=(CHAR8)(Src[I]>=32u && Src[I]<=126u ? Src[I] : '?');
+  Dst[I]=0;
+}
+STATIC UINT32 NcGuiIp(EFI_IPv4_ADDRESS Ip)
+{
+  return ((UINT32)Ip.Addr[0]<<24)|((UINT32)Ip.Addr[1]<<16)|
+         ((UINT32)Ip.Addr[2]<<8)|(UINT32)Ip.Addr[3];
+}
+/* UI consumes a transient snapshot; it never owns disk or network buffers. */
+STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
+{
+  NC_GUI_SNAPSHOT V;
+  UINTN I,J,Count=0u;
+  UINT32 Tick=(UINT32)(NetCloneGetTimeUs()/1000ull);
+  if(S==NULL || !gNcGui.Enabled) return EFI_NOT_READY;
+  ZeroMem(&V,sizeof(V));
+  V.ServerIp=NcGuiIp(S->DashServerIp);
+  V.Ready=(UINT32)S->DashReadyActive;
+  V.Required=(UINT32)S->DashReadyRequired;
+  V.TftpActive=(UINT32)S->DashActiveTftp;
+  V.FlowKbps=S->FlowKbps;
+  V.PeakBufferPct=S->Governor.PeakBufferPct;
+  V.StaleClients=S->Governor.StaleClients;
+  V.GovReporting=S->Governor.ReportingClients;
+  V.GovExpected=S->Governor.ExpectedClients;
+  V.ImageBytes=S->FleetImageBytes;
+  V.WireBytes=S->McastBytesSent;
+  V.ZeroSavedBytes=S->McastZeroBytesElided;
+  V.NackRequests=S->NackRx;
+  V.NackCacheMiss=S->NackCacheMiss;
+  V.RetxPackets=S->NackRetxTx;
+  V.DhcpOffers=S->DhcpOfferTx;
+  V.Preflight=S->PreflightActive;
+  V.Sending=S->McastSending;
+  V.VerifySource=(BOOLEAN)NcVerifyEnabled(gNcVerification);
+  NcGuiAscii(V.ImageName,sizeof(V.ImageName),S->DashImgPath);
+  NcGuiAscii(V.EventText,sizeof(V.EventText),S->UiEvent);
+  if(S->AuthorizedCount!=0u)
+  {
+    for(I=0u;I<S->AuthorizedCount && Count<NC_GUI_MAX_STATIONS;I++)
+      V.Fleet[Count++].Ipv4=S->AuthorizedClientKeys[I];
+  }
+  else
+  {
+    for(I=0u;I<NETCLONE_MAX_CLIENTS && Count<NC_GUI_MAX_STATIONS;I++)
+    {
+      CONST NETCLONE_SERVER_CLIENT *C=&S->Clients[I];
+      if(C->Active && C->ReadySeen &&
+         (UINT32)(Tick-C->ReadyLastSeenMs)<=NETCLONE_READY_TTL_MS)
+        V.Fleet[Count++].Ipv4=NcGuiIp(C->Ip);
+    }
+  }
+  V.FleetCount=(UINT32)Count;
+  for(I=0u;I<Count;I++)
+  {
+    NC_GUI_STATION *D=&V.Fleet[I];
+    for(J=0u;J<NC_GOV_MAX_PEERS;J++)
+    {
+      CONST NC_GOV_PEER *P=&S->Governor.Peers[J];
+      if(P->InUse && P->Key==D->Ipv4 && P->HasWriteProgress)
+      {
+        D->CommittedBytes=P->CommittedBytes;
+        D->WriteKiBps=P->WriteRateKiBps;
+        D->Percent=NcGuiPercent(P->CommittedBytes,V.ImageBytes);
+        D->Stage=(UINT8)(NcProgressIsFlushed(
+          P->CommittedBytes,V.ImageBytes,P->ProgressFlags) ?
+          NC_GUI_STAGE_FLUSHED :
+          ((UINT32)(Tick-P->LastWriteMs)>5000u ?
+           NC_GUI_STAGE_STALE:NC_GUI_STAGE_WRITING));
+        break;
+      }
+    }
+  }
+  return NcServerGuiRender(&gNcGui,&V);
+}
+
 
 STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Stats)
 {
@@ -630,16 +715,20 @@ STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Sta
   {
     Stats->LastRenderTickMs = NowMs;
     Stats->LastProgressDrawRevision = Stats->ProgressRevision;
-    NetCloneServerDashboardRender(
-        Stats,
-        Stats->DashLeaseUsed,
-        Stats->DashActiveTftp,
-        Stats->DashServerIp,
-        Stats->DashMask,
-        Stats->DashPoolStart,
-        Stats->DashPoolEnd,
-        Stats->DashImgPath,
-        NowMs);
+    if(gNcGui.Enabled)
+    {
+      EFI_STATUS P=NcGuiRenderServer(Stats);
+      if(EFI_ERROR(P))
+      {
+        NcServerGuiClose(&gNcGui);
+        Stats->DashLastClearTickMs=0u;
+        Print(L"GOP_RENDER_FAILED=%r; CLI fallback\n",P);
+      }
+    }
+    else
+      NetCloneServerDashboardRender(Stats,Stats->DashLeaseUsed,
+          Stats->DashActiveTftp,Stats->DashServerIp,Stats->DashMask,
+          Stats->DashPoolStart,Stats->DashPoolEnd,Stats->DashImgPath,NowMs);
   }
 }
 
@@ -7246,10 +7335,50 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
       }
     }
 
+    if(gNcGui.Enabled)
+    {
+      NC_GUI_ACTION Action=NcServerGuiPollInput(
+          &gNcGui,(UINT32)(Stats.AuthorizedCount!=0u ?
+               Stats.AuthorizedCount:Stats.DashReadyActive));
+      if(Action==NcGuiExitToConsole)
+      {
+        NcServerGuiClose(&gNcGui);
+        Stats.LastRenderTickMs=0u;
+        Stats.DashLastClearTickMs=0u;
+        Print(L"GUI_EXIT_CONSOLE\n");
+      }
+      else if(Action==NcGuiNavigationChanged)
+        Stats.ProgressRevision++;
+    }
     HasKey = NetCloneTryReadKey(&K);
 
     if (HasKey)
     {
+      if(K.UnicodeChar==L'g' || K.UnicodeChar==L'G')
+      {
+        if(gNcGui.Enabled)
+        {
+          NcServerGuiClose(&gNcGui);
+          Stats.LastRenderTickMs=0u;
+          Stats.DashLastClearTickMs=0u;
+          Print(L"GUI_EXIT_CONSOLE\n");
+        }
+        else
+        {
+          EFI_STATUS ViewStatus=NcServerGuiOpen(&gNcGui);
+          if(EFI_ERROR(ViewStatus))
+            Print(L"GOP_GUI_UNAVAILABLE=%r; CLI remains active\n",ViewStatus);
+          else
+          {
+            Stats.DashboardEnabled=TRUE;
+            Stats.LastRenderTickMs=0u;
+            Stats.ProgressRevision++;
+            Print(L"GOP_GUI_ACTIVE: pointer optional, G returns to console\n");
+            NetCloneServerMaybeRenderDashboard(&Stats);
+          }
+        }
+        continue;
+      }
       if (SelectingReadyCount)
       {
         if (K.UnicodeChar >= L'0' && K.UnicodeChar <= L'9')
@@ -8126,7 +8255,19 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
             ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
         gServerStats->DashReadyRequired = RequiredReadyClients;
 
-        NetCloneServerDashboardRender(gServerStats, LeaseUsed, ActiveTftp, ServerIp, Mask, PoolStart, PoolEnd, ImgPath, RenderMs);
+        if(gNcGui.Enabled)
+        {
+          EFI_STATUS Paint=NcGuiRenderServer(gServerStats);
+          if(EFI_ERROR(Paint))
+          {
+            NcServerGuiClose(&gNcGui);
+            gServerStats->DashLastClearTickMs=0u;
+            Print(L"GOP_RENDER_FAILED=%r; console fallback\n",Paint);
+          }
+        }
+        else
+          NetCloneServerDashboardRender(gServerStats, LeaseUsed, ActiveTftp,
+                            ServerIp, Mask, PoolStart, PoolEnd, ImgPath, RenderMs);
       }
     }
 
@@ -8134,6 +8275,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     TickMs++;
   }
 
+  if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
   // Cleanup: release the persistent READY/9002 service binding child.
   if (ReadyListen.RxEvent != NULL)
     gBS->CloseEvent(ReadyListen.RxEvent);

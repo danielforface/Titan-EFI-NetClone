@@ -1,0 +1,391 @@
+/** @file
+  Titan NetClone GOP cockpit: bounded CPU renderer. No GOP callback or event
+  owns frame memory. Network/Disk I/O is entirely controlled by NetCloneApp.
+  Draw only from the server main loop (TPL_APPLICATION), never receive IRQ/TPL.
+**/
+#include "NetCloneServerGui.h"
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/BaseMemoryLib.h>
+
+typedef struct { CHAR8 C; UINT8 Rows[7]; } NC_GUI_GLYPH;
+static const NC_GUI_GLYPH mFont[] = {
+{'A',{14,17,17,31,17,17,17}}, {'B',{30,17,17,30,17,17,30}},
+{'C',{15,16,16,16,16,16,15}}, {'D',{30,17,17,17,17,17,30}},
+{'E',{31,16,16,30,16,16,31}}, {'F',{31,16,16,30,16,16,16}},
+{'G',{15,16,16,19,17,17,15}}, {'H',{17,17,17,31,17,17,17}},
+{'I',{31,4,4,4,4,4,31}}, {'J',{7,2,2,2,18,18,12}},
+{'K',{17,18,20,24,20,18,17}}, {'L',{16,16,16,16,16,16,31}},
+{'M',{17,27,21,21,17,17,17}}, {'N',{17,25,21,19,17,17,17}},
+{'O',{14,17,17,17,17,17,14}}, {'P',{30,17,17,30,16,16,16}},
+{'Q',{14,17,17,17,21,18,13}}, {'R',{30,17,17,30,20,18,17}},
+{'S',{15,16,16,14,1,1,30}}, {'T',{31,4,4,4,4,4,4}},
+{'U',{17,17,17,17,17,17,14}}, {'V',{17,17,17,17,17,10,4}},
+{'W',{17,17,17,21,21,21,10}}, {'X',{17,17,10,4,10,17,17}},
+{'Y',{17,17,10,4,4,4,4}}, {'Z',{31,1,2,4,8,16,31}},
+{'0',{14,17,19,21,25,17,14}}, {'1',{4,12,4,4,4,4,14}},
+{'2',{14,17,1,2,4,8,31}}, {'3',{30,1,1,14,1,1,30}},
+{'4',{2,6,10,18,31,2,2}}, {'5',{31,16,30,1,1,17,14}},
+{'6',{7,8,16,30,17,17,14}}, {'7',{31,1,2,4,8,8,8}},
+{'8',{14,17,17,14,17,17,14}}, {'9',{14,17,17,15,1,2,28}},
+{' ',{0,0,0,0,0,0,0}}, {'-',{0,0,0,31,0,0,0}},
+{'.',{0,0,0,0,0,12,12}}, {':',{0,12,12,0,12,12,0}},
+{'/',{1,2,2,4,8,8,16}}, {'%',{17,18,2,4,8,9,17}},
+{'=',{0,0,31,0,31,0,0}}, {'+', {0,4,4,31,4,4,0}},
+{'_',{0,0,0,0,0,0,31}}, {'[',{14,8,8,8,8,8,14}},
+{']',{14,2,2,2,2,2,14}}, {'#',{10,31,10,10,31,10,0}},
+{'?',{14,17,1,2,4,0,4}}, {'(',{2,4,8,8,8,4,2}},
+{')',{8,4,2,2,2,4,8}}, {'\\',{16,8,8,4,2,2,1}},
+{'*',{0,10,4,31,4,10,0}}, {',',{0,0,0,0,12,12,8}}
+};
+#define NC_COLOR(R,G,B) (((UINT32)(R)<<16)|((UINT32)(G)<<8)|(UINT32)(B))
+#define NC_BG NC_COLOR(6,12,23)
+#define NC_SURFACE NC_COLOR(15,25,42)
+#define NC_SURFACE2 NC_COLOR(21,34,56)
+#define NC_BORDER NC_COLOR(38,58,83)
+#define NC_MUTED NC_COLOR(139,160,181)
+#define NC_TEXT NC_COLOR(233,246,251)
+#define NC_CYAN NC_COLOR(87,224,217)
+#define NC_GREEN NC_COLOR(82,223,153)
+#define NC_AMBER NC_COLOR(250,187,92)
+#define NC_RED NC_COLOR(250,113,123)
+
+static VOID NcPut(NC_SERVER_GUI *G, INT32 X, INT32 Y, UINT32 C)
+{
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL *P;
+  if (X < 0 || Y < 0 || (UINT32)X >= G->Width || (UINT32)Y >= G->Height) return;
+  P = &G->Pixels[(UINTN)Y * (UINTN)G->Width + (UINTN)X];
+  P->Red = (UINT8)(C >> 16);
+  P->Green = (UINT8)(C >> 8);
+  P->Blue = (UINT8)C;
+  P->Reserved = 0;
+}
+static VOID NcRect(NC_SERVER_GUI *G, INT32 X, INT32 Y,
+                   INT32 W, INT32 H, UINT32 C)
+{
+  INT32 XX, YY, EndX = X + W, EndY = Y + H;
+  if (X < 0) X = 0;
+  if (Y < 0) Y = 0;
+  if (EndX > (INT32)G->Width) EndX = (INT32)G->Width;
+  if (EndY > (INT32)G->Height) EndY = (INT32)G->Height;
+  for (YY = Y; YY < EndY; YY++)
+  {
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *P =
+       G->Pixels + ((UINTN)YY * (UINTN)G->Width + (UINTN)X);
+    for (XX = X; XX < EndX; XX++, P++)
+    {
+      P->Red = (UINT8)(C >> 16);
+      P->Green = (UINT8)(C >> 8);
+      P->Blue = (UINT8)C;
+      P->Reserved = 0;
+    }
+  }
+}
+static VOID NcOutline(NC_SERVER_GUI *G, INT32 X, INT32 Y, INT32 W, INT32 H, UINT32 C)
+{
+  NcRect(G,X,Y,W,1,C); NcRect(G,X,Y+H-1,W,1,C);
+  NcRect(G,X,Y,1,H,C); NcRect(G,X+W-1,Y,1,H,C);
+}
+static CONST UINT8 *NcGlyph(CHAR8 Ch)
+{
+  UINTN I;
+  if (Ch >= 'a' && Ch <= 'z') Ch = (CHAR8)(Ch - 'a' + 'A');
+  for (I = 0; I < sizeof(mFont)/sizeof(mFont[0]); I++)
+    if (mFont[I].C == Ch) return mFont[I].Rows;
+  return mFont[sizeof(mFont)/sizeof(mFont[0])-4u].Rows; /* ? */
+}
+static VOID NcText(NC_SERVER_GUI *G, INT32 X, INT32 Y, INT32 Scale,
+                   CONST CHAR8 *Str, UINT32 Color, UINTN Limit)
+{
+  UINTN I; INT32 Col,Row,DX,DY;
+  if (Str == NULL || Scale <= 0) return;
+  for (I = 0; I < Limit && Str[I] != '\0'; I++)
+  {
+    CONST UINT8 *Glyph = NcGlyph(Str[I]);
+    INT32 CharX = X + (INT32)I * (6 * Scale);
+    if (CharX >= (INT32)G->Width) break;
+    for (Row=0; Row<7; Row++)
+      for (Col=0; Col<5; Col++)
+        if ((Glyph[Row] & (UINT8)(1u<<(4-Col))) != 0u)
+          for (DY=0; DY<Scale; DY++)
+            for (DX=0; DX<Scale; DX++)
+              NcPut(G, CharX + Col*Scale+DX, Y+Row*Scale+DY, Color);
+  }
+}
+static VOID NcNumber(CHAR8 *Buf, UINTN Cap, UINT64 N)
+{
+  CHAR8 Tmp[24]; UINTN Len=0, I;
+  if (Buf==NULL || Cap==0) return;
+  do { Tmp[Len++] = (CHAR8)('0' + (N%10u)); N/=10u; } while (N!=0 && Len<sizeof(Tmp));
+  if (Len >= Cap) Len = Cap-1u;
+  for (I=0; I<Len; I++) Buf[I]=Tmp[Len-1u-I];
+  Buf[Len]=0;
+}
+static VOID NcMetric(NC_SERVER_GUI *G, INT32 X, INT32 Y, INT32 W,
+                     CONST CHAR8 *Label, UINT64 Value, CONST CHAR8 *Units,
+                     UINT32 Accent)
+{
+  CHAR8 Buf[24];
+  NcRect(G,X,Y,W,94,NC_SURFACE); NcOutline(G,X,Y,W,94,NC_BORDER);
+  NcRect(G,X+14,Y+14,4,20,Accent);
+  NcText(G,X+28,Y+16,1,Label,NC_MUTED,24);
+  NcNumber(Buf,sizeof(Buf),Value);
+  NcText(G,X+16,Y+45,2,Buf,NC_TEXT,12);
+  NcText(G,X+W-72,Y+65,1,Units,Accent,10);
+}
+static VOID NcLine(NC_SERVER_GUI *G, INT32 X1,INT32 Y1,INT32 X2,INT32 Y2,UINT32 C)
+{
+  INT32 Dx = X2>X1 ? X2-X1 : X1-X2;
+  INT32 Dy = Y2>Y1 ? Y1-Y2 : Y2-Y1;
+  INT32 Sx = X1<X2 ? 1:-1, Sy=Y1<Y2 ? 1:-1, Err=Dx+Dy;
+  for (;;)
+  {
+    INT32 E2;
+    NcPut(G,X1,Y1,C);
+    if (X1==X2 && Y1==Y2) break;
+    E2=2*Err;
+    if (E2>=Dy) { Err+=Dy; X1+=Sx; }
+    if (E2<=Dx) { Err+=Dx; Y1+=Sy; }
+  }
+}
+static VOID NcIpString(CHAR8 *Out, UINTN Cap, UINT32 IP)
+{
+  UINTN O=0,I; CHAR8 Buf[24]; UINT32 Octets[4] = {
+    (IP>>24)&255u,(IP>>16)&255u,(IP>>8)&255u,IP&255u
+  };
+  if (Cap == 0) return;
+  for (I=0; I<4; I++)
+  {
+    UINTN J;
+    NcNumber(Buf,sizeof(Buf),Octets[I]);
+    for (J=0; Buf[J] && O+1u<Cap; J++) Out[O++]=Buf[J];
+    if (I!=3u && O+1u<Cap) Out[O++]='.';
+  }
+  Out[O]=0;
+}
+EFI_STATUS NcServerGuiOpen(OUT NC_SERVER_GUI *G)
+{
+  EFI_STATUS S;
+  UINTN Count;
+  if (G==NULL) return EFI_INVALID_PARAMETER;
+  ZeroMem(G,sizeof(*G));
+  S=gBS->LocateProtocol(&gEfiGraphicsOutputProtocolGuid,NULL,(VOID**)&G->Gop);
+  if (EFI_ERROR(S) || G->Gop==NULL || G->Gop->Mode==NULL ||
+      G->Gop->Mode->Info==NULL || G->Gop->Blt==NULL)
+    return EFI_UNSUPPORTED;
+  G->Width=G->Gop->Mode->Info->HorizontalResolution;
+  G->Height=G->Gop->Mode->Info->VerticalResolution;
+  if (!NcGuiValidSurface(G->Width,G->Height)) return EFI_UNSUPPORTED;
+  Count=(UINTN)G->Width*(UINTN)G->Height;
+  if (Count > MAX_UINTN / sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL))
+    return EFI_OUT_OF_RESOURCES;
+  G->Pixels=AllocateZeroPool(Count*sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+  if (G->Pixels==NULL) return EFI_OUT_OF_RESOURCES;
+  if (EFI_ERROR(gBS->LocateProtocol(&gEfiSimplePointerProtocolGuid,NULL,
+                                   (VOID**)&G->Pointer))) G->Pointer=NULL;
+  if (EFI_ERROR(gBS->LocateProtocol(&gEfiAbsolutePointerProtocolGuid,NULL,
+                                   (VOID**)&G->Touch))) G->Touch=NULL;
+  G->MouseX=G->Width/2u; G->MouseY=G->Height/2u;
+  G->Enabled=TRUE;
+  return EFI_SUCCESS;
+}
+VOID NcServerGuiClose(IN OUT NC_SERVER_GUI *G)
+{
+  if (G==NULL) return;
+  G->Enabled=FALSE;
+  if (G->Pixels!=NULL) FreePool(G->Pixels);
+  ZeroMem(G,sizeof(*G));
+}
+static VOID NcGraph(NC_SERVER_GUI *G, INT32 X, INT32 Y, INT32 W, INT32 H)
+{
+  UINT32 K, MaxRate=1u; INT32 LastX=0,LastY=0;
+  if (G->HistoryCount<2u) return;
+  for (K=0;K<G->HistoryCount;K++)
+  {
+    UINT32 V=G->Rates[(G->HistoryIndex+NC_GUI_GRAPH_SAMPLES-G->HistoryCount+K)%NC_GUI_GRAPH_SAMPLES];
+    if (V>MaxRate) MaxRate=V;
+  }
+  for (K=0;K<G->HistoryCount;K++)
+  {
+    UINT32 V=G->Rates[(G->HistoryIndex+NC_GUI_GRAPH_SAMPLES-G->HistoryCount+K)%NC_GUI_GRAPH_SAMPLES];
+    INT32 Px=X+(INT32)((UINT64)K*(UINT64)(W-1)/(NC_GUI_GRAPH_SAMPLES-1u));
+    INT32 Py=Y+H-1-(INT32)((UINT64)V*(UINT64)(H-6)/(UINT64)MaxRate);
+    if (K!=0u) NcLine(G,LastX,LastY,Px,Py,NC_CYAN);
+    LastX=Px;LastY=Py;
+  }
+}
+EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *S)
+{
+  INT32 W,H,BX,BW,CardW,TableW,TX,TY,Rows,Row,ChartY;
+  UINT32 Count,Page;
+  CHAR8 Num[24],Ip[20];
+  UINTN I;
+  if (G==NULL || S==NULL || !G->Enabled || G->Pixels==NULL)
+    return EFI_NOT_READY;
+  W=(INT32)G->Width; H=(INT32)G->Height;
+  BX=206; BW=W-BX-22; CardW=(BW-24)/3;
+  TableW=BW*2/3; if (TableW < 380) TableW=380;
+  NcRect(G,0,0,W,H,NC_BG);
+  NcRect(G,0,0,188,H,NC_SURFACE);
+  NcRect(G,188,0,2,H,NC_CYAN);
+  NcText(G,22,28,3,"TITAN",NC_TEXT,10);
+  NcText(G,22,62,1,"EFI / NETCLONE",NC_CYAN,20);
+  NcRect(G,16,98,156,1,NC_BORDER);
+  {
+    static const CHAR8 *Tabs[]={"OVERVIEW","FLEET","NETWORK","OPERATIONS"};
+    for(I=0;I<4;I++)
+    {
+      INT32 YY=123+(INT32)I*44;
+      if (G->Tab==I) NcRect(G,12,YY-8,164,35,NC_SURFACE2);
+      if (G->Tab==I) NcRect(G,12,YY-8,3,35,NC_CYAN);
+      NcText(G,26,YY,1,Tabs[I],G->Tab==I?NC_CYAN:NC_MUTED,22);
+    }
+  }
+  NcText(G,22,H-109,1,"CONTROLS",NC_CYAN,15);
+  NcText(G,22,H-88,1,"N COHORT  R READY",NC_MUTED,24);
+  NcText(G,22,H-70,1,"S SEND  D LOGS",NC_MUTED,24);
+  NcRect(G,12,H-42,164,31,NC_SURFACE2);
+  NcText(G,26,H-32,1,"G CONSOLE",NC_TEXT,19);
+  NcText(G,BX,22,2,"SERVER OPERATIONS",NC_TEXT,32);
+  NcText(G,BX,52,1,"UEFI NATIVE  /  ISOLATED LAN  /  PXE",NC_MUTED,44);
+  NcRect(G,W-178,21,154,26,S->Sending?NC_CYAN:(S->Preflight?NC_AMBER:NC_SURFACE2));
+  NcText(G,W-167,29,1,S->Sending?"STREAMING":S->Preflight?"HASHING":"STANDBY",S->Sending||S->Preflight?NC_BG:NC_TEXT,20);
+  NcMetric(G,BX,88,CardW,"RECEIVERS READY",S->Ready,"NODES",NC_CYAN);
+  NcMetric(G,BX+CardW+12,88,CardW,"FLOW",S->FlowKbps,"KBPS",NC_GREEN);
+  NcMetric(G,BX+2*(CardW+12),88,CardW,"WIRE SENT",S->WireBytes>>20,"MIB",NC_AMBER);
+  NcRect(G,BX,198,BW,30,NC_SURFACE);
+  NcText(G,BX+12,208,1,"IMAGE",NC_CYAN,8);
+  NcText(G,BX+64,208,1,S->ImageName[0]?S->ImageName:"NOT SELECTED",NC_TEXT,(UINTN)(BW>160?(BW-80)/6:10));
+  TY=240; ChartY=H-151;
+  NcRect(G,BX,TY,TableW,ChartY-TY-10,NC_SURFACE);
+  NcOutline(G,BX,TY,TableW,ChartY-TY-10,NC_BORDER);
+  NcText(G,BX+14,TY+14,1,G->Tab==2u?"NETWORK / RECEIVERS":"FLEET / DISK COMMIT",NC_TEXT,35);
+  Count = S->FleetCount > NC_GUI_MAX_STATIONS ? NC_GUI_MAX_STATIONS : S->FleetCount;
+  Page=NcGuiClampPage(G->Page,Count);
+  NcNumber(Num,sizeof(Num),(UINT64)(Page+1u));
+  NcText(G,BX+TableW-98,TY+14,1,"PAGE",NC_MUTED,5);
+  NcText(G,BX+TableW-58,TY+14,1,Num,NC_CYAN,3);
+  NcText(G,BX+TableW-37,TY+14,1,"< >",NC_MUTED,4);
+  NcRect(G,BX+12,TY+38,TableW-24,1,NC_BORDER);
+  NcText(G,BX+16,TY+49,1,"CLIENT IP",NC_MUTED,16);
+  NcText(G,BX+TableW-142,TY+49,1,"PROGRESS",NC_MUTED,16);
+  Rows=(ChartY-TY-84)/26;
+  if(Rows>8) Rows=8;
+  if(Rows<1) Rows=1;
+  for(Row=0;Row<Rows;Row++)
+  {
+    UINT32 Idx=(UINT32)Page*NC_GUI_MAX_VISIBLE+(UINT32)Row;
+    CONST NC_GUI_STATION *P;
+    INT32 Y=TY+71+Row*26, BarX=BX+TableW-146;
+    UINT32 Percent,Accent;
+    if(Idx>=Count) break;
+    P=&S->Fleet[Idx];
+    NcIpString(Ip,sizeof(Ip),P->Ipv4);
+    Percent=NcGuiBoundPercent(P->Percent);
+    Accent=P->Stage==NC_GUI_STAGE_FLUSHED?NC_GREEN:
+           P->Stage==NC_GUI_STAGE_STALE?NC_RED:
+           P->Stage==NC_GUI_STAGE_WRITING?NC_CYAN:NC_AMBER;
+    NcText(G,BX+15,Y,1,Ip,NC_TEXT,19);
+    NcRect(G,BarX,Y+1,82,9,NC_BORDER);
+    NcRect(G,BarX,Y+1,(INT32)(82u*Percent/100u),9,Accent);
+    NcNumber(Num,sizeof(Num),Percent);
+    NcText(G,BarX+89,Y,1,Num,Accent,3);
+    NcText(G,BX+15,Y+12,1,P->Stage==NC_GUI_STAGE_FLUSHED?"FLUSHED":
+          P->Stage==NC_GUI_STAGE_STALE?"STALE":
+          P->Stage==NC_GUI_STAGE_WRITING?"WRITING":"WAITING",NC_MUTED,12);
+  }
+  TX=BX+TableW+12;
+  NcRect(G,TX,TY,BW-TableW-12,ChartY-TY-10,NC_SURFACE);
+  NcOutline(G,TX,TY,BW-TableW-12,ChartY-TY-10,NC_BORDER);
+  NcText(G,TX+11,TY+15,1,"TRANSFER HEALTH",NC_TEXT,24);
+  NcText(G,TX+11,TY+48,1,"REQUIRED",NC_MUTED,12);
+  NcNumber(Num,sizeof(Num),S->Required);
+  NcText(G,TX+11,TY+62,2,Num,NC_TEXT,9);
+  NcText(G,TX+11,TY+101,1,"RAM PRESSURE",NC_MUTED,17);
+  NcRect(G,TX+11,TY+117,BW-TableW-34,10,NC_BORDER);
+  NcRect(G,TX+11,TY+117,(INT32)((UINT64)(BW-TableW-34)*NcGuiBoundPercent(S->PeakBufferPct)/100u),10,S->PeakBufferPct>85?NC_RED:NC_GREEN);
+  NcText(G,TX+11,TY+145,1,"NACK REQUESTS",NC_MUTED,19);
+  NcNumber(Num,sizeof(Num),S->NackRequests);
+  NcText(G,TX+11,TY+161,2,Num,NC_AMBER,12);
+  NcText(G,TX+11,TY+197,1,"FLUSH IS NOT",NC_MUTED,21);
+  NcText(G,TX+11,TY+212,1,"SHA VERIFIED",NC_MUTED,21);
+  NcRect(G,BX,ChartY,BW,91,NC_SURFACE);
+  NcOutline(G,BX,ChartY,BW,91,NC_BORDER);
+  NcText(G,BX+12,ChartY+10,1,"LIVE FLOW HISTORY / KBPS",NC_MUTED,39);
+  G->Rates[G->HistoryIndex]=S->FlowKbps;
+  G->HistoryIndex=(G->HistoryIndex+1u)%NC_GUI_GRAPH_SAMPLES;
+  if(G->HistoryCount<NC_GUI_GRAPH_SAMPLES) G->HistoryCount++;
+  NcGraph(G,BX+18,ChartY+28,BW-36,49);
+  NcText(G,BX,H-38,1,"STATUS:",NC_CYAN,7);
+  NcText(G,BX+61,H-38,1,S->EventText,NC_TEXT,(UINTN)((BW-70)/6));
+  NcText(G,BX,H-18,1,"MONITOR ONLY - S REQUIRES READY QUORUM - G RETURNS TO CONSOLE",NC_MUTED,(UINTN)(BW/6));
+  /* Cursor drawing is part of the backbuffer and never blocks receive IRQ. */
+  if (G->Pointer!=NULL || G->Touch!=NULL)
+  {
+    INT32 CX=(INT32)G->MouseX,CY=(INT32)G->MouseY;
+    NcRect(G,CX-1,CY-8,2,17,NC_CYAN);
+    NcRect(G,CX-8,CY-1,17,2,NC_CYAN);
+  }
+  return G->Gop->Blt(G->Gop,G->Pixels,EfiBltBufferToVideo,0,0,0,0,G->Width,G->Height,0);
+}
+NC_GUI_ACTION NcServerGuiPollInput(IN OUT NC_SERVER_GUI *G, IN UINT32 Count)
+{
+  BOOLEAN Click=FALSE,Changed=FALSE;
+  if(G==NULL || !G->Enabled) return NcGuiNoAction;
+  if(G->Pointer!=NULL)
+  {
+    EFI_SIMPLE_POINTER_STATE State;
+    if(!EFI_ERROR(G->Pointer->GetState(G->Pointer,&State)))
+    {
+      INT64 X=G->MouseX, Y=G->MouseY;
+      if(G->Pointer->Mode!=NULL && G->Pointer->Mode->ResolutionX!=0)
+        X+=(INT64)State.RelativeMovementX*35/(INT64)G->Pointer->Mode->ResolutionX;
+      if(G->Pointer->Mode!=NULL && G->Pointer->Mode->ResolutionY!=0)
+        Y+=(INT64)State.RelativeMovementY*35/(INT64)G->Pointer->Mode->ResolutionY;
+      if(X<0) X=0; if(Y<0) Y=0;
+      if(X>=(INT64)G->Width) X=(INT64)G->Width-1;
+      if(Y>=(INT64)G->Height) Y=(INT64)G->Height-1;
+      Changed=(BOOLEAN)(X!=G->MouseX || Y!=G->MouseY);
+      G->MouseX=(UINT32)X;G->MouseY=(UINT32)Y;
+      if(State.LeftButton && !G->MouseDown) Click=TRUE;
+      G->MouseDown=State.LeftButton;
+    }
+  }
+  if(G->Touch!=NULL && G->Touch->Mode!=NULL)
+  {
+    EFI_ABSOLUTE_POINTER_STATE State;
+    EFI_ABSOLUTE_POINTER_MODE *M=G->Touch->Mode;
+    if(!EFI_ERROR(G->Touch->GetState(G->Touch,&State)) &&
+       M->AbsoluteMaxX>M->AbsoluteMinX && M->AbsoluteMaxY>M->AbsoluteMinY)
+    {
+      UINT64 X=State.CurrentX,Y=State.CurrentY;
+      if(X<M->AbsoluteMinX) X=M->AbsoluteMinX;
+      if(Y<M->AbsoluteMinY) Y=M->AbsoluteMinY;
+      if(X>M->AbsoluteMaxX) X=M->AbsoluteMaxX;
+      if(Y>M->AbsoluteMaxY) Y=M->AbsoluteMaxY;
+      G->MouseX=(UINT32)((X-M->AbsoluteMinX)*(G->Width-1u)/(M->AbsoluteMaxX-M->AbsoluteMinX));
+      G->MouseY=(UINT32)((Y-M->AbsoluteMinY)*(G->Height-1u)/(M->AbsoluteMaxY-M->AbsoluteMinY));
+      if((State.ActiveButtons & EFI_ABSP_TouchActive)!=0u && !G->TouchDown) Click=TRUE;
+      G->TouchDown=(BOOLEAN)((State.ActiveButtons & EFI_ABSP_TouchActive)!=0u);
+      Changed=TRUE;
+    }
+  }
+  if(!Click) return Changed?NcGuiNavigationChanged:NcGuiNoAction;
+  if(G->MouseX<180u)
+  {
+    if(G->MouseY>=G->Height-50u) return NcGuiExitToConsole;
+    if(G->MouseY>=114u && G->MouseY<300u)
+    {
+      G->Tab=(G->MouseY-114u)/44u;
+      if(G->Tab>3u) G->Tab=3u;
+      return NcGuiNavigationChanged;
+    }
+  }
+  if(G->MouseY>=240u && G->MouseY<=277u && G->MouseX>G->Width-175u)
+  {
+    if(G->MouseX<G->Width-96u && G->Page>0u) G->Page--;
+    else G->Page=NcGuiClampPage(G->Page+1u,Count);
+    return NcGuiNavigationChanged;
+  }
+  return Changed?NcGuiNavigationChanged:NcGuiNoAction;
+}

@@ -8,6 +8,7 @@
 
 [Sources]
   NetCloneApp.c
+  NetCloneServerGui.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -33,6 +34,8 @@
   gEfiLoadedImageProtocolGuid
   gEfiPciIoProtocolGuid
   gEfiGraphicsOutputProtocolGuid
+  gEfiSimplePointerProtocolGuid
+  gEfiAbsolutePointerProtocolGuid
   gEfiIp4Config2ProtocolGuid
   gEfiPxeBaseCodeProtocolGuid
   gEfiSimpleFileSystemProtocolGuid

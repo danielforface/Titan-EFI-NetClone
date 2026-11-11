@@ -53,6 +53,8 @@ jobs:
           /tmp/netclone-pxe-boot
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/async_buffer_native.c -o /tmp/netclone-async-buffer
           /tmp/netclone-async-buffer
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/server_gui_model_native.c -o /tmp/netclone-server-gui
+          /tmp/netclone-server-gui
       - name: Native per-client progress and 50/128 station dashboard math
         if: runner.os == 'Linux'
         run: |

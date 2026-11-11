@@ -1,0 +1,76 @@
+/** @file
+  Opt-in graphical server operations cockpit. GOP + optional pointer/touch.
+  Legacy text console is always available via G or the Console navigation.
+**/
+#ifndef NETCLONE_SERVER_GUI_H
+#define NETCLONE_SERVER_GUI_H
+#include <Uefi.h>
+#include <Protocol/GraphicsOutput.h>
+#include <Protocol/SimplePointer.h>
+#include <Protocol/AbsolutePointer.h>
+#include "NetCloneServerGuiModel.h"
+#define NC_GUI_STAGE_WAITING 0u
+#define NC_GUI_STAGE_WRITING 1u
+#define NC_GUI_STAGE_STALE 2u
+#define NC_GUI_STAGE_FLUSHED 3u
+
+typedef struct {
+  UINT32 Ipv4;            /* network-order bit presentation: a.b.c.d */
+  UINT32 Percent;         /* 0..100, from committed bytes */
+  UINT32 WriteKiBps;
+  UINT8 Stage;            /* NC_GUI_STAGE_*; FLUSHED != verified */
+  UINT64 CommittedBytes;
+} NC_GUI_STATION;
+typedef struct {
+  UINT32 ServerIp;
+  UINT32 Ready;
+  UINT32 Required;
+  UINT32 TftpActive;
+  UINT32 FleetCount;
+  UINT32 FlowKbps;
+  UINT32 PeakBufferPct;
+  UINT32 StaleClients;
+  UINT32 GovReporting;
+  UINT32 GovExpected;
+  UINT64 ImageBytes;
+  UINT64 WireBytes;
+  UINT64 ZeroSavedBytes;
+  UINT64 NackRequests;
+  UINT64 NackCacheMiss;
+  UINT64 RetxPackets;
+  UINT64 DhcpOffers;
+  BOOLEAN Preflight;
+  BOOLEAN Sending;
+  BOOLEAN VerifySource;
+  CHAR8 ImageName[72];
+  CHAR8 EventText[86];
+  NC_GUI_STATION Fleet[NC_GUI_MAX_STATIONS];
+} NC_GUI_SNAPSHOT;
+
+typedef enum {
+  NcGuiNoAction = 0,
+  NcGuiExitToConsole = 1,
+  NcGuiNavigationChanged = 2
+} NC_GUI_ACTION;
+
+typedef struct {
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
+  EFI_SIMPLE_POINTER_PROTOCOL *Pointer;
+  EFI_ABSOLUTE_POINTER_PROTOCOL *Touch;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Pixels;
+  UINT32 Width, Height;
+  UINT32 MouseX, MouseY;
+  UINT32 Page, Tab;
+  UINT32 Rates[NC_GUI_GRAPH_SAMPLES];
+  UINT32 HistoryCount;
+  UINT32 HistoryIndex;
+  BOOLEAN Enabled;
+  BOOLEAN MouseDown;
+  BOOLEAN TouchDown;
+} NC_SERVER_GUI;
+
+EFI_STATUS NcServerGuiOpen(OUT NC_SERVER_GUI *Gui);
+VOID NcServerGuiClose(IN OUT NC_SERVER_GUI *Gui);
+EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *Gui, IN CONST NC_GUI_SNAPSHOT *Data);
+NC_GUI_ACTION NcServerGuiPollInput(IN OUT NC_SERVER_GUI *Gui, IN UINT32 FleetCount);
+#endif

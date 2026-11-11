@@ -1,0 +1,54 @@
+# Titan NetClone — native EFI graphical server cockpit research (2026-11-11)
+
+## Feasibility conclusion
+
+YES: a complete 2D UI is possible as a native UEFI application. GOP exposes a
+framebuffer abstraction and BLT operations. EFI Simple Pointer and Absolute
+Pointer allow optional mouse/touch. Native UEFI input and drawing do not need
+Windows or Linux. There is no standard browser/HTML/CSS, window compositor,
+GPU acceleration, mandatory mouse, or portable advanced fonts: the app must
+implement its own renderer, input routing and fallback.
+
+Authoritative references:
+- https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html
+- https://github.com/tianocore/edk2/tree/edk2-stable202505/MdePkg/Include/Protocol
+- https://github.com/tianocore/edk2/tree/edk2-stable202505/MdeModulePkg/Universal/SetupBrowserDxe
+
+Alternatives:
+- Simple Text Output/CLI: minimum common denominator, keeps diagnostic serial.
+- UEFI HII / Forms Browser: suited for configuration forms, but not a portable
+  high-frequency animated monitoring cockpit.
+- GOP/BLT self-contained compositor: best option for Titan's fleet dashboard.
+  Use native BLT, not direct PCI/MMIO or GPU driver manipulation.
+
+## Implemented v1 server cockpit
+
+Press G while in SERVER mode to open the graphical cockpit. G again or the
+on-screen console navigation returns to the unchanged command console.
+The controls N (cohort), R (READY), S (send), C (calibrate), D (logs),
+and Q (quit) remain in the original server logic. **GUI does not authorize
+transfers, select or erase disks, bypass READY, or suppress error status.**
+
+Implementation:
+- 800x600..1920x1080 mode guard; current GOP mode only, no display reset.
+- Single bounded software BLT backbuffer, retained until explicit close.
+- Renderer driven from TPL_APPLICATION in existing periodic main-loop or
+  sending dashboard cadence; no new firmware callbacks/worker threads.
+- Real telemetry: READY cohort, NCFB committed-byte percentages, FLUSHED
+  (not SHA-verified), RAM pressure, TFTP, repair, wire MiB and flow history.
+- Optional Simple Pointer / Absolute Pointer for tabs, page navigation and
+  return to console. Keyboard remains always operational.
+- Fail-closed visual fallback: GOP unavailable, resolution unsupported or
+  render error yields the existing text dashboard; cloned data unaffected.
+
+## Safety and next increments
+
+This v1 is a production-code monitoring **foundation**, not yet a fully
+mouse-driven image manager. Next tasks: real image catalog and filesystem
+identity, safe cohort selection and multi-step send authorization,
+localized fonts/RTL, session-bound verified completion status, diagnostics
+chronology, QEMU GOP visual screenshot test, mouse and hardware validation.
+Image and disk state must come only from verified live data, never mock UI.
+
+No user data is modified by the display layer. Preserve the CLI and do
+not merge Draft PR until EDK II and QEMU CI gates pass.
