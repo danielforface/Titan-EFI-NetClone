@@ -25,7 +25,7 @@ static inline UINT32 NcGuiPercent(UINT64 Committed, UINT64 Expected)
   UINT64 P;
   if(Expected==0ull) return 0u;
   if(Committed>=Expected) return 100u;
-  if(Expected<=UINT64_MAX/100ull)
+  if(Expected<=((UINT64)~(UINT64)0)/100ull)
     return (UINT32)((Committed*100ull)/Expected);
   /* Avoid overflow on 64-bit input; rounded-down estimate varies <1%. */
   P=Committed/(Expected/100ull);
