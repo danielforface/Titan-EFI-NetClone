@@ -51,6 +51,8 @@ jobs:
           /tmp/netclone-zero-run
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/pxe_boot_native.c -o /tmp/netclone-pxe-boot
           /tmp/netclone-pxe-boot
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/async_buffer_native.c -o /tmp/netclone-async-buffer
+          /tmp/netclone-async-buffer
       - name: Native per-client progress and 50/128 station dashboard math
         if: runner.os == 'Linux'
         run: |
@@ -123,7 +125,7 @@ jobs:
           cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_raw.txt
           cp virtual_lab/logs/client_log.txt virtual_lab/logs/client_raw.txt
           cp virtual_lab/logs/client2_log.txt virtual_lab/logs/client2_raw.txt
-          python test_runner.py --no-build --clients 2 --timeout 180 --sparse-image
+          python test_runner.py --no-build --clients 2 --timeout 180 --sparse-image --async-client1
           cp virtual_lab/report.json virtual_lab/report_sparse.json
       - name: Upload QEMU report and text logs
         if: always()

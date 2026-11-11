@@ -410,3 +410,14 @@ never signals its event for 30s, the application fails stopped and retains
 all DMA-owned memory rather than freeing/reusing it (manual power cycle).
 This is **not** production certified on physical hardware; test on one
 explicitly disposable target and compare against a synchronous baseline.
+
+### Experimental BlockIo2 qualification (not hardware-certified)
+
+The experimental receiver option 2 selects firmware BlockIo2 with one
+immutable outstanding write and two remaining buffers for receiving/staging.
+If the firmware has no BlockIo2 it must explicitly report a sync fallback.
+The QEMU SPARSE test opts client1 into BlockIo2 and checks the actual runtime
+status; if ACTIVE, it requires write-submission and write-completion evidence.
+An OVMF fallback does **not** certify the asynchronous path. The native
+mock tests immutable ownership, and an expendable physical SSD is still
+needed to measure throughput and guard against firmware-specific defects.

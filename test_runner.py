@@ -705,6 +705,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=240, help="Max seconds to wait for test")
     ap.add_argument("--clients", type=int, choices=[1, 2], default=2, help="Number of client VMs (1 or 2)")
     ap.add_argument("--sparse-image", action="store_true", help="Test sequenced v2 zero extents with disposable sparse source")
+    ap.add_argument("--async-client1", action="store_true", help="Opt client1 into firmware BlockIo2 (when supported)")
     ap.add_argument(
         "--auto-enable-network-stack",
         action="store_true",
@@ -917,6 +918,12 @@ def main() -> int:
                 _wait_tail(client2_stats, "Choose 1 or 2 (explicit", timeout_s=45)
                 _send_keys(client2_sock, "1")
 
+            _wait_tail(client1_stats, "Network receiver storage engine:", timeout_s=45)
+            _send_keys(client1_sock, "2" if args.async_client1 else "1")
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Network receiver storage engine:", timeout_s=45)
+                _send_keys(client2_sock, "1")
+
             # Client(s): choose target disk.
             _wait_tail(client1_stats, "Choice (press 0-", timeout_s=45)
             _send_keys(client1_sock, _match_unique_virtual_disk(client1_stats, dest1_img.stat().st_size))
@@ -1086,6 +1093,21 @@ def main() -> int:
         for path in contract_clients
     )
     logs_ok = not server_scan["errors"] and not client1_scan["errors"] and (True if args.clients == 1 else not client2_scan["errors"])
+    firmware_client1 = client1_log.read_text(encoding="utf-8", errors="ignore")
+    async_state = (
+        "ACTIVE" if "BLOCKIO2_MODE=ACTIVE" in firmware_client1 else
+        "FALLBACK" if "BLOCKIO2_MODE=UNAVAILABLE fallback SYNC" in firmware_client1 else
+        "SYNC" if "BLOCKIO2_MODE=SYNC" in firmware_client1 else "UNKNOWN"
+    )
+    async_ok = (
+        not args.async_client1 or (
+            "STORAGE_REQUEST=ASYNC_OPT_IN" in firmware_client1 and
+            async_state in ("ACTIVE", "FALLBACK") and
+            (async_state != "ACTIVE" or
+             ("ASYNC_WRITE_SUBMITTED" in firmware_client1 and
+              "ASYNC_WRITE_COMMITTED" in firmware_client1))
+        )
+    )
     zero_marker_ok = not args.sparse_image or (
         "SERVER_ZERO_RUN_V2" in server_log.read_text(encoding="utf-8", errors="ignore")
         and all("RECEIVER_ZERO_RUN_V2" in path.read_text(encoding="utf-8", errors="ignore")
@@ -1151,7 +1173,7 @@ def main() -> int:
     success = (
         (run_error is None) and integrity_ok and logs_ok
         and stream_length_announced and firmware_source_digest_ok and zero_marker_ok
-        and midstream_disk_writes_ok
+        and midstream_disk_writes_ok and async_ok
         and fleet_ui["has_progress"]
         and fleet_ui["has_flushed_receipts"]
     )
@@ -1182,6 +1204,8 @@ def main() -> int:
             "client2_qemu_stderr": str(client2_qemu_stderr) if args.clients == 2 else "",
         },
         "fleet_ui": fleet_ui,
+        "async_disk": {"requested": args.async_client1, "state": async_state,
+                       "observed_submission_completion": async_ok},
         "midstream_disk_writes": {
             "observed_on_all_receivers": midstream_disk_writes_ok,
             "samples_mib": midstream_writes,
