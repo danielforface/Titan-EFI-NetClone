@@ -27,6 +27,10 @@ class GuiContract(unittest.TestCase):
         self.assertIn("NetCloneProbeLogicalImage(Root,Path,&Expanded)",APP)
         self.assertIn("metadata only; no SHA",APP)
         self.assertIn("NcGuiCatalog(",GUI)
+    def test_server_source_wizard_has_distinct_role_palette(self):
+        self.assertIn("Screen.IsServer=(BOOLEAN)(Scope!=NcGuiScopeLauncher && !gNcGuiClientRole)",APP)
+        self.assertIn('S->IsServer?"TITAN / SERVER":"TITAN / CLIENT"',GUI)
+        self.assertIn("NC_CYAN : NC_COLOR(174,145,255)",GUI)
     def test_role_aware_keyboard_gui_is_not_destructive(self):
         self.assertIn("NcGuiPresentOperator(NcGuiScopeLauncher",APP)
         self.assertIn("NcGuiPresentOperator(NcGuiScopeStorage",APP)

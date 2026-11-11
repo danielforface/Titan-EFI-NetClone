@@ -1004,6 +1004,27 @@ def main() -> int:
             # Server: enter server mode.
             _send_keys(server_sock, "4")
             _wait_tail(server_stats, "Choose 1 or 2 (explicit", timeout_s=45)
+            if args.gui_probe:
+                # Verify role-specific SERVER source wizard, not merely the
+                # cyan cockpit reachable after PXE has already been started.
+                time.sleep(0.65)
+                server_wizard = LOGS_DIR / "server_gui_source_wizard.ppm"
+                if server_wizard.exists():
+                    server_wizard.unlink()
+                with socket.create_connection(("127.0.0.1", args.gui_monitor_port), timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {server_wizard.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.7)
+                    try:
+                        hmp = mon.recv(8192).decode("utf-8", errors="replace")
+                        if "Error" in hmp or "error" in hmp:
+                            raise RuntimeError("UEFI server wizard screendump failed: " + hmp[-200:])
+                    except socket.timeout:
+                        pass
+                frame = server_wizard.read_bytes()
+                if len(frame) < 100000 or not frame.startswith(b"P6") or b"\x57\xe0\xd9" not in frame:
+                    raise RuntimeError("Server preflight wizard is missing cyan role-specific GOP pixels")
+                print("[qemu] UEFI SERVER SOURCE WIZARD PASS: cyan role-specific GOP", flush=True)
             _send_keys(server_sock, "2")
 
             # Server: pick volume.

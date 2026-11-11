@@ -346,16 +346,20 @@ EFI_STATUS NcGuiRenderOperator(NC_SERVER_GUI *G,
 {
   UINT32 I,Shown,Progress;
   INT32 W,H,X,PanelW,PanelY,RowY,RowH;
-  UINT32 Accent=NC_COLOR(174,145,255);
+  UINT32 Accent=S!=NULL && S->IsServer ? NC_CYAN : NC_COLOR(174,145,255);
   CHAR8 Num[24];
   if(G==NULL||S==NULL||!G->Enabled||G->Pixels==NULL) return EFI_NOT_READY;
   W=(INT32)G->Width;H=(INT32)G->Height;
   NcRect(G,0,0,W,H,NC_BG);
   NcRect(G,0,0,W,7,Accent);
   NcRect(G,22,27,6,47,Accent);
-  NcText(G,43,24,2,"TITAN / OPERATOR",NC_TEXT,28);
+  NcText(G,43,24,2,
+         S->Scope==NcGuiScopeLauncher?"TITAN / NETCLONE":
+         S->IsServer?"TITAN / SERVER":"TITAN / CLIENT",NC_TEXT,28);
   NcText(G,44,56,1,S->Scope==NcGuiScopeLauncher ?
-          "BOOT / SELECT ROLE" : "CLIENT / SAFE RESTORE WORKFLOW",NC_MUTED,50);
+          "BOOT / SELECT ROLE" :
+          S->IsServer?"SERVER / SOURCE AND SAFETY":
+                      "CLIENT / CAPTURE AND RESTORE",NC_MUTED,50);
   NcRect(G,W-150,24,121,29,NC_SURFACE2);
   NcText(G,W-139,33,1,S->Scope==NcGuiScopeLauncher?"BOOT MODE":"KEYBOARD",Accent,20);
   X=28;PanelW=W-56;PanelY=103;

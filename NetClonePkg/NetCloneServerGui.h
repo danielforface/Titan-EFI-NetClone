@@ -100,6 +100,7 @@ typedef struct {
 } NC_GUI_FLOW_ITEM;
 typedef struct {
   NC_GUI_SCOPE Scope;
+  BOOLEAN IsServer; /* server source wizard shares controls but never client styling */
   CONST CHAR8 *Title;
   CONST CHAR8 *Subtitle;
   CONST CHAR8 *Description;

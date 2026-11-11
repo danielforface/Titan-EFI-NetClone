@@ -662,6 +662,7 @@ STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
   }
   ZeroMem(&Screen,sizeof(Screen));
   Screen.Scope=Scope;
+  Screen.IsServer=(BOOLEAN)(Scope!=NcGuiScopeLauncher && !gNcGuiClientRole);
   Screen.Title=Heading;
   Screen.Subtitle=Subtitle;
   Screen.Description=Details;

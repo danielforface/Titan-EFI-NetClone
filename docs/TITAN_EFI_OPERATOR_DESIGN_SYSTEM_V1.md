@@ -113,3 +113,18 @@ SHA. Represent them with distinct text; no inferred "open", "complete" or
   explicitly reported with a safe console fallback.
 - Starting, ending or losing the GUI cannot change the byte-exact clone
   contract, READY quorum, verification mode, target identity or completion.
+
+## Pre-server wizard identity and visual acceptance
+
+The server's preflight wizard (verification policy, source volume and image
+selection) uses the **same cyan server accent as the operational cockpit**.
+The client uses the violet role accent. The initial role chooser is neutral
+client-compatible purple. The renderer receives `IsServer` as explicit
+presentation metadata from the selected real firmware mode; it cannot
+synthesize or bypass a command. The QEMU GOP smoke test snapshots the
+actual server verification wizard before selecting its policy, asserts cyan
+pixels, then tests live images/READY and two-client disk hash comparisons.
+
+Ten-entry disk/volume/image lists dynamically fit the selected GOP viewport
+(800x600 minimum). The maximum number of visible rows must always equal the
+number of accepted numeric choices, rather than presenting hidden options.
