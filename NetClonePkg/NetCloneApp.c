@@ -7124,6 +7124,9 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   // --- הוסף את השורה הזו ---
   // -------------------------
 
+  /* All boot/verification/image picker flows share GOP. The real server
+   * GUI still opens with G, preserving the tested PXE boot/control sequence. */
+  if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
   ZeroMem(&Dhcp, sizeof(Dhcp));
   ZeroMem(&Proxy, sizeof(Proxy));
   ZeroMem(&TftpListen, sizeof(TftpListen));
@@ -9201,6 +9204,55 @@ STATIC EFI_STATUS NetCloneSelectFileSystem(OUT EFI_HANDLE *OutFsHandle, OUT EFI_
     EFI_INPUT_KEY Key;
 
     Print(L"Choice (press 0-%u): ", (UINT32)(CandidateCount - 1));
+    {
+      NC_GUI_FLOW_ITEM VolumeRows[10];
+      ZeroMem(VolumeRows,sizeof(VolumeRows));
+      for (Index=0u; Index<CandidateCount; Index++)
+      {
+        EFI_FILE_PROTOCOL *InfoRoot=NULL;
+        EFI_FILE_SYSTEM_INFO *FsInfo=NULL;
+        UINTN FsInfoBytes=0u;
+        EFI_STATUS Detail=CandidateSfs[Index]->OpenVolume(CandidateSfs[Index],&InfoRoot);
+        AsciiSPrint(VolumeRows[Index].Title,sizeof(VolumeRows[Index].Title),
+                   "FILESYSTEM VOLUME %u",(UINT32)Index);
+        AsciiSPrint(VolumeRows[Index].Description,sizeof(VolumeRows[Index].Description),
+                   "Capacity / free space unavailable in firmware");
+        AsciiSPrint(VolumeRows[Index].Meta,sizeof(VolumeRows[Index].Meta),"PROBE UNKNOWN");
+        if(!EFI_ERROR(Detail) && InfoRoot!=NULL)
+        {
+          Detail=InfoRoot->GetInfo(InfoRoot,&gEfiFileSystemInfoGuid,&FsInfoBytes,NULL);
+          if(Detail==EFI_BUFFER_TOO_SMALL && FsInfoBytes>=SIZE_OF_EFI_FILE_SYSTEM_INFO &&
+             FsInfoBytes<=65536u)
+          {
+            FsInfo=AllocateZeroPool(FsInfoBytes);
+            if(FsInfo!=NULL &&
+               !EFI_ERROR(InfoRoot->GetInfo(InfoRoot,&gEfiFileSystemInfoGuid,&FsInfoBytes,FsInfo)) &&
+               FsInfo->VolumeSize>=FsInfo->FreeSpace)
+            {
+              CHAR8 Label[36];
+              NcGuiAscii(Label,sizeof(Label),FsInfo->VolumeLabel);
+              AsciiSPrint(VolumeRows[Index].Title,sizeof(VolumeRows[Index].Title),
+                         "%a",Label[0]!=0?Label:"UNNAMED VOLUME");
+              AsciiSPrint(VolumeRows[Index].Description,sizeof(VolumeRows[Index].Description),
+                         "TOTAL %lu MiB  /  USED %lu  /  FREE %lu",
+                         FsInfo->VolumeSize>>20,
+                         (FsInfo->VolumeSize-FsInfo->FreeSpace)>>20,
+                         FsInfo->FreeSpace>>20);
+              AsciiSPrint(VolumeRows[Index].Meta,sizeof(VolumeRows[Index].Meta),
+                         "%a",FsInfo->ReadOnly?"READ ONLY":"WRITABLE");
+            }
+            if(FsInfo!=NULL) FreePool(FsInfo);
+          }
+          (VOID)InfoRoot->Close(InfoRoot);
+        }
+      }
+      NcGuiPresentOperator(NcGuiScopeVolume,
+          RequireWrite?"CHOOSE BACKUP VOLUME":"CHOOSE IMAGE VOLUME",
+          "FILESYSTEMS / VOLUME NAME, USED AND FREE SPACE",
+          RequireWrite?"DESTINATION MUST NOT BE ON THE SOURCE DISK":
+                       "NO DISK WRITES WILL OCCUR WHILE SELECTING SOURCE",
+          VolumeRows,CandidateCount,0ull,0ull,FALSE);
+    }
     Key = NetCloneReadKey();
     Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
 
@@ -9860,6 +9912,23 @@ STATIC EFI_STATUS NetClonePickImageFileFromRoot(IN EFI_FILE_PROTOCOL *Root, OUT 
   }
 
   Print(L"Choice (press 0-%u): ", (UINT32)(NameCount - 1));
+  {
+    NC_GUI_FLOW_ITEM ImageRows[10];
+    ZeroMem(ImageRows,sizeof(ImageRows));
+    for(Index=0u;Index<NameCount;Index++)
+    {
+      NcGuiAscii(ImageRows[Index].Title,sizeof(ImageRows[Index].Title),Names[Index]);
+      AsciiSPrint(ImageRows[Index].Description,sizeof(ImageRows[Index].Description),
+                 "FIRST PART: %lu MiB. LOGICAL IMAGE SIZE PROBED NEXT.",
+                 StoredBaseBytes[Index]>>20);
+      AsciiSPrint(ImageRows[Index].Meta,sizeof(ImageRows[Index].Meta),
+                 "IMAGE %u",(UINT32)Index);
+    }
+    NcGuiPresentOperator(NcGuiScopeImage,"SELECT IMAGE",
+          "LOCAL MULTIPART / RAW / SPARSE IMAGE",
+          "FILE SIZE IS NOT RESTORED DISK SIZE; STRUCTURAL CHECKS FOLLOW",
+          ImageRows,NameCount,0ull,0ull,FALSE);
+  }
   EFI_INPUT_KEY Key = NetCloneReadKey();
   Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
 
