@@ -12911,6 +12911,19 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   }
 
 ExitRun:
+  /* Keep network pump/Tank memory alive while waiting for a disk completion:
+   * WaitForCommit polls UDP4, which can still invoke receive callbacks.
+   * In particular, don't free the Tank before UDP4 callbacks are quiesced. */
+  if (AsyncDisk.InFlight)
+  {
+    EFI_STATUS Ds = NetCloneAsyncDiskWaitForCommit(
+        &AsyncDisk, Udp4, &BytesWritten, &ExtraBuf, &WriteHoldBuf);
+    if (EFI_ERROR(Ds))
+    {
+      Print(L"Disk async completion FAILED: %r\n", Ds);
+      Status = Ds;
+    }
+  }
   if (PumpEvent != NULL)
   {
     (VOID) gBS->SetTimer(PumpEvent, TimerCancel, 0);
@@ -12921,18 +12934,6 @@ ExitRun:
   {
     (VOID) gBS->FreePages(Tank.AllocBase, Tank.AllocPages);
     ZeroMem(&Tank, sizeof(Tank));
-  };
-
-  // If an async disk write is in-flight, wait for it to complete while polling the network.
-  if (AsyncDisk.InFlight)
-  {
-    EFI_STATUS Ds = NetCloneAsyncDiskWaitForCommit(
-        &AsyncDisk, Udp4, &BytesWritten, &ExtraBuf, &WriteHoldBuf);
-    if (EFI_ERROR(Ds))
-    {
-      Print(L"Disk async completion FAILED: %r\n", Ds);
-      Status = Ds;
-    }
   }
 
   // Never hide a scheduled-versus-committed discrepancy.
@@ -13008,6 +13009,27 @@ ExitRun:
     }
     else
     {
+      /* Disk durability acknowledgement belongs immediately after
+       * FlushBlocks, not after an optional multi-hundred-GB SHA read-back.
+       * Report only FLUSHED (NOT cryptographically verified), repeated
+       * to survive a lost single feedback packet after EOF. */
+      {
+        UINTN Repeat;
+        for (Repeat = 0u; Repeat < 3u; Repeat++)
+        {
+          EFI_STATUS Receipt = NetCloneClientSendFeedback(
+               Udp4, ExpectedSeq, 0u, gNetCloneClientNackRequests,
+               BytesWritten, NC_PROGRESS_FLUSHED);
+          if (EFI_ERROR(Receipt))
+            Print(L"CLIENT_FLUSH_RECEIPT_SEND_ERROR=%r\n", Receipt);
+          if (Repeat < 2u)
+          {
+            (VOID)Udp4->Poll(Udp4);
+            gBS->Stall(25000u);
+          }
+        }
+        Print(L"DISK_FLUSHED bytes=%lu (SHA verification independent)\n", BytesWritten);
+      }
       if (NcVerifyEnabled(gNcVerification))
       {
         if (ReceivedSha.TotalBytes != ExpectedImageBytes)
@@ -13026,8 +13048,6 @@ ExitRun:
       }
       if (!EFI_ERROR(Status))
       {
-        (VOID) NetCloneClientSendFeedback(Udp4, ExpectedSeq, 0u,
-                 gNetCloneClientNackRequests, BytesWritten, NC_PROGRESS_FLUSHED);
         Print(L"\nCLONING COMPLETE. Total written: %lu MiB; VERIFY=%s\n",
               BytesWritten / (1024ull * 1024ull),
               NcVerifyEnabled(gNcVerification) ?
