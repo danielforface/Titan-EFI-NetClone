@@ -28,7 +28,10 @@ class StreamEpochRegression(unittest.TestCase):
         begin = RUN.index("// Transition calibration -> real stream at most once")
         end = RUN.index("// --- Reorder window (real stream) ---", begin)
         stage = RUN[begin:end]
-        self.assertIn("NcStreamMayEnterRealFromCalibration(RealStreamStarted, Seq, ExpectedSeq)", stage)
+        self.assertIn("NcStreamMayEnterRealFromCalibration(CalibrationSeen, RealStreamStarted)", stage)
+        self.assertIn("CalibrationSeen = TRUE;", RUN)
+        self.assertLess(RUN.index("if (DataSize > NETCLONE_MAX_PAYLOAD"),
+                        RUN.index("NcStreamMayEnterRealFromCalibration(CalibrationSeen, RealStreamStarted)"))
         self.assertIn("REAL_EPOCH_RESET_REFUSED", stage)
         self.assertIn("AsyncDisk.InFlight || BytesScheduled != 0ull || BytesWritten != 0ull", stage)
         self.assertLess(stage.index("REAL_EPOCH_RESET_REFUSED"),
