@@ -421,3 +421,19 @@ status; if ACTIVE, it requires write-submission and write-completion evidence.
 An OVMF fallback does **not** certify the asynchronous path. The native
 mock tests immutable ownership, and an expendable physical SSD is still
 needed to measure throughput and guard against firmware-specific defects.
+
+## BlockIo2 stop/cleanup ordering and large-image read-back
+
+The receiver must await any outstanding BlockIo2 DMA write **before**
+closing the network timer or releasing the RX Tank, because the wait loop
+continues to poll UDP4. A firmware completion error cannot be relabeled as
+success, and a firmware token which never completes forces fail-stop rather
+than freeing a DMA-owned page. The final BlockIo Flush and exact committed
+length gates remain mandatory in FAST and VERIFY.
+
+As soon as a successful FlushBlocks confirms durable bytes, the receiver
+sends three spaced copies of its **FLUSHED, not VERIFIED** progress receipt,
+even if VERIFY mode will subsequently read back hundreds of gigabytes for
+SHA256. Otherwise the server can expire its EOF repair window while the disk
+is being scanned for crypto. The server must never represent FLUSHED as
+cryptographic verification or sender authentication.
