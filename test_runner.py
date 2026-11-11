@@ -965,24 +965,32 @@ def main() -> int:
             # selecting the disk number; never bypass this in firmware.
             _wait_tail(client1_stats, "Press uppercase W to authorize", timeout_s=45)
             if args.gui_probe:
-                time.sleep(0.5)
-                erase_gui=LOGS_DIR/"client_gui_erase.ppm"
-                if erase_gui.exists():
-                    erase_gui.unlink()
-                with socket.create_connection(("127.0.0.1", args.gui_monitor_port+1), timeout=5) as mon:
-                    mon.settimeout(5)
-                    mon.sendall(f"screendump {erase_gui.resolve()}\n".encode("utf-8"))
-                    time.sleep(0.7)
-                    try:
-                        hmp=mon.recv(8192).decode("utf-8",errors="replace")
-                        if "Error" in hmp or "error" in hmp:
-                            raise RuntimeError("Client erase view HMP failure: "+hmp[-200:])
-                    except socket.timeout:
-                        pass
-                data=erase_gui.read_bytes()
-                if len(data)<100000 or not data.startswith(b"P6") or b"\xae\x91\xff" not in data:
-                    raise RuntimeError("UEFI client destructive confirmation GOP view missing")
-                print("[qemu] UEFI CLIENT ERASE CONFIRM PASS: W not auto-submitted",flush=True)
+                time.sleep(0.6)
+                # Virtio-blk often exposes no model/serial in OVMF. In that
+                # situation firmware intentionally closes GOP to reveal the
+                # full physical device path before the destructive W. This is
+                # a safety fallback, NOT a graphical erase confirmation.
+                missing_identity = _tail_has(client1_stats, "GUI DISK ID UNAVAILABLE")
+                if missing_identity:
+                    print("[qemu] CLIENT DISK ID FALLBACK PASS: no spoofed identity; W still required",flush=True)
+                else:
+                    erase_gui=LOGS_DIR/"client_gui_erase.ppm"
+                    if erase_gui.exists():
+                        erase_gui.unlink()
+                    with socket.create_connection(("127.0.0.1", args.gui_monitor_port+1), timeout=5) as mon:
+                        mon.settimeout(5)
+                        mon.sendall(f"screendump {erase_gui.resolve()}\n".encode("utf-8"))
+                        time.sleep(0.7)
+                        try:
+                            hmp=mon.recv(8192).decode("utf-8",errors="replace")
+                            if "Error" in hmp or "error" in hmp:
+                                raise RuntimeError("Client erase view HMP failure: "+hmp[-200:])
+                        except socket.timeout:
+                            pass
+                    data=erase_gui.read_bytes()
+                    if len(data)<100000 or not data.startswith(b"P6") or b"\xae\x91\xff" not in data:
+                        raise RuntimeError("UEFI client destructive confirmation GOP view missing")
+                    print("[qemu] UEFI CLIENT ERASE CONFIRM PASS: W not auto-submitted",flush=True)
             _send_keys(client1_sock, "W")
             if client2_sock is not None:
                 _wait_tail(client2_stats, "Press uppercase W to authorize", timeout_s=45)

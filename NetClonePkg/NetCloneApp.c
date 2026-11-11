@@ -641,6 +641,7 @@ STATIC UINT32 NcGuiIp(EFI_IPv4_ADDRESS Ip)
  * exclusive control of disk writes, source choice and multicast transmission.
  * This stage painter only displays the options that those functions accept. */
 STATIC BOOLEAN gNcGuiClientRole=FALSE;
+STATIC BOOLEAN gNcGuiUnsupported=FALSE;
 STATIC UINT64 gNcGuiClientLastDrawUs=0ull;
 STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
                                  CONST CHAR8 *Subtitle, CONST CHAR8 *Details,
@@ -651,8 +652,13 @@ STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
   EFI_STATUS S;
   if(!gNcGui.Enabled)
   {
+    if(gNcGuiUnsupported) return;
     S=NcServerGuiOpen(&gNcGui);
-    if(EFI_ERROR(S)) return; /* firmware GOP missing -> proven text fallback */
+    if(EFI_ERROR(S))
+    {
+      gNcGuiUnsupported=TRUE;
+      return; /* unavailable GOP: use CLI for remainder of this boot */
+    }
   }
   ZeroMem(&Screen,sizeof(Screen));
   Screen.Scope=Scope;
@@ -676,8 +682,9 @@ STATIC VOID NcGuiClientProgress(CONST CHAR8 *Step,UINT64 Committed,
                                UINT64 Total,BOOLEAN Network,BOOLEAN Warning)
 {
   UINT64 Now=NetCloneGetTimeUs();
-  if(!gNcGuiClientRole || !gNcGui.Enabled) return;
-  if(Now-gNcGuiClientLastDrawUs < 1000000ull && Committed!=Total) return;
+  if(!gNcGuiClientRole || gNcGuiUnsupported) return;
+  if(gNcGui.Enabled &&
+     Now-gNcGuiClientLastDrawUs < 1000000ull && Committed!=Total) return;
   gNcGuiClientLastDrawUs=Now;
   NcGuiPresentOperator(Network?NcGuiScopeClientReceive:NcGuiScopeClientCopy,
                        Step,Network?"PXE NETWORK / DISK WRITE PIPELINE":

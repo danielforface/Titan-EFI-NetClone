@@ -141,3 +141,13 @@ Offline capture and RAW/SPARSE restore expose 1Hz-throttled progress from
 completed image or BlockIo writes. This progress does NOT imply a complete
 FlushBlocks nor SHA256 verification. The fixed keyboard action bar shows no
 input shortcuts during blocked transfer loops.
+
+**Explicit QEMU firmware identity limitation:** Virtio-blk in OVMF may not
+expose a model and serial. The GUI does not fabricate one. When identity
+cannot be resolved, it shows the already-printed physical path via the
+original console before W authorization. CI accepts and logs this safer
+fallback instead of claiming a graphical W screen was drawn. On a native
+NVMe/SATA target with valid firmware identity, the graphical W screen is
+captured as separate framebuffer evidence. Client progress is allowed to
+reopen GOP after the W confirmation, so the fallback does not permanently
+turn off graphics on an otherwise supported display.
