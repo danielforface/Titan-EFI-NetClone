@@ -92,7 +92,7 @@ static CONST UINT8 *NcGlyph(CHAR8 Ch)
   if (Ch >= 'a' && Ch <= 'z') Ch = (CHAR8)(Ch - 'a' + 'A');
   for (I = 0; I < sizeof(mFont)/sizeof(mFont[0]); I++)
     if (mFont[I].C == Ch) return mFont[I].Rows;
-  return mFont[sizeof(mFont)/sizeof(mFont[0])-4u].Rows; /* ? */
+  return mFont[sizeof(mFont)/sizeof(mFont[0])-6u].Rows; /* ? */
 }
 static VOID NcText(NC_SERVER_GUI *G, INT32 X, INT32 Y, INT32 Scale,
                    CONST CHAR8 *Str, UINT32 Color, UINTN Limit)
@@ -177,7 +177,7 @@ EFI_STATUS NcServerGuiOpen(OUT NC_SERVER_GUI *G)
   G->Height=G->Gop->Mode->Info->VerticalResolution;
   if (!NcGuiValidSurface(G->Width,G->Height)) return EFI_UNSUPPORTED;
   Count=(UINTN)G->Width*(UINTN)G->Height;
-  if (Count > MAX_UINTN / sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL))
+  if (Count > (~(UINTN)0) / sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL))
     return EFI_OUT_OF_RESOURCES;
   G->Pixels=AllocateZeroPool(Count*sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
   if (G->Pixels==NULL) return EFI_OUT_OF_RESOURCES;
