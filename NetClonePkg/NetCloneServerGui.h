@@ -9,6 +9,7 @@
 #include <Protocol/SimplePointer.h>
 #include <Protocol/AbsolutePointer.h>
 #include "NetCloneServerGuiModel.h"
+#include "NetCloneGuiKeymap.h"
 #define NC_GUI_STAGE_WAITING 0u
 #define NC_GUI_STAGE_WRITING 1u
 #define NC_GUI_STAGE_STALE 2u
@@ -88,6 +89,27 @@ typedef struct {
   BOOLEAN TouchDown;
 } NC_SERVER_GUI;
 
+/* Used for both roles: a screen is a snapshot of an existing safe workflow.
+ * Rendering MUST NEVER authorize a disk operation or synthesize a key. */
+typedef struct {
+  CHAR8 Title[52];
+  CHAR8 Description[76];
+  CHAR8 Meta[42];
+} NC_GUI_FLOW_ITEM;
+typedef struct {
+  NC_GUI_SCOPE Scope;
+  CONST CHAR8 *Title;
+  CONST CHAR8 *Subtitle;
+  CONST CHAR8 *Description;
+  UINT32 ItemCount;
+  NC_GUI_FLOW_ITEM Items[10];
+  UINT64 CommittedBytes; /* disk-confirmed bytes, not network packets */
+  UINT64 TotalBytes;
+  BOOLEAN Verified;
+  BOOLEAN Warning;
+} NC_GUI_FLOW_SCREEN;
+EFI_STATUS NcGuiRenderOperator(IN OUT NC_SERVER_GUI *Gui,
+                               IN CONST NC_GUI_FLOW_SCREEN *View);
 EFI_STATUS NcServerGuiOpen(OUT NC_SERVER_GUI *Gui);
 VOID NcServerGuiClose(IN OUT NC_SERVER_GUI *Gui);
 EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *Gui, IN CONST NC_GUI_SNAPSHOT *Data);

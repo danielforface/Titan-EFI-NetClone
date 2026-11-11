@@ -55,6 +55,8 @@ jobs:
           /tmp/netclone-async-buffer
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/server_gui_model_native.c -o /tmp/netclone-server-gui
           /tmp/netclone-server-gui
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/gui_keymap_native.c -o /tmp/netclone-gui-keymap
+          /tmp/netclone-gui-keymap
       - name: Native per-client progress and 50/128 station dashboard math
         if: runner.os == 'Linux'
         run: |

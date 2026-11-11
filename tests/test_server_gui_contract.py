@@ -27,6 +27,14 @@ class GuiContract(unittest.TestCase):
         self.assertIn("NetCloneProbeLogicalImage(Root,Path,&Expanded)",APP)
         self.assertIn("metadata only; no SHA",APP)
         self.assertIn("NcGuiCatalog(",GUI)
+    def test_role_aware_keyboard_gui_is_not_destructive(self):
+        self.assertIn("NcGuiPresentOperator(NcGuiScopeLauncher",APP)
+        self.assertIn("NcGuiPresentOperator(NcGuiScopeStorage",APP)
+        self.assertIn("NcGuiClientProgress(",APP)
+        self.assertIn("NcGuiCommandBar(",GUI)
+        self.assertIn("NcGuiRenderOperator(",GUI)
+        self.assertIn("NcGuiContextCommands(",GUI)
+        self.assertIn("NcGuiScopeServerSending",GUI)
     def test_existing_ready_safeguards_unchanged(self):
         self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
         self.assertIn("NetCloneFreezeCohort(",APP)

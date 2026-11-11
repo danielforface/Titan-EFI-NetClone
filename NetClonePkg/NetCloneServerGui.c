@@ -297,9 +297,115 @@ STATIC VOID NcGuiOperationsPanel(NC_SERVER_GUI *G, CONST NC_GUI_SNAPSHOT *S,
   NcText(G,X+16,Y+H-24,1,"FLUSHED != VERIFIED. NO ONE-CLICK CLONE.",NC_AMBER,60);
 }
 
+
+/* Always present: a single context-sensitive fixed position key strip.
+ * All command labels are produced from the host-tested NcGuiContextCommands
+ * mapping, not a decorative list that might disagree with actual controls. */
+STATIC VOID NcGuiCommandBar(NC_SERVER_GUI *G, NC_GUI_SCOPE Scope,
+                           UINT32 Choices, UINT32 Ready, UINT32 Required,
+                           UINT32 Accent)
+{
+  NC_GUI_COMMAND Actions[NC_GUI_COMMAND_CAP];
+  UINTN Count = NcGuiContextCommands(Scope,Choices,Ready,Required,Actions);
+  UINTN I;
+  INT32 W=(INT32)G->Width,H=(INT32)G->Height;
+  INT32 PerRow=5,Slot,Cols,BaseX,Row,Y,CardWidth,KeyW;
+  NcRect(G,0,H-108,W,108,NC_SURFACE);
+  NcRect(G,0,H-108,W,2,Accent);
+  NcText(G,24,H-99,1,"ACTIVE KEYS IN THIS STEP",NC_MUTED,34);
+  for(I=0u;I<Count;I++)
+  {
+    Row=(INT32)(I/5u);
+    Cols=(INT32)((Count-(UINTN)Row*5u)>5u ? 5u : (Count-(UINTN)Row*5u));
+    Slot=(INT32)(I%5u);
+    CardWidth=(W-48-(Cols-1)*9)/Cols;
+    BaseX=24+Slot*(CardWidth+9);
+    Y=H-78+Row*35;
+    NcRect(G,BaseX,Y,CardWidth,30,
+           Actions[I].Enabled?NC_SURFACE2:NC_BG);
+    NcOutline(G,BaseX,Y,CardWidth,30,Actions[I].Enabled?NC_BORDER:NC_SURFACE2);
+    KeyW=(INT32)AsciiStrLen(Actions[I].Key)*6+16;
+    if(KeyW>CardWidth/2) KeyW=CardWidth/2;
+    NcRect(G,BaseX+4,Y+4,KeyW,22,Actions[I].Enabled?Accent:NC_BORDER);
+    NcText(G,BaseX+12,Y+11,1,Actions[I].Key,
+           Actions[I].Enabled?NC_BG:NC_MUTED,(UINTN)((KeyW-8)/6));
+    NcText(G,BaseX+KeyW+10,Y+11,1,Actions[I].Label,
+           Actions[I].Enabled?NC_TEXT:NC_MUTED,
+           (UINTN)((CardWidth-KeyW-14)/6));
+  }
+}
+static VOID NcGuiThinBar(NC_SERVER_GUI *G,INT32 X,INT32 Y,INT32 W,
+                         UINT32 Percent,UINT32 Accent)
+{
+  NcRect(G,X,Y,W,12,NC_BORDER);
+  NcRect(G,X,Y,(INT32)((UINT64)W*NcGuiBoundPercent(Percent)/100ull),12,Accent);
+}
+EFI_STATUS NcGuiRenderOperator(NC_SERVER_GUI *G,
+                                CONST NC_GUI_FLOW_SCREEN *S)
+{
+  UINT32 I,Shown,Progress;
+  INT32 W,H,X,PanelW,PanelY,RowY,RowH;
+  UINT32 Accent=NC_COLOR(174,145,255);
+  CHAR8 Num[24];
+  if(G==NULL||S==NULL||!G->Enabled||G->Pixels==NULL) return EFI_NOT_READY;
+  W=(INT32)G->Width;H=(INT32)G->Height;
+  NcRect(G,0,0,W,H,NC_BG);
+  NcRect(G,0,0,W,7,Accent);
+  NcRect(G,22,27,6,47,Accent);
+  NcText(G,43,24,2,"TITAN / OPERATOR",NC_TEXT,28);
+  NcText(G,44,56,1,S->Scope==NcGuiScopeLauncher ?
+          "BOOT / SELECT ROLE" : "CLIENT / SAFE RESTORE WORKFLOW",NC_MUTED,50);
+  NcRect(G,W-150,24,121,29,NC_SURFACE2);
+  NcText(G,W-139,33,1,S->Scope==NcGuiScopeLauncher?"BOOT MODE":"KEYBOARD",Accent,20);
+  X=28;PanelW=W-56;PanelY=103;
+  NcRect(G,X,PanelY,PanelW,H-PanelY-129,NC_SURFACE);
+  NcOutline(G,X,PanelY,PanelW,H-PanelY-129,NC_BORDER);
+  NcText(G,X+24,PanelY+19,3,S->Title?S->Title:"SELECT ACTION",NC_TEXT,40);
+  NcText(G,X+24,PanelY+54,1,S->Subtitle?S->Subtitle:"",Accent,
+          (UINTN)((PanelW-50)/6));
+  if(S->Description && S->Description[0]!=0)
+    NcText(G,X+24,PanelY+75,1,S->Description,S->Warning?NC_AMBER:NC_MUTED,
+           (UINTN)((PanelW-50)/6));
+  RowY=PanelY+105;
+  RowH=H>=750?48:35;
+  Shown=S->ItemCount>10u?10u:S->ItemCount;
+  for(I=0;I<Shown;I++)
+  {
+    INT32 Y=RowY+(INT32)I*RowH;
+    const NC_GUI_FLOW_ITEM *E=&S->Items[I];
+    CHAR8 Index[4];
+    if(Y+RowH>H-125) break;
+    Index[0]=(CHAR8)('0'+I);Index[1]=0;
+    NcRect(G,X+20,Y,PanelW-40,RowH-4,
+           (I&1u)?NC_SURFACE:NC_SURFACE2);
+    NcRect(G,X+26,Y+7,24,22,NC_BORDER);
+    NcText(G,X+35,Y+13,1,Index,NC_TEXT,2);
+    NcText(G,X+62,Y+7,1,E->Title,NC_TEXT,(UINTN)((PanelW-160)/6));
+    NcText(G,X+62,Y+20,1,E->Description,NC_MUTED,
+           (UINTN)((PanelW-140)/6));
+    NcText(G,X+PanelW-154,Y+7,1,E->Meta,Accent,24);
+  }
+  if(S->TotalBytes!=0ull)
+  {
+    INT32 PBarY=H-168;
+    Progress=NcGuiPercent(S->CommittedBytes,S->TotalBytes);
+    NcRect(G,X+25,PBarY-28,PanelW-50,58,NC_SURFACE2);
+    NcText(G,X+38,PBarY-17,1,"DISK-COMMITTED PROGRESS",NC_MUTED,34);
+    NcGuiThinBar(G,X+38,PBarY+2,PanelW-150,Progress,Accent);
+    NcNumber(Num,sizeof(Num),Progress);
+    NcText(G,X+PanelW-92,PBarY,2,Num,NC_TEXT,6);
+    NcText(G,X+PanelW-50,PBarY+5,1,"%",Accent,2);
+  }
+  NcGuiCommandBar(G,S->Scope,S->ItemCount,0u,0u,Accent);
+  return G->Gop->Blt(G->Gop,G->Pixels,EfiBltBufferToVideo,
+                     0,0,0,0,G->Width,G->Height,0);
+}
+
+
 EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *S)
 {
   INT32 W,H,BX,BW,CardW,TableW,TX,TY,Rows,Row,ChartY;
+  BOOLEAN Compact;
   UINT32 Count,Page;
   CHAR8 Num[24],Ip[20];
   UINTN I;
@@ -339,7 +445,8 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
   NcRect(G,BX,198,BW,30,NC_SURFACE);
   NcText(G,BX+12,208,1,"IMAGE",NC_CYAN,8);
   NcText(G,BX+64,208,1,S->ImageName[0]?S->ImageName:"NOT SELECTED",NC_TEXT,(UINTN)(BW>160?(BW-80)/6:10));
-  TY=240; ChartY=H-151;
+  Compact=(BOOLEAN)(H<720);
+  TY=240; ChartY=Compact?H-150:H-237;
   NcRect(G,BX,TY,TableW,ChartY-TY-10,NC_SURFACE);
   NcOutline(G,BX,TY,TableW,ChartY-TY-10,NC_BORDER);
   NcText(G,BX+14,TY+14,1,G->Tab==2u?"NETWORK / RECEIVERS":"FLEET / DISK COMMIT",NC_TEXT,35);
@@ -393,29 +500,28 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
   NcText(G,TX+11,TY+161,2,Num,NC_AMBER,12);
   NcText(G,TX+11,TY+197,1,"FLUSH IS NOT",NC_MUTED,21);
   NcText(G,TX+11,TY+212,1,"SHA VERIFIED",NC_MUTED,21);
-  NcRect(G,BX,ChartY,BW,91,NC_SURFACE);
-  NcOutline(G,BX,ChartY,BW,91,NC_BORDER);
-  NcText(G,BX+12,ChartY+10,1,"PACING ESTIMATE / KBPS",NC_MUTED,39);
+  if(!Compact)
+    NcRect(G,BX,ChartY+8,BW,83,NC_SURFACE);
+  if(!Compact)
+  {
+    NcOutline(G,BX,ChartY+8,BW,83,NC_BORDER);
+    NcText(G,BX+12,ChartY+17,1,"PACING ESTIMATE / KBPS",NC_MUTED,39);
+  }
   G->Rates[G->HistoryIndex]=S->FlowKbps;
   G->HistoryIndex=(G->HistoryIndex+1u)%NC_GUI_GRAPH_SAMPLES;
   if(G->HistoryCount<NC_GUI_GRAPH_SAMPLES) G->HistoryCount++;
-  NcGraph(G,BX+18,ChartY+28,BW-36,49);
+  if(!Compact) NcGraph(G,BX+18,ChartY+36,BW-36,43);
   if (G->Tab==2u)
     NcGuiNetworkPanel(G,S,BX,TY,BW,ChartY-TY-10);
   else if (G->Tab==3u)
     NcGuiCatalog(G,S,BX,TY,BW,ChartY-TY-10);
   else if (G->Tab==4u)
     NcGuiOperationsPanel(G,S,BX,TY,BW,ChartY-TY-10);
-  NcText(G,BX,H-38,1,"STATUS:",NC_CYAN,7);
-  NcText(G,BX+61,H-38,1,S->EventText,NC_TEXT,(UINTN)((BW-70)/6));
-  NcText(G,BX,H-18,1,"TABS 1-5  [ ] PAGES  N COHORT  S SEND  G CONSOLE",NC_MUTED,(UINTN)(BW/6));
-  /* Cursor drawing is part of the backbuffer and never blocks receive IRQ. */
-  if (G->Pointer!=NULL || G->Touch!=NULL)
-  {
-    INT32 CX=(INT32)G->MouseX,CY=(INT32)G->MouseY;
-    NcRect(G,CX-1,CY-8,2,17,NC_CYAN);
-    NcRect(G,CX-8,CY-1,17,2,NC_CYAN);
-  }
+  NcText(G,BX,H-130,1,"LIVE STATUS",NC_CYAN,13);
+  NcText(G,BX+92,H-130,1,S->EventText,NC_TEXT,(UINTN)((BW-95)/6));
+  NcGuiCommandBar(G,S->Sending?NcGuiScopeServerSending:NcGuiScopeServerIdle,
+                  0u,S->Ready,S->Required,NC_CYAN);
+  /* Keyboard-first interface; no mouse is required or shown. */
   return G->Gop->Blt(G->Gop,G->Pixels,EfiBltBufferToVideo,0,0,0,0,G->Width,G->Height,0);
 }
 NC_GUI_ACTION NcServerGuiPollInput(IN OUT NC_SERVER_GUI *G, IN UINT32 Count)

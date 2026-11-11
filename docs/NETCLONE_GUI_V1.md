@@ -86,3 +86,17 @@ that the frame changed, and requires at least one .img item discovered on the
 real EFI filesystem. It then returns to CLI and runs ordinary two-receiver
 byte-exact cloning and safety/quorum checks. This does not yet implement
 image selection or modification from the GUI.
+
+## Keyboard-first dual-role cockpit — November 2026
+
+The product no longer relies on firmware pointer devices. The same bounded
+GOP renderer now has a role-specific CLIENT workflow surface and a SERVER
+operations surface, both with a fixed two-row **ACTIVE KEYS IN THIS STEP**
+command strip. A single host-tested pure-C keymap derives the displayed
+shortcuts from the actual state, including S=SEND disabled when READY quorum
+is not reached, and no interactive controls during blocking multicast.
+Client setup is a guided state flow and a return to the original console
+is still supported for diagnostics. Every destructive disk authorization
+remains exclusively inside the existing firmware selection and W-confirmation
+functions; the painter cannot synthesize it. No mouse required. A real 2D
+GOP framebuffer is drawn without Linux/Windows or a web browser.

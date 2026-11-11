@@ -634,6 +634,55 @@ STATIC UINT32 NcGuiIp(EFI_IPv4_ADDRESS Ip)
          ((UINT32)Ip.Addr[2]<<8)|(UINT32)Ip.Addr[3];
 }
 /* UI consumes a transient snapshot; it never owns disk or network buffers. */
+
+/* Keyboard-only role-aware GUI. Existing read/authorize functions retain
+ * exclusive control of disk writes, source choice and multicast transmission.
+ * This stage painter only displays the options that those functions accept. */
+STATIC BOOLEAN gNcGuiClientRole=FALSE;
+STATIC UINT64 gNcGuiClientLastDrawUs=0ull;
+STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
+                                 CONST CHAR8 *Subtitle, CONST CHAR8 *Details,
+                                 IN CONST NC_GUI_FLOW_ITEM *Rows, UINTN Count,
+                                 UINT64 Done, UINT64 Total, BOOLEAN Warning)
+{
+  NC_GUI_FLOW_SCREEN Screen;
+  EFI_STATUS S;
+  if(!gNcGui.Enabled)
+  {
+    S=NcServerGuiOpen(&gNcGui);
+    if(EFI_ERROR(S)) return; /* firmware GOP missing -> proven text fallback */
+  }
+  ZeroMem(&Screen,sizeof(Screen));
+  Screen.Scope=Scope;
+  Screen.Title=Heading;
+  Screen.Subtitle=Subtitle;
+  Screen.Description=Details;
+  Screen.Warning=Warning;
+  Screen.ItemCount=(UINT32)(Count>10u?10u:Count);
+  if(Screen.ItemCount!=0u && Rows!=NULL)
+    CopyMem(Screen.Items,Rows,Screen.ItemCount*sizeof(Screen.Items[0]));
+  Screen.CommittedBytes=Done;
+  Screen.TotalBytes=Total;
+  S=NcGuiRenderOperator(&gNcGui,&Screen);
+  if(EFI_ERROR(S))
+  {
+    NcServerGuiClose(&gNcGui);
+    Print(L"CLIENT_GUI_FAILED=%r; safe text console active\\n",S);
+  }
+}
+STATIC VOID NcGuiClientProgress(CONST CHAR8 *Step,UINT64 Committed,
+                               UINT64 Total,BOOLEAN Warning)
+{
+  UINT64 Now=NetCloneGetTimeUs();
+  if(!gNcGuiClientRole || !gNcGui.Enabled) return;
+  if(Now-gNcGuiClientLastDrawUs < 1000000ull && Committed!=Total) return;
+  gNcGuiClientLastDrawUs=Now;
+  NcGuiPresentOperator(NcGuiScopeClientReceive,
+                       Step,"DISK WRITES / VERIFIED COMPLETION",
+                       "NETWORK BYTES ARE NOT DISK-COMMITTED BYTES",
+                       NULL,0u,Committed,Total,Warning);
+}
+
 STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
 {
   NC_GUI_SNAPSHOT V;
@@ -13412,6 +13461,23 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   Print(L"NetClone v1.1\n");
   NetCloneInitGop();
 
+  /* First screen runs directly in native GOP; no OS and no pointer input. */
+  {
+    NC_GUI_FLOW_ITEM Modes[4];
+    ZeroMem(Modes,sizeof(Modes));
+    AsciiSPrint(Modes[0].Title,sizeof(Modes[0].Title),"CAPTURE DISK TO IMAGE");
+    AsciiSPrint(Modes[0].Description,sizeof(Modes[0].Description),"Read source disk, save image to a separate volume");
+    AsciiSPrint(Modes[1].Title,sizeof(Modes[1].Title),"RESTORE FROM FILE");
+    AsciiSPrint(Modes[1].Description,sizeof(Modes[1].Description),"Choose image and overwrite one explicitly chosen disk");
+    AsciiSPrint(Modes[2].Title,sizeof(Modes[2].Title),"RESTORE FROM PXE SERVER");
+    AsciiSPrint(Modes[2].Description,sizeof(Modes[2].Description),"Receive multicast stream from the active server");
+    AsciiSPrint(Modes[3].Title,sizeof(Modes[3].Title),"OPERATE PXE SERVER");
+    AsciiSPrint(Modes[3].Description,sizeof(Modes[3].Description),"Manage source images and READY receiver cohort");
+    NcGuiPresentOperator(NcGuiScopeLauncher,"SELECT OPERATION",
+       "TITAN EFI NETCLONE  /  KEYBOARD FIRST",
+       "1..4 = SELECT ROLE. ALL DESTRUCTIVE ACTIONS REQUIRE CONFIRMATION",
+       Modes,4u,0ull,0ull,FALSE);
+  }
   Print(L"\nSelect mode:\n");
   Print(L"  [1] Create image file from disk (offline)\n");
   Print(L"  [2] Restore disk from image file (offline)\n");
@@ -13431,6 +13497,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     return Status;
   }
 
+  gNcGuiClientRole=(BOOLEAN)(Key.UnicodeChar!=L'4');
   Status = NetCloneAskVerificationPolicy(Key.UnicodeChar);
   if (EFI_ERROR(Status)) return Status;
 
@@ -13441,6 +13508,18 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     Print(L"[1] SYNC: firmware BlockIo (baseline)\n");
     Print(L"[2] ASYNC: opt-in firmware BlockIo2, sync fallback if unavailable\n");
     Print(L"Choice 1 or 2 (no Enter): ");
+    {
+      NC_GUI_FLOW_ITEM Rows[2];
+      ZeroMem(Rows,sizeof(Rows));
+      AsciiSPrint(Rows[0].Title,sizeof(Rows[0].Title),"SYNC / FIRMWARE BLOCKIO");
+      AsciiSPrint(Rows[0].Description,sizeof(Rows[0].Description),"Conservative proven path; no async overlap");
+      AsciiSPrint(Rows[1].Title,sizeof(Rows[1].Title),"ASYNC / BLOCKIO2 EXPERIMENTAL");
+      AsciiSPrint(Rows[1].Description,sizeof(Rows[1].Description),"Explicit opt-in; firmware may fall back to SYNC");
+      NcGuiPresentOperator(NcGuiScopeStorage,"STORAGE ENGINE",
+         "CLIENT / CHOOSE DISK I/O PIPELINE",
+         "ASYNC IS UNVERIFIED ON REAL HARDWARE; SYNC IS THE BASELINE",
+         Rows,2u,0ull,0ull,TRUE);
+    }
     StorageChoice = NetCloneReadKey();
     if (StorageChoice.UnicodeChar != L'1' && StorageChoice.UnicodeChar != L'2')
     {
@@ -13662,6 +13741,8 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     }
 
     Print(L"Listening on multicast %d.%d.%d.%d:%u\n", mMulticastIp.Addr[0], mMulticastIp.Addr[1], mMulticastIp.Addr[2], mMulticastIp.Addr[3], (UINT32)NETCLONE_UDP_PORT);
+    gNcGuiClientLastDrawUs=0ull;
+    NcGuiClientProgress("RECEIVING NETWORK IMAGE",0ull,0ull,FALSE);
     Status = NetCloneRun(DiskHandle, BlockIo, Udp4);
     if (EFI_ERROR(Status))
     {
@@ -13711,6 +13792,16 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   {
     Print(L"NetClone failed: %r\n", Status);
   }
+  if(gNcGui.Enabled)
+  {
+    NcGuiPresentOperator(NcGuiScopeClientResult,
+       EFI_ERROR(Status)?"OPERATION FAILED":"OPERATION FINISHED",
+       EFI_ERROR(Status)?"CHECK DIAGNOSTICS BEFORE RETRY":"CLIENT / REVIEW RESULT",
+       EFI_ERROR(Status)?"NO SUCCESS REPORTED; CHECK THE CONSOLE LOG":
+                         "WRITE COMPLETION IS NOT AUTOMATICALLY SHA-VERIFIED",
+       NULL,0u,0ull,0ull,EFI_ERROR(Status));
+  }
+  if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
   NetClonePause();
   return Status;
 }
