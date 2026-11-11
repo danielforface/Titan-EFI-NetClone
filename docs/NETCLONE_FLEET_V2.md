@@ -388,3 +388,25 @@ Configure(NULL) triggers a visible fail-stopped diagnostic rather than a
 use-after-free. Client feedback/control TX also drains its token before
 closing the completion event. These guard against a plausible source of
 the physical 88MiB hang, without claiming the cause has been proven.
+
+## Experimental firmware BlockIo2 pipelining (operator opt-in)
+
+The multicast receiver preserves its existing READY/UDP/PXE protocol. For
+mode 3 an additional explicit choice selects (1) baseline synchronous
+BlockIo or (2) BlockIo2 single-flight buffered pipeline. BlockIo2 is used
+ONLY when the firmware installs it for the selected physical disk;
+otherwise the client reports a synchronous fallback. Direct PCI/MMIO NVMe
+remains completely disabled. There is never more than one outstanding disk
+DMA write: its buffer is immutable until completion. Two other aligned
+buffers permit RX staging to continue during that disk I/O. When a second
+buffer is full, the receiver polls network and waits for disk completion
+before consuming the next in-order packet. Reorder slots are never dropped
+on backpressure. All RAW and ZERO v2 paths share the same buffer flush
+state machine. Scheduled bytes and committed bytes are separate ledgers,
+and an exact final match plus disk FlushBlocks are required for success.
+
+UEFI BlockIo2 offers no portable cancellation token. If a firmware write
+never signals its event for 30s, the application fails stopped and retains
+all DMA-owned memory rather than freeing/reusing it (manual power cycle).
+This is **not** production certified on physical hardware; test on one
+explicitly disposable target and compare against a synchronous baseline.

@@ -13,8 +13,9 @@
 #define NETCLONE_HARDWARE_POLICY_H
 
 #define NETCLONE_ALLOW_DIRECT_NVME_MMIO 0u
-/* BlockIo2 queue does not yet retain an in-order packet across async backpressure.
- * Use firmware BlockIo while the receiver state machine is hardened. */
-#define NETCLONE_ALLOW_BLOCKIO2_PIPELINE 0u
+/* Gated at compile-time AND explicitly selected by the UEFI operator.
+ * The pipeline has one in-flight DMA-owned buffer and two independent receive
+ * buffers. It cannot silently activate on a physical disk. */
+#define NETCLONE_ALLOW_BLOCKIO2_PIPELINE 1u
 
 #endif /* NETCLONE_HARDWARE_POLICY_H */

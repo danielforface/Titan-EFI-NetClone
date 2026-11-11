@@ -183,6 +183,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_READY_TTL_MS 15000u
 #define NETCLONE_MAX_CLIENTS 128u
 STATIC UINT32 gNcVerification = 1u;
+STATIC BOOLEAN gNcAsyncRequested = FALSE;
 #define NETCLONE_MAX_CONCURRENT_TFTP 64u
 #include "NetCloneGovernor.h"
 #include "NetCloneProgress.h"
@@ -2946,10 +2947,9 @@ STATIC EFI_STATUS NetCloneAsyncDiskInit(
   D->BlockIo2 = NULL;
   D->Event = NULL;
 
-  /* Explicit safety gate. Async BlockIo2 in-flight backpressure can stop the
-   * reorder drain before a sequenced packet has been committed. Disable the
-   * pipeline until it has a properly resumable per-packet state machine. */
-  if (NETCLONE_ALLOW_BLOCKIO2_PIPELINE == 0u)
+  /* Compile-time and operator opt-in. No direct NVMe MMIO or controller
+   * reset; use the firmware-owned BlockIo2 protocol only. */
+  if (NETCLONE_ALLOW_BLOCKIO2_PIPELINE == 0u || !gNcAsyncRequested)
     return EFI_SUCCESS;
 
   Status = gBS->HandleProtocol(DiskHandle, &gEfiBlockIo2ProtocolGuid, (VOID **)&D->BlockIo2);
@@ -2988,6 +2988,11 @@ STATIC VOID NetCloneAsyncDiskClose(IN OUT NETCLONE_ASYNC_DISK *D)
     D->Event = NULL;
   }
   D->BlockIo2 = NULL;
+  if (D->InFlight)
+  {
+    Print(L"FATAL_BLOCKIO2_LIFETIME: cannot close event while DMA is outstanding.\n");
+    for (;;) gBS->Stall(1000000u);
+  }
   D->InFlight = FALSE;
   D->InFlightBytes = 0;
   D->InFlightStartBytes = 0;
@@ -3021,9 +3026,14 @@ STATIC EFI_STATUS NetCloneAsyncDiskPollComplete(
   }
 
   Status = D->Token.TransactionStatus;
+  if (Status == EFI_NOT_READY)
+    return EFI_NOT_READY;
   if (!EFI_ERROR(Status))
   {
-    *InOutCommittedBytes += D->InFlightBytes;
+    if (*InOutCommittedBytes != D->InFlightStartBytes)
+      Status = EFI_COMPROMISED_DATA;
+    else
+      *InOutCommittedBytes += D->InFlightBytes;
   }
 
   D->InFlight = FALSE;
@@ -3052,7 +3062,12 @@ STATIC EFI_STATUS NetCloneAsyncDiskSubmit(
   }
 
   BlockSize = D->BlockIo->Media->BlockSize;
-  if ((BlockSize == 0) || ((BufferSize % BlockSize) != 0))
+  if ((BlockSize == 0) || ((BufferSize % BlockSize) != 0) ||
+      (StartBytes % (UINT64)BlockSize) != 0ull || BufferSize == 0u ||
+      D->BlockIo->Media->LastBlock == ~(UINT64)0 ||
+      D->BlockIo->Media->LastBlock + 1ull > (~(UINT64)0)/(UINT64)BlockSize ||
+      StartBytes > (D->BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize ||
+      BufferSize > (D->BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize - StartBytes)
   {
     return EFI_BAD_BUFFER_SIZE;
   }
@@ -11779,6 +11794,131 @@ STATIC EFI_STATUS NetCloneClientSendFeedback(IN EFI_UDP4_PROTOCOL *Udp4,
       (UINT16)NETCLONE_CTRL_PORT, Msg, sizeof(Msg));
 }
 
+
+/* A BlockIo2 buffer must remain immutable and allocated until token complete.
+ * The receiver can continue polling UDP into its RX tank and assembling
+ * the next buffer while the previous BlockIo2 write is outstanding.
+ *
+ * When the second buffer fills before the first write completes, wait for
+ * disk completion without consuming/reordering another packet: the current
+ * sequence remains owned by its reorder slot. RX callbacks still progress.
+ */
+#define NC_ASYNC_DISK_WAIT_US 30000000ull
+
+STATIC EFI_STATUS NetCloneAsyncDiskWaitForCommit(
+    IN OUT NETCLONE_ASYNC_DISK *D,
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT UINT64 *Committed,
+    IN OUT NETCLONE_BUFFER **Reserve,
+    IN OUT NETCLONE_BUFFER **Held)
+{
+  EFI_STATUS S;
+  UINT64 Begin;
+  if (D == NULL || Committed == NULL || Reserve == NULL || Held == NULL)
+    return EFI_INVALID_PARAMETER;
+  Begin = NetCloneGetTimeUs();
+  while (D->InFlight)
+  {
+    S = NetCloneAsyncDiskPollComplete(D, Udp4, Committed);
+    if (S == EFI_NOT_READY)
+    {
+      if (NetCloneGetTimeUs() - Begin >= NC_ASYNC_DISK_WAIT_US)
+      {
+        /* BlockIo2 has no cancellation primitive. The firmware may still be
+         * reading the DMA buffer, so freeing it or falling back to BlockIo
+         * here is unsafe. Require a deliberate power cycle, not fake success. */
+        Print(L"\nFATAL_BLOCKIO2_TIMEOUT: no completion after 30s.\n");
+        Print(L"DMA buffer retained; power-cycle station (clone incomplete).\n");
+        for (;;) gBS->Stall(1000000u);
+      }
+      gBS->Stall(100u);
+      continue;
+    }
+    if (EFI_ERROR(S))
+      return S;
+  }
+  if (*Held != NULL)
+  {
+    if (*Reserve != NULL)
+      return EFI_COMPROMISED_DATA;
+    *Reserve = *Held;
+    *Held = NULL;
+  }
+  return EFI_SUCCESS;
+}
+
+/* One function owns all flush transitions, both DATA and v2 ZERO.
+ * A successful submission increases scheduled bytes, not committed bytes.
+ * The immutable write buffer remains held until the completion callback.
+ * A full second buffer waits for the first completion with network polling;
+ * it never discards a staged reorder packet on backpressure. */
+STATIC EFI_STATUS NetCloneReceiveFlushBuffer(
+    IN OUT NETCLONE_ASYNC_DISK *Async,
+    IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT NETCLONE_BUFFER **Fill,
+    IN OUT NETCLONE_BUFFER **Spare,
+    IN OUT NETCLONE_BUFFER **Reserve,
+    IN OUT NETCLONE_BUFFER **Held,
+    IN OUT UINTN *FillBytes,
+    IN UINTN FlushBytes,
+    IN OUT UINT64 *Scheduled,
+    IN OUT UINT64 *Committed)
+{
+  EFI_STATUS S;
+  UINTN Tail;
+  if (Async == NULL || BlockIo == NULL || BlockIo->Media == NULL ||
+      Fill == NULL || *Fill == NULL || Spare == NULL ||
+      Reserve == NULL || Held == NULL || FillBytes == NULL ||
+      Scheduled == NULL || Committed == NULL)
+    return EFI_INVALID_PARAMETER;
+  if (FlushBytes == 0u || FlushBytes > *FillBytes ||
+      FlushBytes % BlockIo->Media->BlockSize != 0u ||
+      FlushBytes > (*Fill)->Size)
+    return EFI_BAD_BUFFER_SIZE;
+  Tail = *FillBytes - FlushBytes;
+  if (Async->BlockIo2 == NULL)
+  {
+    if (*Scheduled != *Committed)
+      return EFI_COMPROMISED_DATA;
+    S = NetCloneWriteBlocksSliced(BlockIo, Committed,
+                                (*Fill)->Aligned, FlushBytes, Udp4);
+    if (EFI_ERROR(S)) return S;
+    *Scheduled = *Committed;
+    if (Tail != 0u)
+      CopyMem((*Fill)->Aligned, (UINT8 *)(*Fill)->Aligned + FlushBytes, Tail);
+    *FillBytes = Tail;
+    return EFI_SUCCESS;
+  }
+  if (Async->InFlight)
+  {
+    /* Advertise high pressure before waiting for disk; server AIMD should
+     * slow down. Polling continues to deliver RX completion notifications. */
+    (VOID)NetCloneClientSendFeedback(Udp4, 0ull, 95u,
+                                   gNetCloneClientNackRequests, *Committed, 0u);
+    S = NetCloneAsyncDiskWaitForCommit(Async, Udp4, Committed, Reserve, Held);
+    if (EFI_ERROR(S)) return S;
+  }
+  if (*Held != NULL || *Spare == NULL || *Reserve == NULL ||
+      *Scheduled != *Committed)
+    return EFI_COMPROMISED_DATA;
+  if (Tail > (*Spare)->Size)
+    return EFI_BUFFER_TOO_SMALL;
+  if (Tail != 0u)
+    CopyMem((*Spare)->Aligned, (UINT8 *)(*Fill)->Aligned + FlushBytes, Tail);
+  S = NetCloneAsyncDiskSubmit(Async, Udp4, *Scheduled,
+                              (*Fill)->Aligned, FlushBytes);
+  if (EFI_ERROR(S))
+    return S; /* no sync fallback after a failed async submission */
+  *Scheduled += FlushBytes;
+  *Held = *Fill;
+  *Fill = *Spare;
+  *Spare = *Reserve;
+  *Reserve = NULL;
+  *FillBytes = Tail;
+  return EFI_SUCCESS;
+}
+
 STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL *BlockIo, IN EFI_UDP4_PROTOCOL *Udp4)
 {
   EFI_STATUS Status;
@@ -11991,9 +12131,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
 
   // Physical safety: firmware may own the NVMe controller. No controller
   // reset or PCI MMIO during standard restores. Use firmware BlockIo/BlockIo2.
-  Print(L"STORAGE_POLICY=UEFI_BLOCK_IO direct_nvme_mmio=%u async_blockio2=%u\n",
+  Print(L"STORAGE_POLICY=UEFI_BLOCK_IO direct_nvme_mmio=%u async_opt_in=%u\n",
         (UINT32)NETCLONE_ALLOW_DIRECT_NVME_MMIO,
-        (UINT32)NETCLONE_ALLOW_BLOCKIO2_PIPELINE);
+        (UINT32)gNcAsyncRequested);
   // Experimental direct NVMe path is disabled in production builds.
   // If enabled in a controlled hardware test, bind it only to the selected disk.
   // This avoids accidentally writing to the wrong NVMe controller in multi-disk systems.
@@ -12097,7 +12237,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   }
 
   (VOID) NetCloneAsyncDiskInit(&AsyncDisk, DiskHandle, BlockIo);
-
+  Print(L"BLOCKIO2_MODE=%s\n",
+        AsyncDisk.BlockIo2 != NULL ? L"ACTIVE single-flight double-buffer" :
+        (gNcAsyncRequested ? L"UNAVAILABLE fallback SYNC" : L"SYNC"));
   if (gFastNvmeReady)
   {
     AsyncDisk.BlockIo2 = NULL;
@@ -12576,7 +12718,6 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
             UINTN Room = NetBuf->Size - DiskOffset;
             UINTN Take;
             UINTN FlushSize;
-            UINTN Tail;
             if (Room == 0u)
             {
               if (NetBuf->Size % SectorBytes != 0u)
@@ -12584,11 +12725,11 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
                 Status = EFI_BAD_BUFFER_SIZE;
                 goto ExitRun;
               }
-              Status = NetCloneWriteBlocksSliced(
-                  BlockIo, &BytesWritten, NetBuf->Aligned, NetBuf->Size, Udp4);
+              Status = NetCloneReceiveFlushBuffer(
+                  &AsyncDisk, BlockIo, Udp4, &NetBuf, &DiskBuf, &ExtraBuf,
+                  &WriteHoldBuf, &DiskOffset, NetBuf->Size, &BytesScheduled,
+                  &BytesWritten);
               if (EFI_ERROR(Status)) goto ExitRun;
-              BytesScheduled = BytesWritten;
-              DiskOffset = 0u;
               Room = NetBuf->Size;
             }
             Take = RemainingZero < (UINT64)Room ? (UINTN)RemainingZero : Room;
@@ -12600,14 +12741,11 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
             FlushSize = (DiskOffset / SectorBytes) * SectorBytes;
             if (FlushSize < FlushThresholdBytes)
               continue;
-            Tail = DiskOffset - FlushSize;
-            Status = NetCloneWriteBlocksSliced(
-                BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
+            Status = NetCloneReceiveFlushBuffer(
+                &AsyncDisk, BlockIo, Udp4, &NetBuf, &DiskBuf, &ExtraBuf,
+                &WriteHoldBuf, &DiskOffset, FlushSize, &BytesScheduled,
+                &BytesWritten);
             if (EFI_ERROR(Status)) goto ExitRun;
-            BytesScheduled = BytesWritten;
-            if (Tail != 0u)
-              CopyMem(NetBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, Tail);
-            DiskOffset = Tail;
           }
           ZeroRunCount++;
           ReorderValid[RSlot] = FALSE;
@@ -12635,64 +12773,16 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         {
           UINTN BlockSize = BlockIo->Media->BlockSize;
           UINTN FlushSize = (DiskOffset / BlockSize) * BlockSize;
-          UINTN TailBytes = DiskOffset - FlushSize;
-
-          if (FlushSize != 0)
+          if (FlushSize == 0u)
           {
-            if ((AsyncDisk.BlockIo2 != NULL) && (DiskBuf != NULL) && (ExtraBuf != NULL) && !AsyncDisk.InFlight)
-            {
-              Status = NetCloneAsyncDiskSubmit(&AsyncDisk, Udp4, BytesScheduled, NetBuf->Aligned, FlushSize);
-              if (EFI_ERROR(Status))
-              {
-                Status = NetCloneWriteBlocksSliced(BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
-                if (EFI_ERROR(Status))
-                {
-                  Print(L"Disk write failed: %r\n", Status);
-                  goto ExitRun;
-                }
-                BytesScheduled = BytesWritten;
-              }
-              else
-              {
-                BytesScheduled += (UINT64)FlushSize;
-                WriteHoldBuf = NetBuf;
-              }
-            }
-            else if ((AsyncDisk.BlockIo2 != NULL) && AsyncDisk.InFlight)
-            {
-              // Disk is busy; stop consuming in-order payloads until it completes.
-              break;
-            }
-            else
-            {
-              Status = NetCloneWriteBlocksSliced(BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
-              if (EFI_ERROR(Status))
-              {
-                Print(L"Disk write failed: %r\n", Status);
-                goto ExitRun;
-              }
-              BytesScheduled = BytesWritten;
-            }
+            Status = EFI_BAD_BUFFER_SIZE;
+            goto ExitRun;
           }
-          if (TailBytes != 0)
-          {
-            CopyMem(DiskBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, TailBytes);
-          }
-          if ((WriteHoldBuf == NetBuf) && (AsyncDisk.BlockIo2 != NULL))
-          {
-            // Async path: NetBuf is in-flight. Swap in DiskBuf as the new fill buffer,
-            // and keep a third buffer as the next spare.
-            NetBuf = DiskBuf;
-            DiskBuf = ExtraBuf;
-            ExtraBuf = NULL;
-          }
-          else
-          {
-            NETCLONE_BUFFER *Tmp = NetBuf;
-            NetBuf = DiskBuf;
-            DiskBuf = Tmp;
-          }
-          DiskOffset = TailBytes;
+          Status = NetCloneReceiveFlushBuffer(
+                &AsyncDisk, BlockIo, Udp4, &NetBuf, &DiskBuf, &ExtraBuf,
+                &WriteHoldBuf, &DiskOffset, FlushSize, &BytesScheduled,
+                &BytesWritten);
+          if (EFI_ERROR(Status)) goto ExitRun;
         }
 
         CopyMem((UINT8 *)NetBuf->Aligned + DiskOffset, ThisPayload, ThisSize);
@@ -12703,72 +12793,13 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
           UINTN FlushSize = (DiskOffset / BlockSize) * BlockSize;
           if (FlushSize >= FlushThresholdBytes)
           {
-            UINTN TailBytes = DiskOffset - FlushSize;
-
-            if ((AsyncDisk.BlockIo2 != NULL) && (DiskBuf != NULL) && (ExtraBuf != NULL) && !AsyncDisk.InFlight)
-            {
-              Status = NetCloneAsyncDiskSubmit(&AsyncDisk, Udp4, BytesScheduled, NetBuf->Aligned, FlushSize);
-              if (EFI_ERROR(Status))
-              {
-                Status = NetCloneWriteBlocksSliced(BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
-                if (EFI_ERROR(Status))
-                {
-                  Print(L"Disk write failed: %r\n", Status);
-                  goto ExitRun;
-                }
-                BytesScheduled = BytesWritten;
-
-                if (TailBytes != 0)
-                {
-                  CopyMem(NetBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, TailBytes);
-                }
-                DiskOffset = TailBytes;
-              }
-              else
-              {
-                BytesScheduled += (UINT64)FlushSize;
-                WriteHoldBuf = NetBuf;
-
-                if (TailBytes != 0)
-                {
-                  CopyMem(DiskBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, TailBytes);
-                }
-
-                NetBuf = DiskBuf;
-                DiskBuf = ExtraBuf;
-                ExtraBuf = NULL;
-                DiskOffset = TailBytes;
-              }
-            }
-            else if ((AsyncDisk.BlockIo2 != NULL) && AsyncDisk.InFlight)
-            {
-              // Disk is busy; let the outer loop keep receiving while we wait.
-              // Stop consuming in-order payloads for now.
-              break;
-            }
-            else
-            {
-              Status = NetCloneWriteBlocksSliced(BlockIo, &BytesWritten, NetBuf->Aligned, FlushSize, Udp4);
-              if (EFI_ERROR(Status))
-              {
-                Print(L"Disk write failed: %r\n", Status);
-                goto ExitRun;
-              }
-              BytesScheduled = BytesWritten;
-
-              if (TailBytes != 0)
-              {
-                CopyMem(NetBuf->Aligned, (UINT8 *)NetBuf->Aligned + FlushSize, TailBytes);
-              }
-              DiskOffset = TailBytes;
-            }
-
-            if (DiskOffset < NetBuf->Size)
-            {
-              ZeroMem((UINT8 *)NetBuf->Aligned + DiskOffset, NetBuf->Size - DiskOffset);
-            }
-
-            Print(L"\rWritten %lu MiB   ", BytesWritten / (1024ull * 1024ull));
+            Status = NetCloneReceiveFlushBuffer(
+                  &AsyncDisk, BlockIo, Udp4, &NetBuf, &DiskBuf, &ExtraBuf,
+                  &WriteHoldBuf, &DiskOffset, FlushSize, &BytesScheduled,
+                  &BytesWritten);
+            if (EFI_ERROR(Status)) goto ExitRun;
+            Print(L"\rWritten %lu MiB (scheduled=%lu MiB)   ",
+                  BytesWritten >> 20, BytesScheduled >> 20);
           }
         }
 
@@ -12828,29 +12859,24 @@ ExitRun:
   };
 
   // If an async disk write is in-flight, wait for it to complete while polling the network.
-  while (!EFI_ERROR(Status) && AsyncDisk.InFlight)
+  if (AsyncDisk.InFlight)
   {
-    EFI_STATUS Ds = NetCloneAsyncDiskPollComplete(&AsyncDisk, Udp4, &BytesWritten);
-    if (Ds == EFI_NOT_READY)
-    {
-      gBS->Stall(0);
-      continue;
-    }
+    EFI_STATUS Ds = NetCloneAsyncDiskWaitForCommit(
+        &AsyncDisk, Udp4, &BytesWritten, &ExtraBuf, &WriteHoldBuf);
     if (EFI_ERROR(Ds))
     {
-      Print(L"Disk async write failed: %r\n", Ds);
+      Print(L"Disk async completion FAILED: %r\n", Ds);
       Status = Ds;
-      break;
-    }
-    if (WriteHoldBuf != NULL)
-    {
-      ExtraBuf = WriteHoldBuf;
-      WriteHoldBuf = NULL;
     }
   }
 
-  // At this point, committed and scheduled bytes should match.
-  BytesScheduled = BytesWritten;
+  // Never hide a scheduled-versus-committed discrepancy.
+  if (!EFI_ERROR(Status) && BytesScheduled != BytesWritten)
+  {
+    Status = EFI_COMPROMISED_DATA;
+    Print(L"ASYNC_COMMIT_LEDGER_MISMATCH scheduled=%lu committed=%lu\n",
+          BytesScheduled, BytesWritten);
+  }
 
   // Flush final buffer: write full blocks, then pad tail (if any) to a block.
   if (!EFI_ERROR(Status) && (DiskOffset != 0))
@@ -12945,10 +12971,10 @@ ExitRun:
     }
   }
 
+  NetCloneAsyncDiskClose(&AsyncDisk);
   NetCloneFreeBuffer(&BufA);
   NetCloneFreeBuffer(&BufB);
   NetCloneFreeBuffer(&BufC);
-  NetCloneAsyncDiskClose(&AsyncDisk);
   if (gFastNvmeReady)
   {
     FastNvmeClose(&gFastNvme);
@@ -13025,6 +13051,24 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
 
   Status = NetCloneAskVerificationPolicy(Key.UnicodeChar);
   if (EFI_ERROR(Status)) return Status;
+
+  if (Key.UnicodeChar == L'3')
+  {
+    EFI_INPUT_KEY StorageChoice;
+    Print(L"\nNetwork receiver storage engine:\n");
+    Print(L"[1] SYNC: firmware BlockIo (baseline)\n");
+    Print(L"[2] ASYNC: opt-in firmware BlockIo2, sync fallback if unavailable\n");
+    Print(L"Choice 1 or 2 (no Enter): ");
+    StorageChoice = NetCloneReadKey();
+    if (StorageChoice.UnicodeChar != L'1' && StorageChoice.UnicodeChar != L'2')
+    {
+      Print(L"Storage choice cancelled; no writes.\n");
+      return EFI_ABORTED;
+    }
+    gNcAsyncRequested = (BOOLEAN)(StorageChoice.UnicodeChar == L'2');
+    Print(L"%c\nSTORAGE_REQUEST=%s\n", StorageChoice.UnicodeChar,
+          gNcAsyncRequested ? L"ASYNC_OPT_IN" : L"SYNC");
+  }
 
   if (Key.UnicodeChar == L'1')
   {
