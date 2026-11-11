@@ -35,6 +35,20 @@ class GuiContract(unittest.TestCase):
         self.assertIn("NcGuiRenderOperator(",GUI)
         self.assertIn("NcGuiContextCommands(",GUI)
         self.assertIn("NcGuiScopeServerSending",GUI)
+    def test_client_has_real_identity_and_source_selection(self):
+        self.assertIn("NcGuiDiskIdentify(",APP)
+        self.assertIn("NcGuiScopeDisk",APP)
+        self.assertIn("NcGuiScopeAuthorize",APP)
+        self.assertIn("NcGuiScopeVolume",APP)
+        self.assertIn("NcGuiScopeImage",APP)
+        self.assertIn("SERIAL UNAVAILABLE",APP)
+        self.assertIn("GUI DISK ID UNAVAILABLE",APP)
+        self.assertIn("NetCloneImageVolumeIsSeparateDisk(",APP)
+    def test_server_cohort_editor_does_not_replace_ready_gate(self):
+        self.assertIn("Stats.GuiEditingCount=SelectingReadyCount;",APP)
+        self.assertIn("NcGuiScopeServerCount",GUI)
+        self.assertIn("ESC CANCELS WITHOUT CHANGING COHORT",GUI)
+        self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
     def test_existing_ready_safeguards_unchanged(self):
         self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
         self.assertIn("NetCloneFreezeCohort(",APP)

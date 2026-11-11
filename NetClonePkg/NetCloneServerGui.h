@@ -35,6 +35,8 @@ typedef struct {
   UINT32 ServerIp;
   UINT32 Ready;
   UINT32 Required;
+  BOOLEAN EditingCount;
+  UINT32 ProposedCount;
   UINT32 TftpActive;
   UINT32 FleetCount;
   UINT32 FlowKbps;

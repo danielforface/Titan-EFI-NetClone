@@ -100,3 +100,29 @@ is still supported for diagnostics. Every destructive disk authorization
 remains exclusively inside the existing firmware selection and W-confirmation
 functions; the painter cannot synthesize it. No mouse required. A real 2D
 GOP framebuffer is drawn without Linux/Windows or a web browser.
+
+## Client workflow completeness and safe cohort editor
+
+CLIENT supports physical disk choice with firmware-reported model, serial,
+sector and capacity; volume selection shows firmware-reported filesystem
+label/used/free; image chooser shows the first-part size but explicitly
+warns that expanded image size is validated later. All original disk/source
+exclusion and W-to-authorize logic remains unchanged. Unknown drive identity
+falls back to the console path before a destructive W, not an invented ID.
+The graphical network receiver shows **disk-confirmed** progress, throttled
+at most once per second to protect UDP receive cadence. The actual BlockIo2
+ASYNC selection remains explicit and opt-in.
+
+SERVER's N cohort editor stays inside GOP: it reflects typed digits, ENTER
+applies the existing bounded READY count, ESC cancels. The fixed bottom
+keyboard bar changes from server idle commands to numeric entry commands
+and to fully disabled buttons while the main sender is in its blocking
+transmission loop. No function in the GUI ever calls disk writes, network
+transmit, or a firmware reboot.
+
+For 2026-quality typography this first pass uses a crisp 2x/3x bitmap
+fallback and a reusable full-screen double-buffered GOP renderer. It does
+not yet claim typographic parity with a desktop TrueType engine: a future
+UTF-8/HII font adapter with tested glyph metrics and optional RTL layout is
+required for non-ASCII labels. Layout is bounded at 800x600..1920x1080,
+with a permanent bottom action key strip and a status/step hierarchy.

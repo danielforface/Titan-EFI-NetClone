@@ -315,6 +315,8 @@ typedef struct
   UINT32 LastRenderTickMs;
   UINT32 DashLastClearTickMs;
   UINT32 DashServerTickMs; /* same time base as READY ClientLastSeen */
+  BOOLEAN GuiEditingCount;
+  UINT32 GuiEnteredCount;
   CHAR16 UiEvent[92];
   BOOLEAN PreflightActive;
   UINT64 PreflightHashedBytes;
@@ -693,6 +695,8 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
   V.ServerIp=NcGuiIp(S->DashServerIp);
   V.Ready=(UINT32)S->DashReadyActive;
   V.Required=(UINT32)S->DashReadyRequired;
+  V.EditingCount=S->GuiEditingCount;
+  V.ProposedCount=S->GuiEnteredCount;
   V.TftpActive=(UINT32)S->DashActiveTftp;
   V.FlowKbps=S->FlowKbps;
   V.PeakBufferPct=S->Governor.PeakBufferPct;
@@ -7495,8 +7499,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           NetCloneServerMaybeRenderDashboard(&Stats);
           continue;
         }
-        if(K.UnicodeChar==L'N' || K.UnicodeChar==L'n' ||
-           K.UnicodeChar==L'C' || K.UnicodeChar==L'c' ||
+        if(K.UnicodeChar==L'C' || K.UnicodeChar==L'c' ||
            K.UnicodeChar==L'D' || K.UnicodeChar==L'd')
         {
           NcServerGuiClose(&gNcGui);
@@ -7535,6 +7538,14 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           SelectingReadyCount = FALSE;
           Print(L"READY count edit cancelled.\n");
         }
+        Stats.GuiEditingCount=SelectingReadyCount;
+        Stats.GuiEnteredCount=(UINT32)ReadyCountEntry;
+        if(gNcGui.Enabled)
+        {
+          Stats.LastRenderTickMs=0u;
+          Stats.ProgressRevision++;
+          NetCloneServerMaybeRenderDashboard(&Stats);
+        }
         continue;
       }
       if (K.UnicodeChar == L'n' || K.UnicodeChar == L'N')
@@ -7542,7 +7553,15 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
         SelectingReadyCount = TRUE;
         ReadyCountEntry = 0;
         ReadyCountHasDigits = FALSE;
+        Stats.GuiEditingCount=TRUE;
+        Stats.GuiEnteredCount=0u;
         Print(L"Required ready client count (1-%u), then Enter: ", (UINT32)NETCLONE_MAX_CLIENTS);
+        if(gNcGui.Enabled)
+        {
+          Stats.LastRenderTickMs=0u;
+          Stats.ProgressRevision++;
+          NetCloneServerMaybeRenderDashboard(&Stats);
+        }
         continue;
       }
       if (K.UnicodeChar == L'r' || K.UnicodeChar == L'R')

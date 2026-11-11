@@ -518,9 +518,22 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
     NcGuiCatalog(G,S,BX,TY,BW,ChartY-TY-10);
   else if (G->Tab==4u)
     NcGuiOperationsPanel(G,S,BX,TY,BW,ChartY-TY-10);
+  if (S->EditingCount)
+  {
+    CHAR8 Value[24];
+    INT32 CX=BX+BW/6, CY=TY+20, CW=BW*2/3, CH=160;
+    NcRect(G,CX,CY,CW,CH,NC_SURFACE2);
+    NcOutline(G,CX,CY,CW,CH,NC_CYAN);
+    NcText(G,CX+18,CY+18,2,"REQUIRED CLIENTS",NC_TEXT,29);
+    NcText(G,CX+18,CY+55,1,"TYPE 1..128  /  ENTER TO APPLY",NC_CYAN,48);
+    NcText(G,CX+18,CY+75,1,"ESC CANCELS WITHOUT CHANGING COHORT",NC_MUTED,52);
+    NcNumber(Value,sizeof(Value),S->ProposedCount);
+    NcText(G,CX+20,CY+102,3,Value,NC_TEXT,8);
+  }
   NcText(G,BX,H-130,1,"LIVE STATUS",NC_CYAN,13);
   NcText(G,BX+92,H-130,1,S->EventText,NC_TEXT,(UINTN)((BW-95)/6));
-  NcGuiCommandBar(G,S->Sending?NcGuiScopeServerSending:NcGuiScopeServerIdle,
+  NcGuiCommandBar(G,S->Sending?NcGuiScopeServerSending:
+                    (S->EditingCount?NcGuiScopeServerCount:NcGuiScopeServerIdle),
                   0u,S->Ready,S->Required,NC_CYAN);
   /* Keyboard-first interface; no mouse is required or shown. */
   return G->Gop->Blt(G->Gop,G->Pixels,EfiBltBufferToVideo,0,0,0,0,G->Width,G->Height,0);
