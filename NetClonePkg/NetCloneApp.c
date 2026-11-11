@@ -5711,9 +5711,16 @@ STATIC VOID NetClonePause(VOID)
     return;
   }
 
+  if(gNcGui.Enabled)
+    NcGuiPresentOperator(NcGuiScopeClientResult,
+       gNcGuiClientRole?"CLIENT / STOPPED":"SERVER / SETUP STOPPED",
+       "NO SUCCESS DECLARED / REVIEW THE DIAGNOSTIC LOG",
+       "ANY KEY ACKNOWLEDGES. NO DISK OPERATION IS AUTOMATIC.",
+       NULL,0u,0ull,0ull,TRUE);
   Print(L"Press any key to continue...\n");
   (VOID) gBS->WaitForEvent(1, &gST->ConIn->WaitForKey, &Index);
   (VOID) gST->ConIn->ReadKeyStroke(gST->ConIn, &Key);
+  if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
 }
 
 STATIC EFI_INPUT_KEY NetCloneReadKey(VOID)
@@ -9040,7 +9047,13 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
           /* Do not hide an unresolved hardware identity inside a GUI.
            * The existing console prints full firmware device paths. */
           NcServerGuiClose(&gNcGui);
-          Print(L"GUI DISK ID UNAVAILABLE: see raw physical path above before W\n");
+          /* GOP pixels may still cover the preceding text-mode identity.
+           * Clear and REPRINT the chosen drive before accepting W. */
+          if(gST!=NULL && gST->ConOut!=NULL)
+            (VOID)gST->ConOut->ClearScreen(gST->ConOut);
+          Print(L"DISK IDENTITY INCOMPLETE: hardware path shown below.\n");
+          NetClonePrintDiskInfo(Candidates[Chosen],CandidateBios[Chosen]);
+          Print(L"GUI DISK ID UNAVAILABLE: verify device path/capacity before W\n");
         }
         else
           NcGuiPresentOperator(NcGuiScopeAuthorize,"DESTRUCTIVE DISK ERASE",

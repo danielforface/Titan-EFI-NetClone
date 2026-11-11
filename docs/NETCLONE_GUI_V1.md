@@ -165,3 +165,15 @@ SCSI INQUIRY exposes a vendor/product string, **not necessarily a serial**.
 Never display an INQUIRY vendor as a physical serial. If NVMe/ATA identify
 does not report both a valid model and serial, destructive confirmation falls
 back to the detailed device-path console instead of inventing identity.
+
+## Final fail-safe text fallback for unidentified physical disks
+
+UEFI GOP pixels can hide earlier console diagnostics. On a selected physical
+drive whose controller cannot prove model **and** serial, the client now
+closes the graphical dialog, clears the video console and **reprints the
+chosen disk's complete existing firmware identity and device path** before
+accepting a separate W. USB/SCSI INQUIRY vendor is not a physical serial.
+No blank or synthetic identifier may be used as evidence for a destructive
+write. The action rail explicitly lists every accepted control including
+invalid-key cancellation, the G console escape during cohort entry, and
+contextual disabled S before quorum.

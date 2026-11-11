@@ -70,14 +70,17 @@ static inline UINTN NcGuiContextCommands(
       NcGuiAppend(Out,&N,"2","RESTORE",TRUE);
       NcGuiAppend(Out,&N,"3","PXE CLIENT",TRUE);
       NcGuiAppend(Out,&N,"4","PXE SERVER",TRUE);
+      NcGuiAppend(Out,&N,"OTHER","CANCEL",TRUE);
       break;
     case NcGuiScopeVerification:
       NcGuiAppend(Out,&N,"1","FAST",TRUE);
       NcGuiAppend(Out,&N,"2","VERIFY",TRUE);
+      NcGuiAppend(Out,&N,"OTHER","CANCEL",TRUE);
       break;
     case NcGuiScopeStorage:
       NcGuiAppend(Out,&N,"1","SYNC DISK",TRUE);
       NcGuiAppend(Out,&N,"2","ASYNC OPT-IN",TRUE);
+      NcGuiAppend(Out,&N,"OTHER","CANCEL",TRUE);
       break;
     case NcGuiScopeDisk:
     case NcGuiScopeVolume:
@@ -114,6 +117,7 @@ static inline UINTN NcGuiContextCommands(
       NcGuiAppend(Out,&N,"0-9","COUNT",TRUE);
       NcGuiAppend(Out,&N,"ENTER","CONFIRM",TRUE);
       NcGuiAppend(Out,&N,"ESC","CANCEL",TRUE);
+      NcGuiAppend(Out,&N,"G","CONSOLE",TRUE);
       break;
     case NcGuiScopeServerSending:
       NcGuiAppend(Out,&N,"--","TRANSFER ACTIVE",FALSE);

@@ -22,9 +22,11 @@ int main(void)
   assert(NcGuiChoiceDisplayKey(NcGuiScopeDisk,9u)=='9');
   assert(NcGuiChoiceDisplayKey(NcGuiScopeAuthorize,0u)=='W');
   N=NcGuiContextCommands(NcGuiScopeLauncher,0,0,1,C);
-  assert(N==4 && enabled(C,N,"1") && enabled(C,N,"4"));
+  assert(N==5 && enabled(C,N,"1") && enabled(C,N,"4") &&
+         enabled(C,N,"OTHER"));
   N=NcGuiContextCommands(NcGuiScopeVerification,0,0,1,C);
-  assert(N==2 && enabled(C,N,"1") && enabled(C,N,"2"));
+  assert(N==3 && enabled(C,N,"1") && enabled(C,N,"2") &&
+         enabled(C,N,"OTHER"));
   N=NcGuiContextCommands(NcGuiScopeDisk,3,0,1,C);
   assert(N==2 && enabled(C,N,"0-2") && enabled(C,N,"OTHER"));
   N=NcGuiContextCommands(NcGuiScopeDisk,10,0,1,C);
@@ -44,7 +46,8 @@ int main(void)
   N=NcGuiContextCommands(NcGuiScopeClientCopy,0,0,0,C);
   assert(N==1 && !enabled(C,N,"--"));
   N=NcGuiContextCommands(NcGuiScopeServerCount,0,0,0,C);
-  assert(enabled(C,N,"ENTER") && enabled(C,N,"ESC"));
+  assert(enabled(C,N,"ENTER") && enabled(C,N,"ESC") &&
+         enabled(C,N,"G"));
   puts("TITAN context keybar: role/state/READY gates 11/11 PASS");
   return 0;
 }

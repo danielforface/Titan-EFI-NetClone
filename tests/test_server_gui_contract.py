@@ -57,6 +57,17 @@ class GuiContract(unittest.TestCase):
         self.assertIn('NcGuiScopeClientCopy',GUI)
         self.assertIn('S->EditingCount?NcGuiScopeServerCount',GUI)
         self.assertIn('GUI DISK ID UNAVAILABLE',APP)
+    def test_missing_identity_reprints_physical_disk_before_w(self):
+        self.assertIn("DISK IDENTITY INCOMPLETE: hardware path shown below",APP)
+        self.assertIn("NetClonePrintDiskInfo(Candidates[Chosen],CandidateBios[Chosen])",APP)
+        self.assertIn("GUI DISK ID UNAVAILABLE",APP)
+        self.assertIn("SERIAL UNAVAILABLE",APP)
+        self.assertIn("USB/SCSI INQUIRY vendor is not a physical serial number",APP)
+    def test_keybar_is_complete_and_context_sensitive(self):
+        self.assertIn("NcGuiCommandBar(",GUI)
+        self.assertIn("NcGuiScopeServerCount",GUI)
+        self.assertIn("NcGuiScopeServerSending",GUI)
+        self.assertIn("NcGuiChoiceDisplayKey(",GUI)
     def test_existing_ready_safeguards_unchanged(self):
         self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
         self.assertIn("NetCloneFreezeCohort(",APP)
