@@ -30,7 +30,7 @@ class GuiContract(unittest.TestCase):
     def test_server_source_wizard_has_distinct_role_palette(self):
         self.assertIn("Screen.IsServer=(BOOLEAN)(Scope!=NcGuiScopeLauncher && !gNcGuiClientRole)",APP)
         self.assertIn('S->IsServer?"TITAN / SERVER":"TITAN / CLIENT"',GUI)
-        self.assertIn("NC_CYAN : NC_COLOR(174,145,255)",GUI)
+        self.assertIn("NC_CYAN : NC_VIOLET",GUI)
     def test_role_aware_keyboard_gui_is_not_destructive(self):
         self.assertIn("NcGuiPresentOperator(NcGuiScopeLauncher",APP)
         self.assertIn("NcGuiPresentOperator(NcGuiScopeStorage",APP)
@@ -97,6 +97,13 @@ class GuiContract(unittest.TestCase):
         self.assertIn("ActiveTftp==0u",APP)
         self.assertIn("FrameUs>50000ull",APP)
         self.assertIn("NcServerGuiSetTab(&gNcGui",APP)
+    def test_adaptive_gui_throttle_never_overrides_transport(self):
+        self.assertIn("SlowTransferUi",APP)
+        self.assertIn("Delta<4000u",APP)
+        self.assertIn("gNcGui.ReducedMotion ? 4000000ull : 1000000ull",APP)
+        self.assertIn("NcServerGuiHasMotion(&gNcGui)",APP)
+        self.assertIn("ActiveTftp==0u",APP)
+        self.assertIn("NetCloneSendImageFileMulticast(",APP)
     def test_existing_ready_safeguards_unchanged(self):
         self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
         self.assertIn("NetCloneFreezeCohort(",APP)

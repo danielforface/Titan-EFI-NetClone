@@ -179,3 +179,16 @@ RAW+SPARSE SHA256-verified restored disk equality. This validates a
 firmware prototype, not throughput or visual parity across all actual GPUs.
 A physical 1/14/50-client field campaign with GUI-on/GUI-off transport timing
 is still required.
+
+## GOP QoS auto-degrade after measured slow frames
+
+A frame over 50ms automatically disables the 4-step sidebar animation for
+this boot. If the server is transmitting multicast under that condition, its
+GOP view is capped at one redraw each 4s, ignoring frequent per-chunk
+progress events. The client capture/restore progress similarly backs off from
+1s to 4s, while disk writes, READY and NACK handling remain untouched.
+Idle/fast firmware retains 1Hz telemetry and immediate keyboard navigation.
+These are firmware-local latency guards, NOT performance claims about actual
+NIC throughput. Full framebuffer recovery also occurs after every 16 render
+requests because firmware text output can invalidate a pixel cache without
+notifying GOP.

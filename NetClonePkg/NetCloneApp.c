@@ -672,7 +672,15 @@ STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
     CopyMem(Screen.Items,Rows,Screen.ItemCount*sizeof(Screen.Items[0]));
   Screen.CommittedBytes=Done;
   Screen.TotalBytes=Total;
-  S=NcGuiRenderOperator(&gNcGui,&Screen);
+  {
+    UINT64 StartPaintUs=NetCloneGetTimeUs();
+    S=NcGuiRenderOperator(&gNcGui,&Screen);
+    if(NetCloneGetTimeUs()-StartPaintUs>50000ull)
+    {
+      gNcGui.ReducedMotion=TRUE;
+      gNcGui.NavAnimating=FALSE;
+    }
+  }
   if(EFI_ERROR(S))
   {
     NcServerGuiClose(&gNcGui);
@@ -685,7 +693,9 @@ STATIC VOID NcGuiClientProgress(CONST CHAR8 *Step,UINT64 Committed,
   UINT64 Now=NetCloneGetTimeUs();
   if(!gNcGuiClientRole || gNcGuiUnsupported) return;
   if(gNcGui.Enabled &&
-     Now-gNcGuiClientLastDrawUs < 1000000ull && Committed!=Total) return;
+     Now-gNcGuiClientLastDrawUs <
+         (gNcGui.ReducedMotion ? 4000000ull : 1000000ull) &&
+     Committed!=Total) return;
   gNcGuiClientLastDrawUs=Now;
   NcGuiPresentOperator(Network?NcGuiScopeClientReceive:NcGuiScopeClientCopy,
                        Step,Network?"PXE NETWORK / DISK WRITE PIPELINE":
@@ -786,16 +796,32 @@ STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Sta
   NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
   gServerTickMs = NowMs;
 
-  if (Stats->LastRenderTickMs == 0 ||
-      (NowMs - Stats->LastRenderTickMs) >= 1000u ||
-      ((NowMs - Stats->LastRenderTickMs) >= 180u &&
-       Stats->ProgressRevision != Stats->LastProgressDrawRevision))
+  /* Expensive firmware GOP may block for tens of milliseconds. During
+   * multicast do not steal transport time from READY/NACK/disk feedback:
+   * a measured slow GUI paints at most every four seconds and ignores
+   * extra ProgressRevision repaint requests. */
+  {
+    BOOLEAN SlowTransferUi=(BOOLEAN)(gNcGui.Enabled &&
+                       gNcGui.ReducedMotion && Stats->McastSending);
+    UINT32 Delta=(UINT32)(NowMs-Stats->LastRenderTickMs);
+    if(Stats->LastRenderTickMs!=0u &&
+       (SlowTransferUi ? (Delta<4000u) :
+        (Delta<1000u && !(Delta>=180u &&
+          Stats->ProgressRevision!=Stats->LastProgressDrawRevision))))
+      return;
+  }
   {
     Stats->LastRenderTickMs = NowMs;
     Stats->LastProgressDrawRevision = Stats->ProgressRevision;
     if(gNcGui.Enabled)
     {
+      UINT64 PaintStart=NetCloneGetTimeUs();
       EFI_STATUS P=NcGuiRenderServer(Stats);
+      if(NetCloneGetTimeUs()-PaintStart>50000ull)
+      {
+        gNcGui.ReducedMotion=TRUE;
+        gNcGui.NavAnimating=FALSE;
+      }
       if(EFI_ERROR(P))
       {
         NcServerGuiClose(&gNcGui);
