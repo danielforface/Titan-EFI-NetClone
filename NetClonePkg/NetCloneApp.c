@@ -314,6 +314,7 @@ typedef struct
 
   UINT32 LastRenderTickMs;
   UINT32 DashLastClearTickMs;
+  UINT32 DashServerTickMs; /* same time base as READY ClientLastSeen */
   CHAR16 UiEvent[92];
   BOOLEAN PreflightActive;
   UINT64 PreflightHashedBytes;
@@ -667,7 +668,7 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
     {
       CONST NETCLONE_SERVER_CLIENT *C=&S->Clients[I];
       if(C->Active && C->ReadySeen &&
-         (UINT32)(Tick-C->ReadyLastSeenMs)<=NETCLONE_READY_TTL_MS)
+         (UINT32)(S->DashServerTickMs-C->ReadyLastSeenMs)<=NETCLONE_READY_TTL_MS)
         V.Fleet[Count++].Ipv4=NcGuiIp(C->Ip);
     }
   }
@@ -7234,6 +7235,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     HasKey = FALSE;
 
     gServerTickMs = TickMs;
+    Stats.DashServerTickMs = TickMs;
     Quiet = (gServerStats != NULL && gServerStats->DashboardEnabled && !gServerStats->Verbose);
 
     // Poll sockets.
