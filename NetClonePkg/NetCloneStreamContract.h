@@ -40,10 +40,12 @@ static inline BOOLEAN NcStreamAcceptCalibration(BOOLEAN RealStreamStarted)
 }
 
 static inline BOOLEAN NcStreamMayEnterRealFromCalibration(
-    BOOLEAN RealStreamStarted, UINT64 PacketSeq, UINT64 ExpectedSeq)
+    BOOLEAN CalibrationSeen, BOOLEAN RealStreamStarted)
 {
-  return (BOOLEAN)(!RealStreamStarted && PacketSeq == 0ull &&
-                   ExpectedSeq != 0ull);
+  /* Start real streaming even if the initial real Seq0 is dropped: accept
+   * the first non-calibration packet and reorder from expected real Seq0.
+   * Once real streaming has started the transition is irreversible. */
+  return (BOOLEAN)(CalibrationSeen && !RealStreamStarted);
 }
 
 #define NC_STREAM_LENGTH_ANNOUNCEMENTS 3u
