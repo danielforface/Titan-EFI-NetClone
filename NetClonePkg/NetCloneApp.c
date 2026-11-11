@@ -153,7 +153,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 // Optional pause before starting the real multicast stream so clients can reset buffers
 // without dropping the first real packets.
 #define NETCLONE_PRE_STREAM_DELAY_US 500000u
-#define NETCLONE_EOF_REPAIR_GRACE_US 5000000ull
+#define NETCLONE_EOF_REPAIR_GRACE_US 60000000ull
 #define NETCLONE_REAL_STREAM_STALL_ABORT_US 120000000ull
 /* After stream start: probe the first missing tail seq even if no higher
  * packet has been received (NACK gap detection cannot catch that case). */
@@ -3713,6 +3713,35 @@ STATIC VOID NetClonePrintDigest(IN CONST UINT8 Digest[NC_SHA256_BYTES])
   Print(L"IMAGE_EXPANDED_SHA256=%s\n", Value);
 }
 
+
+/* Transfer must remain repairable until every frozen READY receiver has
+ * acknowledged an exact-length disk Flush, or until the hard repair limit.
+ * No lease and no DHCP-only client may satisfy this completion predicate. */
+STATIC BOOLEAN NetCloneCohortFullyFlushed(IN CONST NETCLONE_SERVER_STATS *S)
+{
+  UINTN I, J;
+  if (S == NULL || S->AuthorizedCount == 0u || S->FleetImageBytes == 0ull)
+    return FALSE;
+  for (I = 0u; I < S->AuthorizedCount; I++)
+  {
+    BOOLEAN Done = FALSE;
+    UINT32 Key = S->AuthorizedClientKeys[I];
+    for (J = 0u; J < NC_GOV_MAX_PEERS; J++)
+    {
+      CONST NC_GOV_PEER *Peer = &S->Governor.Peers[J];
+      if (Peer->InUse && Peer->Key == Key && Peer->HasWriteProgress &&
+          NcProgressIsFlushed(Peer->CommittedBytes, S->FleetImageBytes,
+                              Peer->ProgressFlags))
+      {
+        Done = TRUE;
+        break;
+      }
+    }
+    if (!Done) return FALSE;
+  }
+  return TRUE;
+}
+
 // החלף את הפונקציה הקיימת בקוד המשודרג הזה:
 STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     IN EFI_UDP4_PROTOCOL *Udp4,
@@ -4485,6 +4514,12 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         UINT64 NowUs = NetCloneGetTimeUs();
         NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
         (VOID) Udp4->Poll(Udp4);
+        if (NetCloneCohortFullyFlushed(Stats))
+        {
+          Print(L"COHORT_FLUSHED: all %u receivers committed and flushed\n",
+                Stats->AuthorizedCount);
+          break;
+        }
         if (NowUs >= NextRepeatUs)
         {
           EofStatus = NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT,
@@ -4498,6 +4533,16 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           NextRepeatUs = NowUs + 250000ull;
         }
         gBS->Stall(1000);
+      }
+      if (!EFI_ERROR(Status) && Stats != NULL &&
+          Stats->AuthorizedCount != 0u &&
+          !NetCloneCohortFullyFlushed(Stats))
+      {
+        Status = EFI_TIMEOUT;
+        UnicodeSPrint(Stats->UiEvent, sizeof(Stats->UiEvent),
+                     L"REPAIR_GRACE_EXPIRED: not all receivers flushed");
+        Stats->ProgressRevision++;
+        Print(L"REPAIR_GRACE_EXPIRED: no fleet completion\n");
       }
     }
   }
@@ -11717,6 +11762,8 @@ STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 Missing
 STATIC UINT64 gNetCloneNackGapSeq = ~(UINT64)0;
 STATIC UINT64 gNetCloneNackGapFirstUs = 0;
 STATIC UINT64 gNetCloneNackLastBurstUs = 0;
+#define NETCLONE_NACK_BURST_GAP_US 50000ull
+#define NETCLONE_NACK_BURST_MAX 12u
 
 STATIC VOID NetCloneClientSendSelectiveNacks(
     IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 FirstMissing, IN UINT64 Highest,
@@ -11739,17 +11786,17 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
     return;
   }
 
-  // Give the firmware 10ms to reorder late packets, and never request the
-  // same loss window more frequently than once every 200ms.
+  // Give the firmware 10ms to reorder late packets; bound repairs to
+  // a 12-message burst every 50ms while the server retains the cache.
   if (NowUs - gNetCloneNackGapFirstUs < 10000ull ||
       (gNetCloneNackLastBurstUs != 0 &&
-       NowUs - gNetCloneNackLastBurstUs < 200000ull))
+       NowUs - gNetCloneNackLastBurstUs < NETCLONE_NACK_BURST_GAP_US))
     return;
 
   Span = Highest - FirstMissing;
-  if (Span > 16ull)
-    Span = 16ull;
-  for (Offset = 0; Offset < (UINTN)Span && Requests < 4u; Offset++)
+  if (Span > 64ull)
+    Span = 64ull;
+  for (Offset = 0; Offset < (UINTN)Span && Requests < NETCLONE_NACK_BURST_MAX; Offset++)
   {
     UINT64 Want = FirstMissing + (UINT64)Offset;
     UINTN Slot = (ReorderBase + Offset) & ((UINTN)NETCLONE_RX_REORDER_WINDOW - 1u);
