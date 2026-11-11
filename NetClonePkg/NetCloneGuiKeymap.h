@@ -36,6 +36,14 @@ typedef struct {
   BOOLEAN Enabled; /* disabled entries remain visible but NOT active */
 } NC_GUI_COMMAND;
 #define NC_GUI_COMMAND_CAP 12u
+static inline char NcGuiChoiceDisplayKey(NC_GUI_SCOPE Scope, UINT32 Index)
+{
+  if(Scope==NcGuiScopeAuthorize) return 'W';
+  if(Scope==NcGuiScopeLauncher || Scope==NcGuiScopeVerification ||
+     Scope==NcGuiScopeStorage)
+    return (char)('1'+Index);
+  return (char)('0'+Index);
+}
 static inline VOID NcGuiAppend(NC_GUI_COMMAND *Out, UINTN *Count,
                                const char *Key, const char *Label,
                                BOOLEAN Enabled)

@@ -8727,7 +8727,7 @@ STATIC BOOLEAN NcGuiDiskIdentify(IN EFI_HANDLE Handle,
           NcGuiAscii(Model,ModelCap,WModel);
           NcGuiAscii(Serial,SerialCap,WSerial);
           FreePages(Raw,EFI_SIZE_TO_PAGES(4096u));
-          return TRUE;
+          return (BOOLEAN)(Model[0]!=0 && Serial[0]!=0);
         }
         FreePages(Raw,EFI_SIZE_TO_PAGES(4096u));
       }
@@ -8747,7 +8747,7 @@ STATIC BOOLEAN NcGuiDiskIdentify(IN EFI_HANDLE Handle,
         NcAtaString(Raw+20u,20u,WSerial,21u);
         NcGuiAscii(Model,ModelCap,WModel);
         NcGuiAscii(Serial,SerialCap,WSerial);
-        return TRUE;
+        return (BOOLEAN)(Model[0]!=0 && Serial[0]!=0);
       }
     }
     if(CompareGuid(&Di->Interface,&gEfiDiskInfoUsbInterfaceGuid) ||
@@ -8756,11 +8756,11 @@ STATIC BOOLEAN NcGuiDiskIdentify(IN EFI_HANDLE Handle,
       UINT8 Raw[96];UINT32 Size=sizeof(Raw);
       if(!EFI_ERROR(Di->Inquiry(Di,Raw,&Size)) && Size>=36u)
       {
-        NcTrimAscii(Raw+8u,8u,WSerial,21u);
         NcTrimAscii(Raw+16u,16u,WModel,41u);
         NcGuiAscii(Model,ModelCap,WModel);
-        NcGuiAscii(Serial,SerialCap,WSerial);
-        return TRUE;
+        AsciiSPrint(Serial,SerialCap,"SERIAL UNAVAILABLE");
+        /* USB/SCSI INQUIRY vendor is not a physical serial number. */
+        return FALSE;
       }
     }
   }

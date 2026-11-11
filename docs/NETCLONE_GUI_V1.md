@@ -151,3 +151,17 @@ NVMe/SATA target with valid firmware identity, the graphical W screen is
 captured as separate framebuffer evidence. Client progress is allowed to
 reopen GOP after the W confirmation, so the fallback does not permanently
 turn off graphics on an otherwise supported display.
+
+## Display/authorization identity correctness
+
+The row number shown on the CLIENT initial role/verification/storage screens
+matches the actual accepted key 1..4 or 1..2, while disk/image/volume rows
+show zero-based 0..9. A destructive confirmation row is explicitly W. These
+labels derive from one pure-C keyboard mapping used by both the firmware GOP
+renderer and host-native CI regression tests. No keyboard binding is merely
+painted as a decoration.
+
+SCSI INQUIRY exposes a vendor/product string, **not necessarily a serial**.
+Never display an INQUIRY vendor as a physical serial. If NVMe/ATA identify
+does not report both a valid model and serial, destructive confirmation falls
+back to the detailed device-path console instead of inventing identity.

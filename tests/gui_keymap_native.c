@@ -14,6 +14,13 @@ int main(void)
 {
   NC_GUI_COMMAND C[NC_GUI_COMMAND_CAP];
   UINTN N;
+  assert(NcGuiChoiceDisplayKey(NcGuiScopeLauncher,0u)=='1');
+  assert(NcGuiChoiceDisplayKey(NcGuiScopeLauncher,3u)=='4');
+  assert(NcGuiChoiceDisplayKey(NcGuiScopeVerification,0u)=='1');
+  assert(NcGuiChoiceDisplayKey(NcGuiScopeStorage,1u)=='2');
+  assert(NcGuiChoiceDisplayKey(NcGuiScopeDisk,0u)=='0');
+  assert(NcGuiChoiceDisplayKey(NcGuiScopeDisk,9u)=='9');
+  assert(NcGuiChoiceDisplayKey(NcGuiScopeAuthorize,0u)=='W');
   N=NcGuiContextCommands(NcGuiScopeLauncher,0,0,1,C);
   assert(N==4 && enabled(C,N,"1") && enabled(C,N,"4"));
   N=NcGuiContextCommands(NcGuiScopeVerification,0,0,1,C);

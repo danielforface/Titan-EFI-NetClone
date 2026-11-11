@@ -376,7 +376,7 @@ EFI_STATUS NcGuiRenderOperator(NC_SERVER_GUI *G,
     const NC_GUI_FLOW_ITEM *E=&S->Items[I];
     CHAR8 Index[4];
     if(Y+RowH>H-125) break;
-    Index[0]=(CHAR8)('0'+I);Index[1]=0;
+    Index[0]=(CHAR8)NcGuiChoiceDisplayKey(S->Scope,I);Index[1]=0;
     NcRect(G,X+20,Y,PanelW-40,RowH-4,
            (I&1u)?NC_SURFACE:NC_SURFACE2);
     NcRect(G,X+26,Y+7,24,22,NC_BORDER);
