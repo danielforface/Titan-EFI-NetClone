@@ -12029,6 +12029,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINT64 LastTailNackUs;
   UINT32 TailProbeCount;
   UINT64 ZeroRunCount;
+  UINT64 LateCalibrationDropCount;
+  BOOLEAN StaleRealStartLogged;
   UINT64 LastReadySentUs;
   UINT64 LastFeedbackSentUs;
   UINT64 WorkerPollCalls;
@@ -12097,6 +12099,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   LastTailNackUs = 0ull;
   TailProbeCount = 0u;
   ZeroRunCount = 0ull;
+  LateCalibrationDropCount = 0ull;
+  StaleRealStartLogged = FALSE;
   LastReadySentUs = 0;
   LastFeedbackSentUs = 0;
   gNetCloneClientNackRequests = 0u;
@@ -12503,8 +12507,19 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       }
 
       // --- Calibration Mode ---
-      if (DataSize == 0xFFFFFFFF)
+      if (DataSize == NETCLONE_CALIB_MAGIC_SIZE)
       {
+        /* Late calibration frames and retransmissions may arrive long after
+         * sequence zero of the real restore. Never use them to change the
+         * real reorder window, disk offset or expected sequence. */
+        if (!NcStreamAcceptCalibration(RealStreamStarted))
+        {
+          LateCalibrationDropCount++;
+          if (LateCalibrationDropCount == 1ull)
+            Print(L"STALE_CALIBRATION_IGNORED: real restore is active\n");
+          NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+          continue;
+        }
         StreamActive = TRUE;
         CalibTotal++;
 
@@ -12584,34 +12599,42 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         }
       }
 
-      // --- Real Stream start marker ---
-      if (Seq == 0 && ExpectedSeq != 0)
+      /* Real DATA/ZERO/EOF without a valid exact-length declaration must
+       * not touch the destination disk. The length is announced before the
+       * first real packet; never interpret calibration as that declaration. */
+      if (ExpectedImageBytes == 0ull)
       {
-        // Keep this short; console printing during the transition can drop early packets.
-        Print(L"\nREAL STREAM STARTED\n");
+        Status = EFI_COMPROMISED_DATA;
+        Print(L"REAL_STREAM_WITHOUT_LENGTH: refusing destructive restore\n");
+        NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+        goto ExitRun;
+      }
 
-        while (AsyncDisk.InFlight)
+      /* A duplicate real Seq=0 MUST NOT reset a transfer already in progress.
+       * Previously this could zero all ledgers on a delayed retransmission,
+       * while leaving physical disk writes in place. */
+      if (RealStreamStarted && Seq == 0ull && ExpectedSeq != 0ull &&
+          !StaleRealStartLogged)
+      {
+        Print(L"STALE_REAL_START_IGNORED: seq=0 expected=%lu (no reset)\n", ExpectedSeq);
+        StaleRealStartLogged = TRUE;
+      }
+
+      // Transition calibration -> real stream at most once per receiver run.
+      if (NcStreamMayEnterRealFromCalibration(RealStreamStarted, Seq, ExpectedSeq))
+      {
+        /* Calibration performs no disk writes. A nonzero byte ledger or
+         * pending BlockIo2 operation here means we would overwrite existing
+         * data if we reset. Fail closed instead of trying to recover. */
+        if (AsyncDisk.InFlight || BytesScheduled != 0ull || BytesWritten != 0ull ||
+            DiskOffset != 0u || WriteHoldBuf != NULL)
         {
-          EFI_STATUS Ds = NetCloneAsyncDiskPollComplete(&AsyncDisk, Udp4, &BytesWritten);
-          if (Ds == EFI_NOT_READY)
-          {
-            gBS->Stall(0);
-            continue;
-          }
-          if (EFI_ERROR(Ds))
-          {
-            Print(L"Disk async write failed: %r\n", Ds);
-            Status = Ds;
-            goto ExitRun;
-          }
-          if (WriteHoldBuf != NULL)
-          {
-            ExtraBuf = WriteHoldBuf;
-            WriteHoldBuf = NULL;
-          }
+          Status = EFI_COMPROMISED_DATA;
+          Print(L"REAL_EPOCH_RESET_REFUSED: disk state already active\n");
+          NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+          goto ExitRun;
         }
-        BytesScheduled = BytesWritten;
-
+        Print(L"\nREAL STREAM STARTED (calibration state discarded)\n");
         ExpectedSeq = 0;
         BytesWritten = 0;
         BytesScheduled = 0;
@@ -12628,6 +12651,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         NcSha256Init(&ReceivedSha);
         LastTailNackUs = 0ull;
         TailProbeCount = 0u;
+        ZeroRunCount = 0ull;
+        StaleRealStartLogged = FALSE;
         ZeroMem(ReorderValid, (UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(BOOLEAN));
       }
       if (!StreamActive)

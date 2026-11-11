@@ -26,6 +26,24 @@ int main(void) {
   assert(NcStreamDiskHasExactLength(1024, 1024));
   assert(NC_STREAM_LENGTH_MARKER == 0xFFFFFFFDu);
 
+  /* State-machine regression: an old calibration packet or a duplicated
+   * Seq0 cannot roll back the receiver after real writes have started. */
+  assert(NcStreamAcceptCalibration(FALSE));
+  assert(!NcStreamAcceptCalibration(TRUE));
+  assert(NcStreamMayEnterRealFromCalibration(FALSE, 0u, 50u));
+  assert(!NcStreamMayEnterRealFromCalibration(FALSE, 0u, 0u));
+  assert(!NcStreamMayEnterRealFromCalibration(FALSE, 1u, 50u));
+  assert(!NcStreamMayEnterRealFromCalibration(TRUE, 0u, 50u));
+  assert(!NcStreamMayEnterRealFromCalibration(TRUE, 0u, UINT64_MAX));
+  assert(!NcStreamMayEnterRealFromCalibration(TRUE, 50u, 50u));
+
+  /* Thousands of duplicate stale starts do not change the one-way rule. */
+  for (UINT64 OldSeq = 0ull; OldSeq < 2048ull; OldSeq++)
+  {
+    assert(!NcStreamAcceptCalibration(TRUE));
+    assert(!NcStreamMayEnterRealFromCalibration(TRUE, OldSeq, 2048ull));
+  }
+
   puts("NetClone exact stream size contract: PASS");
   return 0;
 }

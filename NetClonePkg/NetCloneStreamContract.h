@@ -30,6 +30,22 @@ typedef uint8_t BOOLEAN;
  * Only peers with READY protocol v2 may join such a stream. */
 #define NC_STREAM_ZERO_1M_MARKER 0xFFFFFFFCu
 #define NC_STREAM_ZERO_1M_BYTES (1024u * 1024u)
+/* Calibration and real data reuse the same 64-bit sequence space. Real
+ * transfer start may reset the calibration-only reorder state ONCE, never
+ * in response to a repeated sequence-0 packet after real bytes were staged.
+ * Delayed calibration must not advance the real expected sequence. */
+static inline BOOLEAN NcStreamAcceptCalibration(BOOLEAN RealStreamStarted)
+{
+  return (BOOLEAN)(!RealStreamStarted);
+}
+
+static inline BOOLEAN NcStreamMayEnterRealFromCalibration(
+    BOOLEAN RealStreamStarted, UINT64 PacketSeq, UINT64 ExpectedSeq)
+{
+  return (BOOLEAN)(!RealStreamStarted && PacketSeq == 0ull &&
+                   ExpectedSeq != 0ull);
+}
+
 #define NC_STREAM_LENGTH_ANNOUNCEMENTS 3u
 #define NC_STREAM_LENGTH_GAP_US 10000u
 

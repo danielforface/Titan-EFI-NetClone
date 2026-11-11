@@ -437,3 +437,17 @@ even if VERIFY mode will subsequently read back hundreds of gigabytes for
 SHA256. Otherwise the server can expire its EOF repair window while the disk
 is being scanned for crypto. The server must never represent FLUSHED as
 cryptographic verification or sender authentication.
+
+### Receiver stream-epoch hardening — delayed calibration/Seq0 replay (11 Nov 2026)
+
+The calibration and real data streams share the same sequence namespace.
+Late calibration frames may arrive after real disk writes, and real sequence
+zero may be retransmitted. Prior to this hardening, calibration packets could
+advance the real reorder cursor, and a duplicate real Seq0 could reset all
+write/sequence ledgers and start overwriting the disk. The receiver now
+rejects calibration once real traffic has begun, allows the calibration ->
+real transition only before the first real packet, and refuses any reset if
+bytes are scheduled/committed or BlockIo2 is active. Missing exact expanded
+length fails before writing. No change to the Multicast/READY wire protocol.
+Native phase predicates and source-control tests cover the boundaries; the
+real end-to-end QEMU gate remains mandatory for the exact new HEAD.
