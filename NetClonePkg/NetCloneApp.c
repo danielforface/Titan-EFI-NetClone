@@ -5636,6 +5636,22 @@ STATIC EFI_STATUS NetCloneAskVerificationPolicy(IN CHAR16 Operation)
   if (Operation == L'4') Print(L"Server VERIFY checks source; clients choose read-back independently.\n");
   if (Operation == L'3') Print(L"Client VERIFY compares received bytes to read-back (NOT sender authentication).\n");
   Print(L"Choose 1 or 2 (explicit, no Enter): ");
+  {
+    NC_GUI_FLOW_ITEM Rows[2];
+    ZeroMem(Rows,sizeof(Rows));
+    AsciiSPrint(Rows[0].Title,sizeof(Rows[0].Title),"FAST / NO SHA256");
+    AsciiSPrint(Rows[0].Description,sizeof(Rows[0].Description),
+               "Structural checks, sector bounds and flush remain mandatory");
+    AsciiSPrint(Rows[1].Title,sizeof(Rows[1].Title),"VERIFY / SHA256");
+    AsciiSPrint(Rows[1].Description,sizeof(Rows[1].Description),
+               "Additional hashing/read-back where supported (slower)");
+    NcGuiPresentOperator(NcGuiScopeVerification,
+          Operation==L'4'?"SERVER / VERIFICATION":"CLIENT / VERIFICATION",
+          "CHOOSE INTEGRITY POLICY BEFORE ANY DESTRUCTIVE ACTION",
+          Operation==L'4'?"SERVER VERIFIES SOURCE; CLIENT SELECTS READ-BACK":
+                          "FAST DOES NOT MEAN DATA IS SHA-VERIFIED",
+          Rows,2u,0ull,0ull,FALSE);
+  }
   K = NetCloneReadKey();
   if (K.UnicodeChar != L'1' && K.UnicodeChar != L'2')
   {
@@ -13211,6 +13227,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
             if (EFI_ERROR(Status)) goto ExitRun;
             Print(L"\rWritten %lu MiB (scheduled=%lu MiB)   ",
                   BytesWritten >> 20, BytesScheduled >> 20);
+            NcGuiClientProgress("PXE DISK RESTORE",BytesWritten,
+                                ExpectedImageBytes,FALSE);
           }
         }
 
@@ -13461,29 +13479,29 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   Print(L"NetClone v1.1\n");
   NetCloneInitGop();
 
-  /* First screen runs directly in native GOP; no OS and no pointer input. */
-  {
-    NC_GUI_FLOW_ITEM Modes[4];
-    ZeroMem(Modes,sizeof(Modes));
-    AsciiSPrint(Modes[0].Title,sizeof(Modes[0].Title),"CAPTURE DISK TO IMAGE");
-    AsciiSPrint(Modes[0].Description,sizeof(Modes[0].Description),"Read source disk, save image to a separate volume");
-    AsciiSPrint(Modes[1].Title,sizeof(Modes[1].Title),"RESTORE FROM FILE");
-    AsciiSPrint(Modes[1].Description,sizeof(Modes[1].Description),"Choose image and overwrite one explicitly chosen disk");
-    AsciiSPrint(Modes[2].Title,sizeof(Modes[2].Title),"RESTORE FROM PXE SERVER");
-    AsciiSPrint(Modes[2].Description,sizeof(Modes[2].Description),"Receive multicast stream from the active server");
-    AsciiSPrint(Modes[3].Title,sizeof(Modes[3].Title),"OPERATE PXE SERVER");
-    AsciiSPrint(Modes[3].Description,sizeof(Modes[3].Description),"Manage source images and READY receiver cohort");
-    NcGuiPresentOperator(NcGuiScopeLauncher,"SELECT OPERATION",
-       "TITAN EFI NETCLONE  /  KEYBOARD FIRST",
-       "1..4 = SELECT ROLE. ALL DESTRUCTIVE ACTIONS REQUIRE CONFIRMATION",
-       Modes,4u,0ull,0ull,FALSE);
-  }
   Print(L"\nSelect mode:\n");
   Print(L"  [1] Create image file from disk (offline)\n");
   Print(L"  [2] Restore disk from image file (offline)\n");
   Print(L"  [3] Restore disk from network stream (multicast)\n");
   Print(L"  [4] Server mode: PXE (DHCP+TFTP) + multicast image send\n");
   Print(L"Choice (1-4): ");
+  /* Draw last: firmware text output can otherwise overwrite GOP pixels. */
+  {
+    NC_GUI_FLOW_ITEM Modes[4];
+    ZeroMem(Modes,sizeof(Modes));
+    AsciiSPrint(Modes[0].Title,sizeof(Modes[0].Title),"CAPTURE DISK TO IMAGE");
+    AsciiSPrint(Modes[0].Description,sizeof(Modes[0].Description),"Disk -> separate FAT32/other writable volume");
+    AsciiSPrint(Modes[1].Title,sizeof(Modes[1].Title),"RESTORE IMAGE FROM FILE");
+    AsciiSPrint(Modes[1].Description,sizeof(Modes[1].Description),"Local image -> explicitly authorized disk");
+    AsciiSPrint(Modes[2].Title,sizeof(Modes[2].Title),"RECEIVE PXE MULTICAST");
+    AsciiSPrint(Modes[2].Description,sizeof(Modes[2].Description),"Network server -> selected target disk");
+    AsciiSPrint(Modes[3].Title,sizeof(Modes[3].Title),"RUN PXE MULTICAST SERVER");
+    AsciiSPrint(Modes[3].Description,sizeof(Modes[3].Description),"Source image, DHCP/TFTP, READY cohort");
+    NcGuiPresentOperator(NcGuiScopeLauncher,"CHOOSE YOUR ROLE",
+          "CLIENT / CAPTURE / RESTORE   OR   SERVER / DISTRIBUTE",
+          "ONLY EXPLICIT OPERATIONS; DESTRUCTIVE WRITES REQUIRE W",
+          Modes,4u,0ull,0ull,FALSE);
+  }
 
   EFI_INPUT_KEY Key = NetCloneReadKey();
   Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
@@ -13801,7 +13819,13 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
                          "WRITE COMPLETION IS NOT AUTOMATICALLY SHA-VERIFIED",
        NULL,0u,0ull,0ull,EFI_ERROR(Status));
   }
-  if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
-  NetClonePause();
+  if(gNcGui.Enabled)
+  {
+    /* Show the result until the operator acknowledges it with ANY key.
+     * Do not immediately erase the real GOP result with a text-mode Pause. */
+    (VOID)NetCloneReadKey();
+    NcServerGuiClose(&gNcGui);
+  }
+  else NetClonePause();
   return Status;
 }

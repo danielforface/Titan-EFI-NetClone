@@ -7,6 +7,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/BaseLib.h>
 
 typedef struct { CHAR8 C; UINT8 Rows[7]; } NC_GUI_GLYPH;
 static const NC_GUI_GLYPH mFont[] = {
