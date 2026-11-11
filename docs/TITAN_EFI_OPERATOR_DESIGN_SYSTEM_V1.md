@@ -128,3 +128,54 @@ pixels, then tests live images/READY and two-client disk hash comparisons.
 Ten-entry disk/volume/image lists dynamically fit the selected GOP viewport
 (800x600 minimum). The maximum number of visible rows must always equal the
 number of accepted numeric choices, rather than presenting hidden options.
+
+## UI polish: responsive, bounded, nonblocking render engine (v3)
+
+**Design references:** Fluent 2 interaction hierarchy/motion; Material 3 short
+state transitions; GNOME/libadwaita adaptive layouts. Adapt the principles,
+not third-party source or runtime. There is no browser/OS or external graphics
+stack in the EFI application.
+
+**Implemented:** A single theme with role-specific cyan/server, violet/client,
+and explicit red destructive confirmation, with a subdued vertically graded
+canvas, rounded surfaces, shadows, keycaps and proportional spacing. Headings
+and section labels use a small scale-aware bitmap raster with an anti-aliased
+one-pixel edge fringe at scale 2x/3x. Long strings adapt to the available
+container width rather than silently overflowing labels. We do NOT claim
+native TrueType or Hebrew shaping yet.
+
+**Rendering:** One owned off-screen GOP backbuffer plus an *optional* exact
+history framebuffer. On each screen update the renderer compares actual bytes
+in 16-row strips. It merges adjacent changed strips and sends at most 12
+bounded partial GOP Blts. If more than half the screen changed, too many
+rectangles are dirty, no history memory was available, or a partial firmware
+Blt fails, the renderer falls back to one full-frame Blt. After a successful
+presentation it updates the known-good buffer; after any failure it
+invalidates that cache so no stale frame is mistaken for correct output.
+A pixel-identical frame incurs **zero GOP Blt**. This is an exact comparison,
+not a lossy hash. The second buffer is optional on memory-constrained UEFI.
+
+**Animation:** The selected server nav indicator traverses four 70ms
+nonblocking main-loop animation steps with deterministic cubic smoothstep.
+Motion is disabled while multicast is active or TFTP sessions are busy, and
+permanently reduced to instantaneous changes on firmware where a GUI frame
+took more than 50ms. NO extra stall, timer callback, GPU/VRAM memory access,
+or NIC interrupt work. Client workflow stages switch directly rather than
+introduce a delay into disk authorization or packet handling. Decorative
+movement never changes a disk/network decision.
+
+**Truthfulness:** Screen sections render only their own selected content,
+not overlapped hidden tables. Image catalogue can page all eight real items,
+including on an 800x600 GOP mode; disk/volume selectors show all ten
+accessible numbered choices. The immutable context footer still gets its
+keys from the exact host-tested action policy, not independently duplicated
+labels. Verification states remain separate from write/flush states.
+
+**CI / readiness:** Native byte-for-byte damage tests at 800x600, 1280x800
+and 1920x1080; bounded model and smoother tests; full EDK II x64 build;
+QEMU GOP screenshots of client launcher, server source wizard, server cockpit
+and real image catalog; network READY quorum negative control, and two-client
+RAW+SPARSE SHA256-verified restored disk equality. This validates a
+firmware prototype, not throughput or visual parity across all actual GPUs.
+A physical 1/14/50-client field campaign with GUI-on/GUI-off transport timing
+is still required.

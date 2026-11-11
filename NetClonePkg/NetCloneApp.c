@@ -7497,8 +7497,9 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
       {
         if(K.UnicodeChar>=L'1' && K.UnicodeChar<=L'5')
         {
-          gNcGui.Tab=(UINT32)(K.UnicodeChar-L'1');
+          NcServerGuiSetTab(&gNcGui,(UINT32)(K.UnicodeChar-L'1'));
           Stats.ProgressRevision++;
+          Stats.LastRenderTickMs=0u;
           NetCloneServerMaybeRenderDashboard(&Stats);
           continue;
         }
@@ -8401,7 +8402,11 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
       // DHCP/TFTP TickMs with global monotonic UI milliseconds.
       // Otherwise unsigned underflow causes full-screen redraw storms.
       UINT32 RenderMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
-      if ((UINT32)(RenderMs - gServerStats->LastRenderTickMs) >= 1000u)
+      if ((UINT32)(RenderMs - gServerStats->LastRenderTickMs) >= 1000u ||
+          (gNcGui.Enabled && !gServerStats->McastSending &&
+           ActiveTftp==0u && !gNcGui.ReducedMotion &&
+           NcServerGuiHasMotion(&gNcGui) &&
+           (UINT32)(RenderMs-gServerStats->LastRenderTickMs)>=70u))
       {
         gServerStats->LastRenderTickMs = RenderMs;
         gServerStats->LastProgressDrawRevision = gServerStats->ProgressRevision;
@@ -8418,7 +8423,16 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
 
         if(gNcGui.Enabled)
         {
+          UINT64 FrameStartUs=NetCloneGetTimeUs();
           EFI_STATUS Paint=NcGuiRenderServer(gServerStats);
+          UINT64 FrameUs=NetCloneGetTimeUs()-FrameStartUs;
+          /* On slow firmware, turn off decorative motion permanently
+           * during this boot. Transport and disk operations retain priority. */
+          if(FrameUs>50000ull)
+          {
+            gNcGui.ReducedMotion=TRUE;
+            gNcGui.NavAnimating=FALSE;
+          }
           if(EFI_ERROR(Paint))
           {
             NcServerGuiClose(&gNcGui);

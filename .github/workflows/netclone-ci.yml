@@ -57,6 +57,10 @@ jobs:
           /tmp/netclone-server-gui
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/gui_keymap_native.c -o /tmp/netclone-gui-keymap
           /tmp/netclone-gui-keymap
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/gui_damage_model_native.c -o /tmp/netclone-gop-plan
+          /tmp/netclone-gop-plan
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/gui_damage_native.c -o /tmp/netclone-gop-damage
+          /tmp/netclone-gop-damage
       - name: Native per-client progress and 50/128 station dashboard math
         if: runner.os == 'Linux'
         run: |

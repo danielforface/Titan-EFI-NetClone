@@ -10,6 +10,7 @@
 #include <Protocol/AbsolutePointer.h>
 #include "NetCloneServerGuiModel.h"
 #include "NetCloneGuiKeymap.h"
+#include "NetCloneGuiDamage.h"
 #define NC_GUI_STAGE_WAITING 0u
 #define NC_GUI_STAGE_WRITING 1u
 #define NC_GUI_STAGE_STALE 2u
@@ -80,9 +81,16 @@ typedef struct {
   EFI_SIMPLE_POINTER_PROTOCOL *Pointer;
   EFI_ABSOLUTE_POINTER_PROTOCOL *Touch;
   EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Pixels;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL *PresentedPixels; /* optional lossless cache */
+  BOOLEAN PresentedValid;
+  UINT32 LastBlitCalls, LastBlitRows;
+  UINT64 RenderedFrames, SkippedFrames;
   UINT32 Width, Height;
   UINT32 MouseX, MouseY;
   UINT32 Page, Tab;
+  UINT32 NavFromY, NavToY, NavStep;
+  BOOLEAN NavAnimating;
+  BOOLEAN ReducedMotion; /* render cost > budget: snap instead of animating */
   UINT32 Rates[NC_GUI_GRAPH_SAMPLES];
   UINT32 HistoryCount;
   UINT32 HistoryIndex;
@@ -113,6 +121,8 @@ typedef struct {
 } NC_GUI_FLOW_SCREEN;
 EFI_STATUS NcGuiRenderOperator(IN OUT NC_SERVER_GUI *Gui,
                                IN CONST NC_GUI_FLOW_SCREEN *View);
+VOID NcServerGuiSetTab(IN OUT NC_SERVER_GUI *Gui, IN UINT32 Tab);
+BOOLEAN NcServerGuiHasMotion(IN CONST NC_SERVER_GUI *Gui);
 EFI_STATUS NcServerGuiOpen(OUT NC_SERVER_GUI *Gui);
 VOID NcServerGuiClose(IN OUT NC_SERVER_GUI *Gui);
 EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *Gui, IN CONST NC_GUI_SNAPSHOT *Data);
