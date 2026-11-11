@@ -35,10 +35,18 @@ class TestScaleContract(unittest.TestCase):
         self.assertNotIn("NetCloneClientSendNackBurst(", C)
         self.assertEqual(C.count("NetCloneClientSendSelectiveNacks(Udp4, ExpectedSeq,"), 5)
         self.assertIn("NowUs - gNetCloneNackGapFirstUs < 10000ull", C)
-        self.assertIn("NowUs - gNetCloneNackLastBurstUs < 200000ull", C)
+        self.assertIn("NowUs - gNetCloneNackLastBurstUs < NETCLONE_NACK_BURST_GAP_US", C)
+        self.assertIn("#define NETCLONE_NACK_BURST_GAP_US 50000ull", C)
         self.assertIn("if (!ReorderValid[Slot] || ReorderSeq[Slot] != Want)", C)
-        self.assertIn("Requests < 4u", C)
+        self.assertIn("Requests < NETCLONE_NACK_BURST_MAX", C)
+        self.assertIn("#define NETCLONE_NACK_BURST_MAX 12u", C)
         self.assertIn("gNetCloneNackGapSeq = ~(UINT64)0;", C)
+
+    def test_post_eof_repair_requires_all_receivers_flushed(self):
+        self.assertIn("#define NETCLONE_EOF_REPAIR_GRACE_US 60000000ull", C)
+        self.assertIn("NetCloneCohortFullyFlushed(Stats)", C)
+        self.assertIn("REPAIR_GRACE_EXPIRED: no fleet completion", C)
+        self.assertIn("NcProgressIsFlushed(Peer->CommittedBytes", C)
 
     def test_disk_flush_failure_is_fatal_not_a_success(self):
         self.assertIn("EFI_STATUS FlushStatus = NetCloneDiskFlush(BlockIo);", C)
