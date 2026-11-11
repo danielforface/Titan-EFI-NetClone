@@ -64,6 +64,7 @@ static VOID NcRect(NC_SERVER_GUI *G, INT32 X, INT32 Y,
                    INT32 W, INT32 H, UINT32 C)
 {
   INT32 XX, YY, EndX = X + W, EndY = Y + H;
+  if (W <= 0 || H <= 0 || X >= (INT32)G->Width || Y >= (INT32)G->Height) return;
   if (X < 0) X = 0;
   if (Y < 0) Y = 0;
   if (EndX > (INT32)G->Width) EndX = (INT32)G->Width;
@@ -269,14 +270,15 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
   NcRect(G,BX+12,TY+38,TableW-24,1,NC_BORDER);
   NcText(G,BX+16,TY+49,1,"CLIENT IP",NC_MUTED,16);
   NcText(G,BX+TableW-142,TY+49,1,"PROGRESS",NC_MUTED,16);
-  Rows=(ChartY-TY-84)/26;
+  /* 800x600 must show all eight fleet entries on each page. */
+  Rows=(ChartY-TY-72)/17;
   if(Rows>8) Rows=8;
   if(Rows<1) Rows=1;
   for(Row=0;Row<Rows;Row++)
   {
     UINT32 Idx=(UINT32)Page*NC_GUI_MAX_VISIBLE+(UINT32)Row;
     CONST NC_GUI_STATION *P;
-    INT32 Y=TY+71+Row*26, BarX=BX+TableW-146;
+    INT32 Y=TY+65+Row*17, BarX=BX+TableW-146;
     UINT32 Percent,Accent;
     if(Idx>=Count) break;
     P=&S->Fleet[Idx];
@@ -290,7 +292,7 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
     NcRect(G,BarX,Y+1,(INT32)(82u*Percent/100u),9,Accent);
     NcNumber(Num,sizeof(Num),Percent);
     NcText(G,BarX+89,Y,1,Num,Accent,3);
-    NcText(G,BX+15,Y+12,1,P->Stage==NC_GUI_STAGE_FLUSHED?"FLUSHED":
+    NcText(G,BX+15,Y+8,1,P->Stage==NC_GUI_STAGE_FLUSHED?"FLUSHED":
           P->Stage==NC_GUI_STAGE_STALE?"STALE":
           P->Stage==NC_GUI_STAGE_WRITING?"WRITING":"WAITING",NC_MUTED,12);
   }
@@ -342,7 +344,8 @@ NC_GUI_ACTION NcServerGuiPollInput(IN OUT NC_SERVER_GUI *G, IN UINT32 Count)
         X+=(INT64)State.RelativeMovementX*35/(INT64)G->Pointer->Mode->ResolutionX;
       if(G->Pointer->Mode!=NULL && G->Pointer->Mode->ResolutionY!=0)
         Y+=(INT64)State.RelativeMovementY*35/(INT64)G->Pointer->Mode->ResolutionY;
-      if(X<0) X=0; if(Y<0) Y=0;
+      if(X<0) X=0;
+      if(Y<0) Y=0;
       if(X>=(INT64)G->Width) X=(INT64)G->Width-1;
       if(Y>=(INT64)G->Height) Y=(INT64)G->Height-1;
       Changed=(BOOLEAN)(X!=G->MouseX || Y!=G->MouseY);
@@ -381,9 +384,11 @@ NC_GUI_ACTION NcServerGuiPollInput(IN OUT NC_SERVER_GUI *G, IN UINT32 Count)
       return NcGuiNavigationChanged;
     }
   }
-  if(G->MouseY>=240u && G->MouseY<=277u && G->MouseX>G->Width-175u)
+  if(G->MouseY>=240u && G->MouseY<=277u &&
+     G->MouseX>(UINT32)(206+((INT32)G->Width-228)*2/3-100) &&
+     G->MouseX<(UINT32)(206+((INT32)G->Width-228)*2/3))
   {
-    if(G->MouseX<G->Width-96u && G->Page>0u) G->Page--;
+    if(G->MouseX<(UINT32)(206+((INT32)G->Width-228)*2/3-48) && G->Page>0u) G->Page--;
     else G->Page=NcGuiClampPage(G->Page+1u,Count);
     return NcGuiNavigationChanged;
   }
