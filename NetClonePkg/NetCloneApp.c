@@ -624,25 +624,25 @@ STATIC VOID NetCloneServerDashboardRender(
     UINT32 Key;
     CHAR16 Bar[17];
 
+    /* Cohort remains immutable; separately append next-wave READY peers. */
     if (S->AuthorizedCount != 0u)
-    {
       for (i = 0; i < S->AuthorizedCount && Count < NETCLONE_MAX_CLIENTS; i++)
         VisibleKeys[Count++] = S->AuthorizedClientKeys[i];
-    }
-    else
+    for (i = 0; i < NETCLONE_MAX_CLIENTS && Count < NETCLONE_MAX_CLIENTS; i++)
     {
-      for (i = 0; i < NETCLONE_MAX_CLIENTS; i++)
-      {
-        if (S->Clients[i].Active && S->Clients[i].ReadySeen &&
-            (UINT32)(TickMs - S->Clients[i].ReadyLastSeenMs) <= NETCLONE_READY_TTL_MS)
-        {
-          Key = ((UINT32)S->Clients[i].Ip.Addr[0] << 24) |
-                ((UINT32)S->Clients[i].Ip.Addr[1] << 16) |
-                ((UINT32)S->Clients[i].Ip.Addr[2] << 8) |
-                 (UINT32)S->Clients[i].Ip.Addr[3];
-          VisibleKeys[Count++] = Key;
-        }
-      }
+      UINTN J;
+      BOOLEAN AlreadyInCohort = FALSE;
+      if (!S->Clients[i].Active || !S->Clients[i].ReadySeen ||
+          (UINT32)(TickMs - S->Clients[i].ReadyLastSeenMs) > NETCLONE_READY_TTL_MS)
+        continue;
+      Key = ((UINT32)S->Clients[i].Ip.Addr[0] << 24) |
+            ((UINT32)S->Clients[i].Ip.Addr[1] << 16) |
+            ((UINT32)S->Clients[i].Ip.Addr[2] << 8) |
+             (UINT32)S->Clients[i].Ip.Addr[3];
+      for (J = 0u; J < Count; J++)
+        if (VisibleKeys[J] == Key) {AlreadyInCohort=TRUE; break;}
+      if (!AlreadyInCohort)
+        VisibleKeys[Count++] = Key;
     }
     Pages = (UINT32)((Count + NC_PROGRESS_PAGE_SIZE - 1u) / NC_PROGRESS_PAGE_SIZE);
     Page = NcProgressPage((UINT32)Count, TickMs);
@@ -651,7 +651,7 @@ STATIC VOID NetCloneServerDashboardRender(
     if (Stop > Count)
       Stop = (UINT32)Count;
 
-    Print(L"FLEET WRITE PROGRESS: %u stations, page %u/%u | expanded image %lu MiB\n",
+    Print(L"FLEET WRITE PROGRESS: %u stations incl. WAITING, page %u/%u | expanded image %lu MiB\n",
           (UINT32)Count, (UINT32)(Page + 1u), Pages == 0u ? 1u : Pages,
           S->FleetImageBytes / (1024ull * 1024ull));
     for (Row = Begin; Row < Stop; Row++)
@@ -662,6 +662,9 @@ STATIC VOID NetCloneServerDashboardRender(
       UINT32 Rate = 0u;
       CONST CHAR16 *Stage = L"WAITING";
       Key = VisibleKeys[Row];
+      /* A late client is WAITING; stale governor state must not suggest
+       * physical writes from this job. */
+      if (S->AuthorizedCount == 0u || Row < S->AuthorizedCount)
       for (p = 0; p < NC_GOV_MAX_PEERS; p++)
       {
         if (S->Governor.Peers[p].InUse && S->Governor.Peers[p].Key == Key)

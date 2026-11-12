@@ -586,3 +586,11 @@ EFI_FILE_PROTOCOL.Read is synchronous: this cooperatively interleaves
 reads and sends, NOT concurrent DMA/FileIo2. A slow individual firmware
 Read can still block, and on-wire TX completion still limits throughput.
 Only QEMU end-to-end SHA and physical benchmarks determine benefit.
+
+## Late PXE READY visible also in text cockpit
+
+During active transfer, the old CLI dashboard displayed only the frozen
+cohort even if later clients sent READY v3. CLI now appends live recent
+READY stations outside the cohort and displays WAITING with no stale disk
+progress. No late station is added to current image stream without a
+separate session authorization.
