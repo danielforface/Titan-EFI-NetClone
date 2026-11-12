@@ -692,7 +692,8 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
   NcRoundRect(G,W-178,21,154,26,9,
               S->Sending?NC_CYAN:(S->Preflight?NC_AMBER:NC_SURFACE2));
   NcText(G,W-167,29,1,S->Sending?"STREAMING":S->Preflight?"HASHING":"STANDBY",S->Sending||S->Preflight?NC_BG:NC_TEXT,20);
-  NcMetric(G,BX,88,CardW,"RECEIVERS READY",S->Ready,"NODES",NC_CYAN);
+  NcMetric(G,BX,88,CardW,S->Sending?"NEXT WAVE":"RECEIVERS READY",
+            S->Sending?S->WaitingCount:S->Ready,"NODES",NC_CYAN);
   NcMetric(G,BX+CardW+12,88,CardW,"PACING EST.",S->FlowKbps,"KBPS",NC_GREEN);
   NcMetric(G,BX+2*(CardW+12),88,CardW,"DATA TX",S->WireBytes>>20,"MIB",NC_AMBER);
   NcRoundRect(G,BX,198,BW,30,8,NC_SURFACE);

@@ -809,6 +809,7 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
   ZeroMem(&V,sizeof(V));
   V.ServerIp=NcGuiIp(S->DashServerIp);
   V.Ready=(UINT32)S->DashReadyActive;
+  V.WaitingCount=0u;
   V.Required=(UINT32)S->DashReadyRequired;
   V.EditingCount=S->GuiEditingCount;
   V.ProposedCount=S->GuiEnteredCount;
@@ -855,10 +856,34 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
         V.Fleet[Count++].Ipv4=NcGuiIp(C->Ip);
     }
   }
+  /* Frozen cohort and later READY stations are separate populations. */
+  if(S->AuthorizedCount!=0u)
+  {
+    for(I=0u;I<NETCLONE_MAX_CLIENTS && Count<NC_GUI_MAX_STATIONS;I++)
+    {
+      CONST NETCLONE_SERVER_CLIENT *C=&S->Clients[I];
+      UINT32 IpKey;
+      BOOLEAN AlreadyAdmitted=FALSE;
+      if(!C->Active || !C->ReadySeen ||
+         (UINT32)(Tick-C->ReadyLastSeenMs)>NETCLONE_READY_TTL_MS)
+        continue;
+      IpKey=NcGuiIp(C->Ip);
+      for(J=0u;J<S->AuthorizedCount;J++)
+        if(S->AuthorizedClientKeys[J]==IpKey) {AlreadyAdmitted=TRUE;break;}
+      if(!AlreadyAdmitted)
+      {
+        V.Fleet[Count].Ipv4=IpKey;
+        V.Fleet[Count].Stage=NC_GUI_STAGE_WAITING;
+        V.WaitingCount++;
+        Count++;
+      }
+    }
+  }
   V.FleetCount=(UINT32)Count;
   for(I=0u;I<Count;I++)
   {
     NC_GUI_STATION *D=&V.Fleet[I];
+    if(S->AuthorizedCount!=0u && I>=S->AuthorizedCount) continue;
     for(J=0u;J<NC_GOV_MAX_PEERS;J++)
     {
       CONST NC_GOV_PEER *P=&S->Governor.Peers[J];
@@ -7186,6 +7211,7 @@ STATIC EFI_STATUS NetCloneServicePxeOnce(IN OUT NETCLONE_PXE_SERVICE_CONTEXT *Ct
   if (EFI_ERROR(Ctx->Error)) return Ctx->Error;
   Ctx->InPump = TRUE;
   gServerTickMs = NowMs;
+  if(gServerStats!=NULL) gServerStats->DashServerTickMs=NowMs;
   Quiet = (BOOLEAN)(gServerStats != NULL &&
                      gServerStats->DashboardEnabled && !gServerStats->Verbose);
 
@@ -7850,6 +7876,16 @@ STATIC EFI_STATUS NetCloneServicePxeOnce(IN OUT NETCLONE_PXE_SERVICE_CONTEXT *Ct
   /* Handled per-session TFTP errors must not kill the main PXE socket. */
   Status = EFI_SUCCESS;
 PumpExit:
+  if(gServerStats!=NULL)
+  {
+    UINT32 Active=(UINT32)NetCloneReadyActiveCount(
+        Ctx->ReadyClients,Ctx->ReadyCount,NowMs);
+    if(gServerStats->DashReadyActive!=Active)
+    {
+      gServerStats->DashReadyActive=Active;
+      gServerStats->ProgressRevision++;
+    }
+  }
   Ctx->LastServiceMs = NowMs;
   Ctx->InPump = FALSE;
   if (EFI_ERROR(Status)) Ctx->Error = Status;

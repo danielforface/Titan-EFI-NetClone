@@ -535,3 +535,14 @@ physical benchmark or proof of recovery from the 88MiB stall.
 ## 2026-11-12 physical 5-second networking/SSD diagnostics
 
 One NET_PERF_5S line is recorded each 5s during an actual sender stream. dataKiBs is the rate of new data payload, not full Ethernet throughput or retransmissions; logicalKiBs includes sparse ZERO extents skipped on the wire. Fields separately expose NACK requests/s, successful repairs/s, cache misses/s, NACKs per 1000 new packets (duplicates included), client reports/stale stations, peak receiver RAM use, governor loss-permille, selected burst/delay, and minimum committed disk KiB/s among reporting receivers. Logging is passive and does not trigger transmission or disk I/O. These values make the field 512GB slowdown diagnosable instead of guessing.
+
+## Late PXE READY cockpit visibility (2026-11-12)
+
+While sending, the cockpit previously hid new stations because its fleet
+selection rendered only the frozen authorized cohort, and its READY clock
+was stale while the sender owned the loop. The cooperative PXE pump now
+updates the dashboard monotonic clock and READY expiry; the fleet view
+appends recent READY stations not in the cohort with distinct WAITING
+status, independent NEXT WAVE count, and no inherited disk progress.
+Stations are not inserted into the active data cohort: their explicit
+next-wave grant is still required before they can write an image.

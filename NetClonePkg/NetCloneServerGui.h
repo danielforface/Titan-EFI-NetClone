@@ -35,6 +35,7 @@ typedef struct {
 typedef struct {
   UINT32 ServerIp;
   UINT32 Ready;
+  UINT32 WaitingCount;
   UINT32 Required;
   BOOLEAN EditingCount;
   UINT32 ProposedCount;
