@@ -1,4 +1,7 @@
 <div align="center">
+
+**Read in:** English · [עברית](README.he.md)
+
 <img src="assets/titan-banner.svg" alt="TITAN EFI NETCLONE — native UEFI imaging and PXE fleet orchestration" width="100%"/>
 
 **Bare-metal disk imaging and network deployment, before the operating system boots.**
