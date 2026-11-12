@@ -938,14 +938,40 @@ def main() -> int:
                 if len(data)<100000 or not data.startswith(b"P6") or b"\xae\x91\xff" not in data:
                     raise RuntimeError("UEFI client graphical role launcher was not drawn in GOP")
                 print("[qemu] UEFI CLIENT GUI LAUNCHER PASS: PXE G opt-in / violet GOP pixels",flush=True)
+                # From this point the graphics must remain the sole owner of
+                # the framebuffer across an actual *role -> verify* change.
+                # Firmware Print() diagnostics are captured, not overlaid.
+                _send_keys(client1_sock,"3")
+                time.sleep(1.0)
+                verification_shot=LOGS_DIR/"client_gui_verify_transition.ppm"
+                if verification_shot.exists():
+                    verification_shot.unlink()
+                with socket.create_connection(("127.0.0.1",args.gui_monitor_port+1),timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {verification_shot.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.7)
+                    try:
+                        hmp=mon.recv(8192).decode("utf-8",errors="replace")
+                        if "Error" in hmp or "error" in hmp:
+                            raise RuntimeError("Client GUI transition screenshot failed: "+hmp[-200:])
+                    except socket.timeout:
+                        pass
+                changed=verification_shot.read_bytes()
+                if len(changed)!=len(data) or b"\xae\x91\xff" not in changed:
+                    raise RuntimeError("Role -> verification lost graphical mode")
+                pixels_different=sum(1 for x,y in zip(data,changed) if x!=y)
+                if pixels_different<10000:
+                    raise RuntimeError("Role -> verification produced no distinct graphical screen")
+                print(f"[qemu] GUI CONTINUITY PASS: {pixels_different} changed framebuffer bytes, no CLI handoff",flush=True)
                 _send_keys(client1_sock,"g")
                 _wait_tail(client1_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
-                print("[qemu] PXE GOP -> CONSOLE PASS: no role selection was consumed by G",flush=True)
+                print("[qemu] PXE GOP -> CONSOLE PASS: G is explicit and consumed",flush=True)
             if args.clients == 2:
                 _wait_tail(client2_stats, "Choice (1-4):", timeout_s=45)
 
             # Client(s): restore from network stream.
-            _send_keys(client1_sock, "3")
+            if not args.gui_probe:
+                _send_keys(client1_sock, "3")
             if client2_sock is not None:
                 _send_keys(client2_sock, "3")
             _wait_tail(client1_stats, "Choose 1 or 2 (explicit", timeout_s=45)

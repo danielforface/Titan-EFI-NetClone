@@ -232,3 +232,29 @@ that specific workstation until tested. A further hardware-led fallback
 strategy, potentially a text-only or reduced-resolution GOP configuration,
 will be required if G consistently blocks. No unattended 14-disk destructive
 clone is authorized by this CI result.
+
+## PXE physical hang regression gate (12 Nov 2026)
+
+Field report: one station successfully executed PXE NBP and displayed the
+four text operations, then became unresponsive before selecting a role.
+Likely area: firmware GOP or keyboard interaction during automatic GUI draw;
+**exact hardware cause is NOT yet proven**. The safety change therefore
+prohibits even GOP LocateProtocol during PXE boot and requires explicit G
+from a working text menu before any GOP allocation or Blt. Text-mode 1/2/3/4
+selection remains the default, with a periodic keyboard-idle diagnostic.
+
+Once the operator deliberately enters graphical mode, formatted Print() output
+is held in a bounded diagnostic buffer and the firmware text console is not
+repainted during normal scope transitions. G deliberately switches to text
+and reveals the retained diagnostics. The source wizard is retained while
+entering the server to prevent a momentary text flash. Physical controllers
+with broken GOP may still hang *after deliberate G*; no users should enable
+G en masse on 14 stations before hardware validation.
+
+CI adds a live QEMU **role->verification same-framebuffer continuity** capture,
+which requires distinct violet GOP screens before any G-to-console handoff.
+QEMU sparse mode requires successful source preflight, actual READY quorum,
+completed writes and exact SHA-256 equality of both disks. Sparse SHA failure
+now emits tagged structural/payload/EOF diagnostics before refusing to send.
+Never downgrade a sparse verification failure to FAST merely to get a green
+CI result: inspect the cause first.

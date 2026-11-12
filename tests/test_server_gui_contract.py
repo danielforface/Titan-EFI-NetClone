@@ -107,6 +107,8 @@ class GuiContract(unittest.TestCase):
     def test_pxe_never_invokes_gop_before_user_opts_in(self):
         self.assertIn("gNcUiAllowGraphics=FALSE; /* opt-in, never auto-GOP",APP)
         self.assertIn("gNcUiPxeSafeBoot=NcUiLoadedViaPxe(ImageHandle);",APP)
+        self.assertIn("if(!gNcUiPxeSafeBoot) NetCloneInitGop();",APP)
+        self.assertIn("PXE_SAFE_UI=TEXT_FIRST",APP)
         self.assertIn('Print(L"Choice (1-4): ");',APP)
         self.assertIn("if(!gNcUiAllowGraphics || gNcGuiUnsupported) return;",APP)
         self.assertIn("gNcUiHaveLastScreen=TRUE;",APP)
@@ -121,6 +123,10 @@ class GuiContract(unittest.TestCase):
         self.assertIn("if(!Known && gNcGui.Enabled)",APP)
         self.assertIn("NcGuiScopeUnknownDisk", (ROOT/"NetClonePkg"/"NetCloneGuiKeymap.h").read_text())
         self.assertIn("TARGET_ERASE_BLOCKED: press G",APP)
+        runner=(ROOT/"test_runner.py").read_text(encoding="utf-8")
+        self.assertIn("client_gui_verify_transition.ppm",runner)
+        self.assertIn("GUI CONTINUITY PASS",runner)
+        self.assertIn('if not args.gui_probe:',runner)
     def test_keyboard_wait_is_polled_not_wait_event(self):
         start=APP.index("STATIC EFI_INPUT_KEY NetCloneReadKey(VOID)\n{")
         end=APP.index("STATIC BOOLEAN NetCloneTryReadKey(",start)

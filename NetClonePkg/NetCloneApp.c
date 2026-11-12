@@ -3894,6 +3894,10 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
         H.Version != NETCLONE_SPARSE_VERSION || H.DiskBytes != ExpandedBytes ||
         H.BlockSize == 0u || H.BlockSize != SparseBlockBytes)
     {
+      Print(L"SPARSE_SHA_DIAG header status=%r got=%u expected=%u "
+             L"version=%u block=%u expanded=%lu target=%lu\n",
+            Result,(UINT32)Size,(UINT32)sizeof(H),H.Version,H.BlockSize,
+            H.DiskBytes,ExpandedBytes);
       Result = EFI_COMPROMISED_DATA;
       goto HashExit;
     }
@@ -3907,6 +3911,9 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
           Rec.Length == 0u || Rec.Length > ExpandedBytes - Done ||
           Rec.Length % SparseBlockBytes != 0u)
       {
+        Print(L"SPARSE_SHA_DIAG record done=%lu total=%lu size=%u "
+               L"kind=%u len=%u status=%r\n",
+              Done,ExpandedBytes,(UINT32)Size,Rec.Kind,Rec.Length,Result);
         Result = EFI_COMPROMISED_DATA;
         goto HashExit;
       }
@@ -3932,6 +3939,9 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
           Result = NetCloneMpReaderRead(Mp, &Got, Scratch);
           if (EFI_ERROR(Result) || Got != Take)
           {
+            Print(L"SPARSE_SHA_DIAG payload done=%lu left=%lu got=%u "
+                   L"expected=%u status=%r\n",
+                  Done,Remaining,(UINT32)Got,(UINT32)Take,Result);
             Result = EFI_COMPROMISED_DATA;
             goto HashExit;
           }
@@ -3953,8 +3963,10 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
       UINTN Size = sizeof(Eof);
       Result = NetCloneMpReaderRead(Mp, &Size, &Eof);
       if (EFI_ERROR(Result) || Size != sizeof(Eof) ||
-          Eof.Kind != NETCLONE_REC_EOF)
+          Eof.Kind != NETCLONE_REC_EOF || Eof.Length != 0u)
       {
+        Print(L"SPARSE_SHA_DIAG EOF got=%u kind=%u len=%u status=%r\n",
+              (UINT32)Size,Eof.Kind,Eof.Length,Result);
         Result = EFI_COMPROMISED_DATA;
         goto HashExit;
       }
@@ -13934,7 +13946,11 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   gNcUiAllowGraphics=FALSE;
   Print(L"NetClone v1.1 / PXE safe boot (%s)\n",
         gNcUiPxeSafeBoot?L"NETWORK":L"LOCAL");
-  NetCloneInitGop();
+  /* Never even LocateProtocol(GOP) during unattended PXE boot. Some NIC
+   * firmwares share the same mode/display driver as the PXE loader.
+   * A GOP call cannot be cancelled once a broken firmware enters it. */
+  if(!gNcUiPxeSafeBoot) NetCloneInitGop();
+  else Print(L"PXE_SAFE_UI=TEXT_FIRST; no automatic GOP calls\n");
 
   Print(L"\nSelect mode:\n");
   Print(L"  [1] Create image file from disk (offline)\n");

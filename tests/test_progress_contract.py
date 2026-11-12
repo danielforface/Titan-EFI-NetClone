@@ -29,7 +29,9 @@ class TestFleetProgress(unittest.TestCase):
         self.assertIn("VisibleKeys[NETCLONE_MAX_CLIENTS]", C)
         self.assertIn("NcProgressPage((UINT32)Count, TickMs)", C)
         self.assertIn("NcProgressPercent(Peer->CommittedBytes, S->FleetImageBytes)", C)
-        self.assertIn("ProgressRevision != Stats->LastProgressDrawRevision", C)
+        # Keep progress revision-driven (new UI QoS syntax has no spaces).
+        self.assertIn("Stats->ProgressRevision!=Stats->LastProgressDrawRevision", C)
+        self.assertIn("Stats->LastProgressDrawRevision = Stats->ProgressRevision", C)
         self.assertIn("FLEET WRITE PROGRESS:", C)
         self.assertIn("FLUSHED*", C)
         self.assertIn("NOT SHA-verified", C)
