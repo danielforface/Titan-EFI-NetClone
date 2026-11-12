@@ -1,0 +1,32 @@
+name: "Engineering design proposal"
+description: Suggest an explicitly testable change
+title: "[Proposal]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and measurable impact
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed technical approach and tradeoffs
+      description: Firmware limitations, buffer ownership, protocol compatibility, failure states.
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: Acceptance and negative tests
+      description: How will we detect packet loss, corruption, write failure and performance regression?
+    validations:
+      required: true
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Participation
+      options:
+        - label: I understand this repository is source-available, not generally licensed for reuse, and code incorporation requires approval.
+          required: true

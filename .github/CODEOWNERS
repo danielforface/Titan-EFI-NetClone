@@ -1,0 +1,8 @@
+# Ownership routing. Configure a GitHub ruleset to REQUIRE approval.
+/* @danielforface
+/NetClonePkg/ @danielforface
+/server/ @danielforface
+/.github/ @danielforface
+/LICENSE @danielforface
+/NOTICE.md @danielforface
+/docs/ @danielforface

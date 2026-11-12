@@ -1,0 +1,58 @@
+name: "Bug / reliability regression"
+description: Report a reproducible, sanitized issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Safety:** use disposable drives. Never publish production images, secrets, real serial numbers or exploitable security defects.
+  - type: input
+    id: revision
+    attributes:
+      label: Exact HEAD commit / EFI SHA-256
+      placeholder: "SHA, CI run URL"
+    validations:
+      required: true
+  - type: dropdown
+    id: workflow
+    attributes:
+      label: Affected workflow
+      options:
+        - "1 - Capture image"
+        - "2 - Offline restore"
+        - "3 - PXE client receive"
+        - "4 - EFI server"
+        - "QEMU / EDK II / CI"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Test environment
+      description: Firmware, NIC/switch, target storage and topology (redacted).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce with disposable media
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs / NACK / disk-write / checksum evidence
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Confirmation
+      options:
+        - label: I used non-sensitive test media and removed secrets or private identifiers.
+          required: true

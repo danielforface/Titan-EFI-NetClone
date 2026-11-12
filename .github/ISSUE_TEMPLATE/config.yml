@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security reports (private if enabled)
+    url: https://github.com/danielforface/Titan-EFI-NetClone/security/advisories
+    about: Do not disclose vulnerabilities publicly. Use private vulnerability reporting when enabled or contact the maintainer privately.
+  - name: Engineering status and CI evidence
+    url: https://github.com/danielforface/Titan-EFI-NetClone/blob/main/docs/PROJECT-STATUS.md
+    about: Check current branch and qualification evidence before opening an issue.
