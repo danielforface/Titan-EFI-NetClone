@@ -546,3 +546,14 @@ appends recent READY stations not in the cohort with distinct WAITING
 status, independent NEXT WAVE count, and no inherited disk progress.
 Stations are not inserted into the active data cohort: their explicit
 next-wave grant is still required before they can write an image.
+
+## Debounced one-press G and hardware disk path (2026-11-12)
+
+The first deliberate G must now open the requested role screen without a
+second press; server and client use the same presentation transition with
+350ms repeat-key debounce. PXE still starts safely in the text console,
+without automatic GOP enumeration. A failed GOP call leaves text visible.
+All disk menus print full UEFI hardware paths even when manufacturer,
+model and serial are available. Identified GUI disk rows additionally show
+a short path suffix alongside model/serial/capacity; the full path is
+available via console. Unknown-identity targets retain blocked graphic W.

@@ -957,6 +957,62 @@ STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Sta
   }
 }
 
+/* Explicit, debounced single-press GOP transition; no PXE startup GOP. */
+STATIC UINT64 gNcUiLastGSwitchUs=0ull;
+STATIC VOID NcUiToggleGraphics(VOID)
+{
+  UINT64 NowUs=NetCloneGetTimeUs();
+  BOOLEAN WasGraphic=(BOOLEAN)(gNcUiAllowGraphics && gNcGui.Enabled);
+  EFI_STATUS S=EFI_SUCCESS;
+  if(gNcUiLastGSwitchUs!=0ull &&
+     NowUs-gNcUiLastGSwitchUs<350000ull) return;
+  gNcUiLastGSwitchUs=NowUs;
+  if(WasGraphic)
+  {
+    gNcUiAllowGraphics=FALSE;
+    NcServerGuiClose(&gNcGui);
+    NcUiShowRecentLog();
+    Print(L"UI_MODE=CONSOLE (explicit G)\n");
+    return;
+  }
+  if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
+  if(gNcGuiUnsupported)
+  {
+    Print(L"GOP_UNAVAILABLE: safe CLI retained\n");
+    return;
+  }
+  gNcUiAllowGraphics=TRUE;
+  if(gServerStats!=NULL)
+  {
+    S=NcServerGuiOpen(&gNcGui);
+    if(!EFI_ERROR(S))
+    {
+      gServerStats->DashboardEnabled=TRUE;
+      gServerStats->LastRenderTickMs=0u;
+      gServerStats->ProgressRevision++;
+      NetCloneServerMaybeRenderDashboard(gServerStats);
+      if(!gNcGui.Enabled) S=EFI_DEVICE_ERROR;
+    }
+  }
+  else if(gNcUiHaveLastScreen)
+  {
+    NcGuiPresentOperator(gNcUiLastScreen.Scope,
+        gNcUiLastTitle,gNcUiLastSubtitle,gNcUiLastDetails,
+        gNcUiLastScreen.Items,gNcUiLastScreen.ItemCount,
+        gNcUiLastScreen.CommittedBytes,gNcUiLastScreen.TotalBytes,
+        gNcUiLastScreen.Warning);
+    if(!gNcGui.Enabled) S=EFI_DEVICE_ERROR;
+  }
+  else S=EFI_NOT_READY;
+  if(EFI_ERROR(S))
+  {
+    if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
+    gNcUiAllowGraphics=FALSE;
+    Print(L"GRAPHIC_FIRST_G_FAILED=%r; console retained\n",S);
+  }
+  else Print(L"UI_MODE=GRAPHIC_FIRST_G\n");
+}
+
 // הצהרות על פונקציות (כדי שהמהדר יכיר אותן גם אם הן כתובות למטה)
 STATIC VOID EFIAPI NetCloneOnTxComplete(IN EFI_EVENT Event, IN VOID *Context);
 STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context);
@@ -5794,29 +5850,11 @@ STATIC EFI_INPUT_KEY NetCloneReadKey(VOID)
     }
     /* G only changes presentation mode; no disk or send authorization. */
     if(Key.UnicodeChar==L'G'||Key.UnicodeChar==L'g')
-    {
-      if(gNcGui.Enabled)
-      {
-        NcServerGuiClose(&gNcGui);
-        gNcUiAllowGraphics=FALSE;
-        NcUiShowRecentLog();
-      }
-      else if(gNcUiHaveLastScreen && !gNcGuiUnsupported)
-      {
-        gNcUiAllowGraphics=TRUE;
-        NcGuiPresentOperator(gNcUiLastScreen.Scope,
-            gNcUiLastTitle,gNcUiLastSubtitle,gNcUiLastDetails,
-            gNcUiLastScreen.Items,gNcUiLastScreen.ItemCount,
-            gNcUiLastScreen.CommittedBytes,gNcUiLastScreen.TotalBytes,
-            gNcUiLastScreen.Warning);
-        if(gNcGui.Enabled)
-          Print(L"UI_MODE=GRAPHIC; diagnostics buffered; G switches to console\n");
-      }
-      else
-        Print(L"Graphics unavailable; continue in text mode.\n");
-      ZeroMem(&Key,sizeof(Key));
-      continue;
-    }
+     {
+       NcUiToggleGraphics();
+       ZeroMem(&Key,sizeof(Key));
+       continue;
+     }
     return Key;
   }
 }
@@ -8205,37 +8243,10 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     if (HasKey)
     {
       if(K.UnicodeChar==L'g' || K.UnicodeChar==L'G')
-      {
-        if(gNcGui.Enabled)
-        {
-          NcServerGuiClose(&gNcGui);
-          gNcUiAllowGraphics=FALSE;
-          Stats.LastRenderTickMs=0u;
-          Stats.DashLastClearTickMs=0u;
-          NcUiShowRecentLog(); /* operator-initiated CLI, no intermediate flash */
-          Print(L"GUI_EXIT_CONSOLE\n");
-        }
-        else
-        {
-          EFI_STATUS ViewStatus;
-          gNcUiAllowGraphics=TRUE;
-          ViewStatus=NcServerGuiOpen(&gNcGui);
-          if(EFI_ERROR(ViewStatus))
-          {
-            gNcUiAllowGraphics=FALSE;
-            Print(L"GOP_GUI_UNAVAILABLE=%r; CLI remains active\n",ViewStatus);
-          }
-          else
-          {
-            Stats.DashboardEnabled=TRUE;
-            Stats.LastRenderTickMs=0u;
-            Stats.ProgressRevision++;
-            NetCloneServerMaybeRenderDashboard(&Stats);
-            Print(L"GOP_GUI_ACTIVE: text logs stay off the framebuffer\n");
-          }
-        }
-        continue;
-      }
+       {
+         NcUiToggleGraphics();
+         continue;
+       }
       if(gNcGui.Enabled)
       {
         if(K.UnicodeChar>=L'1' && K.UnicodeChar<=L'5')
@@ -9075,10 +9086,11 @@ STATIC VOID NetClonePrintDiskIdentity(IN EFI_HANDLE Handle, IN EFI_BLOCK_IO_PROT
         Bio->Media->BlockSize, Bio->Media->MediaId,
         Bio->Media->ReadOnly ? L"READ-ONLY" : L"writable");
   if (!Found)
+    Print(L"      Model unavailable in firmware; use capacity and hardware path.\n");
   {
     CHAR16 *Text = (Dp != NULL) ? ConvertDevicePathToText(Dp, TRUE, TRUE) : NULL;
-    Print(L"      Model unavailable in firmware; physical path fallback: %s\n",
-          Text != NULL ? Text : L"unknown");
+    Print(L"      Hardware path (firmware): %s\n",
+          Text != NULL ? Text : L"unavailable");
     if (Text != NULL) FreePool(Text);
   }
 }
@@ -9243,6 +9255,22 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
               CandidateBios[Index]->Media->MediaId,Serial);
         AsciiSPrint(Items[Index].Meta,sizeof(Items[Index].Meta),"%a",
               IdentityOk?"IDENTIFIED":"CHECK CONSOLE");
+        if(IdentityOk)
+        {
+          EFI_DEVICE_PATH_PROTOCOL *DevicePath=DevicePathFromHandle(Candidates[Index]);
+          CHAR16 *FullPath=DevicePath!=NULL?
+              ConvertDevicePathToText(DevicePath,TRUE,TRUE):NULL;
+          if(FullPath!=NULL)
+          {
+            CHAR8 PathAscii[144];
+            UINTN Len;
+            NcGuiAscii(PathAscii,sizeof(PathAscii),FullPath);
+            Len=AsciiStrLen(PathAscii);
+            AsciiSPrint(Items[Index].Meta,sizeof(Items[Index].Meta),
+                       "PATH:%a",PathAscii+(Len>35u?Len-35u:0u));
+            FreePool(FullPath);
+          }
+        }
       }
       NcGuiPresentOperator(NcGuiScopeDisk,
           Destructive?"CHOOSE DISK TO ERASE":"SELECT SOURCE DISK",
