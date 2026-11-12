@@ -24,10 +24,13 @@ typedef uint8_t BOOLEAN;
 #endif
 
 #define NC_STREAM_LENGTH_MARKER 0xFFFFFFFDu
+/* A v3 unicast GRANT is not a data packet or an authentication signature. */
+#define NC_STREAM_GRANT_MARKER 0xFFFFFFFBu
+#define NC_STREAM_GRANT_REPEATS 4u
 /* v2 sequenced zero extent: header-only [u64 seq][u32 marker].
  * One packet expands to exactly one MiB zero bytes on the client.
  * This is a regular sequence number: NACK/retransmit is mandatory.
- * Only peers with READY protocol v2 may join such a stream. */
+ * Only peers with READY protocol v3 may join such a stream. */
 #define NC_STREAM_ZERO_1M_MARKER 0xFFFFFFFCu
 #define NC_STREAM_ZERO_1M_BYTES (1024u * 1024u)
 /* Calibration and real data reuse the same 64-bit sequence space. Real

@@ -189,7 +189,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_CTRL_PORT 9001u
 #define NETCLONE_READY_PORT 9002u
 #define NETCLONE_READY_MAGIC 0x4E435244u // NCRD
-#define NETCLONE_READY_VERSION 2u /* v2 zero-run framing; reject legacy receivers */
+#define NETCLONE_READY_VERSION 3u /* exact-length grant and v2 ZERO frames */
 #define NETCLONE_READY_TTL_MS 15000u
 #define NETCLONE_MAX_CLIENTS 128u
 STATIC UINT32 gNcVerification = 1u;
@@ -4303,6 +4303,45 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
                  L"SENDING v2 seq=0 zero-run enabled (not client-verified)");
     Stats->ProgressRevision++;
     NetCloneServerMaybeRenderDashboard(Stats);
+  }
+
+  /* Freeze local write authorization: only recipients who joined BEFORE S
+   * get a versioned transfer grant. Late arrivals stay in the next wave. */
+  if (Stats == NULL || Stats->AuthorizedCount == 0u)
+  {
+    Status = EFI_ACCESS_DENIED;
+    Print(L"TRANSFER_GRANT_REFUSED: no frozen cohort\n");
+    goto EndStreamSend;
+  }
+  {
+    UINT8 Grant[NETCLONE_HEADER_SIZE];
+    UINTN Rep, I;
+    NetCloneStoreU64Be(Grant, ExpandedImageBytes);
+    NetCloneStoreU32Be(Grant + 8u, NC_STREAM_GRANT_MARKER);
+    for (Rep = 0u; Rep < NC_STREAM_GRANT_REPEATS; Rep++)
+    {
+      for (I = 0u; I < Stats->AuthorizedCount; I++)
+      {
+        UINT32 Key = Stats->AuthorizedClientKeys[I];
+        EFI_IPv4_ADDRESS Ip;
+        if (Key == 0u) { Status = EFI_ACCESS_DENIED; goto EndStreamSend; }
+        Ip.Addr[0] = (UINT8)(Key >> 24);
+        Ip.Addr[1] = (UINT8)(Key >> 16);
+        Ip.Addr[2] = (UINT8)(Key >> 8);
+        Ip.Addr[3] = (UINT8)Key;
+        Status = NetCloneUdp4SendBlockingFrom(Udp4, NETCLONE_UDP_PORT,
+                            Ip, NETCLONE_UDP_PORT, Grant, sizeof(Grant));
+        if (EFI_ERROR(Status))
+        {
+          Print(L"TRANSFER_GRANT_TX_FAILED client=%u status=%r\n", (UINT32)I, Status);
+          goto EndStreamSend;
+        }
+      }
+      gBS->Stall(15000u);
+      NetCloneServerPumpBootDuringSend();
+    }
+    Print(L"TRANSFER_GRANTS_SENT clients=%u repeats=%u\n",
+          (UINT32)Stats->AuthorizedCount, (UINT32)NC_STREAM_GRANT_REPEATS);
   }
 
   // Out-of-band length declaration uses [BE uint64 expanded length]
@@ -12953,6 +12992,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINT64 BytesScheduled;
   UINT64 DiskTotalBytes;
   UINT64 ExpectedImageBytes;
+  UINT64 GrantedImageBytes;
+  BOOLEAN WaitForSessionLogged;
   NC_SHA256_CONTEXT ReceivedSha;
   UINT8 ReceivedDigest[NC_SHA256_BYTES];
   UINT64 ExpectedSeq;
@@ -13021,6 +13062,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   DiskTotalBytes = (BlockIo->Media->LastBlock + 1) * (UINT64)BlockIo->Media->BlockSize;
   ExpectedSeq = 0;
   ExpectedImageBytes = 0ull;
+  GrantedImageBytes = 0ull;
+  WaitForSessionLogged = FALSE;
   NcSha256Init(&ReceivedSha);
   DiskOffset = 0;
   FlushThresholdBytes = 0;
@@ -13059,6 +13102,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   LastReadySentUs = 0;
   LastFeedbackSentUs = 0;
   gNetCloneClientNackRequests = 0u;
+  gNetCloneClientNackSendFailures = 0u;
   gNetCloneNackGapSeq = ~(UINT64)0;
   gNetCloneNackGapFirstUs = 0;
   gNetCloneNackLastBurstUs = 0;
@@ -13450,12 +13494,37 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       DidWork = TRUE;
       RxPacketCount++;
 
+      /* A grant is directed only to a member of the frozen READY cohort.
+       * A station that enters PXE midstream cannot trust the active image. */
+      if (DataSize == NC_STREAM_GRANT_MARKER)
+      {
+        if (!NcStreamValidExpandedBytes(Seq, DiskTotalBytes,
+                                        BlockIo->Media->BlockSize) ||
+            (RealStreamStarted && GrantedImageBytes != Seq))
+        {
+          Status = EFI_COMPROMISED_DATA;
+          NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+          goto ExitRun;
+        }
+        if (!RealStreamStarted)
+        {
+          GrantedImageBytes = Seq;
+          if (ExpectedImageBytes != Seq) ExpectedImageBytes = 0ull;
+          WaitForSessionLogged = FALSE;
+          Print(L"TRANSFER_GRANT_RECEIVED bytes=%lu (not authenticated)\n", Seq);
+        }
+        NetCloneTankConsumeCurrent(&Tank, &TankHdr);
+        continue;
+      }
+
       // Exact image size is announced out of band before sequence zero.
       // The marker uses Seq as the length and never counts as disk data.
       if (DataSize == NC_STREAM_LENGTH_MARKER)
       {
         if (!NcStreamValidExpandedBytes(Seq, DiskTotalBytes, BlockIo->Media->BlockSize) ||
-            (ExpectedImageBytes != 0ull && ExpectedImageBytes != Seq))
+            (GrantedImageBytes != 0ull && GrantedImageBytes != Seq) ||
+            ((GrantedImageBytes != 0ull || RealStreamStarted) &&
+             ExpectedImageBytes != 0ull && ExpectedImageBytes != Seq))
         {
           Status = EFI_COMPROMISED_DATA;
           Print(L"STREAM_LENGTH_ANNOUNCE_INVALID bytes=%lu capacity=%lu\n",
@@ -13564,15 +13633,18 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         }
       }
 
-      /* Real DATA/ZERO/EOF without a valid exact-length declaration must
-       * not touch the destination disk. The length is announced before the
-       * first real packet; never interpret calibration as that declaration. */
-      if (ExpectedImageBytes == 0ull)
+      /* Ignore foreign in-progress multicast and keep READY heartbeats
+       * alive for the next wave. No grant+matching length means NO write. */
+      if (GrantedImageBytes == 0ull || ExpectedImageBytes == 0ull ||
+          GrantedImageBytes != ExpectedImageBytes)
       {
-        Status = EFI_COMPROMISED_DATA;
-        Print(L"REAL_STREAM_WITHOUT_LENGTH: refusing destructive restore\n");
+        if (!WaitForSessionLogged)
+        {
+          Print(L"WAITING_FOR_TRANSFER_GRANT: current stream not admitted; disk untouched\n");
+          WaitForSessionLogged = TRUE;
+        }
         NetCloneTankConsumeCurrent(&Tank, &TankHdr);
-        goto ExitRun;
+        continue;
       }
 
       /* A duplicate real Seq=0 MUST NOT reset a transfer already in progress.

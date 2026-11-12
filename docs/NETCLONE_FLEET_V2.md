@@ -495,3 +495,19 @@ NACK sends are counted separately as NACK_TX_FAILURE, avoiding conflation
 of requested repairs with actually dispatched packets. The total number
 of NACKs received at the server is separately measured; neither metric by
 itself establishes physical Ethernet frame loss.
+
+## Version-3 explicit cohort admission safety gate
+
+A v3 client can boot PXE and send READY during an existing transfer, but
+cannot write multicast data unless its address was individually granted
+admission to the frozen cohort. Before the image-length declarations, the
+server sends four short unicast grant frames containing the selected
+expanded image byte count to each authorized receiver. Firmware requires
+both the grant and matching advertised length before accepting any DATA,
+ZERO or EOF. Other datagrams are ignored (with a single visible WAITING
+message), while the client continues to send READY for the next wave.
+This prevents partial restore caused by joining multicast midstream.
+GRANT is not cryptographically authenticated and does not constitute
+random-access late-join, source hashing or a final success certificate.
+The QEMU single-receiver run now uses a freshly regenerated RAW image,
+separately proving unicast independent of the prior SPARSE run.

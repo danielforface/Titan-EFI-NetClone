@@ -14,16 +14,16 @@ import test_runner
 
 SRC = (pathlib.Path(__file__).resolve().parents[1] / "NetClonePkg" / "NetCloneApp.c").read_text(encoding="utf-8")
 READY_MAGIC = 0x4E435244  # ASCII NCRD
-READY_VERSION = 2
+READY_VERSION = 3
 
 
 class ReadyContract(unittest.TestCase):
     def test_ready_frame_is_versioned_and_exactly_eight_bytes(self):
         frame = struct.pack(">II", READY_MAGIC, READY_VERSION)
-        self.assertEqual(frame, b"NCRD\x00\x00\x00\x02")
+        self.assertEqual(frame, b"NCRD\x00\x00\x00\x03")
         self.assertEqual(len(frame), 8)
         self.assertIn("#define NETCLONE_READY_MAGIC 0x4E435244u", SRC)
-        self.assertIn("#define NETCLONE_READY_VERSION 2u", SRC)
+        self.assertIn("#define NETCLONE_READY_VERSION 3u", SRC)
         self.assertIn("Rx->DataLength == 8u", SRC)
 
     def test_ready_is_persistent_and_uses_correct_port(self):
