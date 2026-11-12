@@ -557,3 +557,15 @@ All disk menus print full UEFI hardware paths even when manufacturer,
 model and serial are available. Identified GUI disk rows additionally show
 a short path suffix alongside model/serial/capacity; the full path is
 available via console. Unknown-identity targets retain blocked graphic W.
+
+## Client transfer visibility beyond percentage
+
+The PXE restore view now shows datagrams received, first missing/ordered
+sequence, receiver RAM pressure, successfully transmitted NACK requests,
+NACK transmit failures, zero-run extents, committed disk MiB and a
+one-second sample of committed disk KiB/s. Live figures refresh from the
+same 200ms feedback window used by the server; graphics repaint remains
+rate-limited. This is committed bytes rather than simply scheduled DMA
+writes. ZeroRuns counts 1MiB ZERO extents (not direct received packets).
+Successful final Flush and optional SHA verification retain their own
+independent completion checks and are never inferred from the dashboard.

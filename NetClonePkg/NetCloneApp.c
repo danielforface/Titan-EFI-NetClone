@@ -783,6 +783,23 @@ STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
     Print(L"CLIENT_GUI_FAILED=%r; console remains available\n",S);
   }
 }
+/* Receiver UI telemetry is read-only and never authorizes a disk write.
+ * Separate received datagrams, ordered sequences, repaired gaps, committed
+ * disk bytes, RAM pressure and durable flush status. */
+typedef struct {
+  UINT64 DatagramCount;
+  UINT64 OrderedSeq;
+  UINT64 ZeroRuns;
+  UINT64 DiskCommitted;
+  UINT64 LastRateBytes;
+  UINT64 LastRateSampleUs;
+  UINT32 NacksSent;
+  UINT32 NackTxErrors;
+  UINT32 RamUsedPct;
+  UINT32 DiskWriteKiBps;
+} NC_CLIENT_LIVE_METRICS;
+STATIC NC_CLIENT_LIVE_METRICS gNcClientLiveMetrics;
+
 STATIC VOID NcGuiClientProgress(CONST CHAR8 *Step,UINT64 Committed,
                                UINT64 Total,BOOLEAN Network,BOOLEAN Warning)
 {
@@ -793,11 +810,27 @@ STATIC VOID NcGuiClientProgress(CONST CHAR8 *Step,UINT64 Committed,
          (gNcGui.ReducedMotion ? 4000000ull : 1000000ull) &&
      Committed!=Total) return;
   gNcGuiClientLastDrawUs=Now;
-  NcGuiPresentOperator(Network?NcGuiScopeClientReceive:NcGuiScopeClientCopy,
-                       Step,Network?"PXE NETWORK / DISK WRITE PIPELINE":
-                                    "OFFLINE IMAGE / LOCAL DISK I/O",
-                       "WRITE PROGRESS IS NOT FINAL FLUSH OR SHA VERIFICATION",
-                       NULL,0u,Committed,Total,Warning);
+  {
+    CHAR8 Subtitle[96],Details[128];
+    if(Network)
+    {
+      AsciiSPrint(Subtitle,sizeof(Subtitle),
+          "RX %lu PKTS  |  SEQ %lu  |  RAM %u%%",
+          gNcClientLiveMetrics.DatagramCount,gNcClientLiveMetrics.OrderedSeq,
+          gNcClientLiveMetrics.RamUsedPct);
+      AsciiSPrint(Details,sizeof(Details),
+          "DISK %lu MiB  |  %u KiB/s  |  NACK %u (+%u TX FAIL)  |  ZERO %lu MiB",
+          gNcClientLiveMetrics.DiskCommitted>>20,
+          gNcClientLiveMetrics.DiskWriteKiBps,
+          gNcClientLiveMetrics.NacksSent,gNcClientLiveMetrics.NackTxErrors,
+          gNcClientLiveMetrics.ZeroRuns);
+    }
+    NcGuiPresentOperator(Network?NcGuiScopeClientReceive:NcGuiScopeClientCopy,
+                         Step,Network?Subtitle:"OFFLINE IMAGE / LOCAL DISK I/O",
+                         Network?Details:
+                             "WRITE PROGRESS IS NOT FINAL FLUSH OR SHA VERIFICATION",
+                         NULL,0u,Committed,Total,Warning);
+  }
 }
 
 STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
@@ -12983,6 +13016,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   LastFeedbackSentUs = 0;
   gNetCloneClientNackRequests = 0u;
   gNetCloneClientNackSendFailures = 0u;
+  ZeroMem(&gNcClientLiveMetrics,sizeof(gNcClientLiveMetrics));
   gNetCloneNackGapSeq = ~(UINT64)0;
   gNetCloneNackGapFirstUs = 0;
   gNetCloneNackLastBurstUs = 0;
@@ -13315,6 +13349,38 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
           if (ReorderValid[Slot]) Backlogged++;
         UsedPct = NcGovMax(UsedPct,
                 (UINT32)(Backlogged * 100u / NETCLONE_RX_REORDER_WINDOW));
+      }
+      /* Both the console and graphics show live packet/repair counts, not
+       * merely percentage of bytes committed. Sample disk rate over one
+       * second to avoid claiming burst rate for individual write calls. */
+      {
+        UINT64 Stamp=NetCloneGetTimeUs();
+        gNcClientLiveMetrics.DatagramCount=RxPacketCount;
+        gNcClientLiveMetrics.OrderedSeq=ExpectedSeq;
+        gNcClientLiveMetrics.ZeroRuns=ZeroRunCount;
+        gNcClientLiveMetrics.DiskCommitted=BytesWritten;
+        gNcClientLiveMetrics.NacksSent=gNetCloneClientNackRequests;
+        gNcClientLiveMetrics.NackTxErrors=gNetCloneClientNackSendFailures;
+        gNcClientLiveMetrics.RamUsedPct=NcGovMin(UsedPct,100u);
+        if(gNcClientLiveMetrics.LastRateSampleUs==0ull)
+        {
+          gNcClientLiveMetrics.LastRateSampleUs=Stamp;
+          gNcClientLiveMetrics.LastRateBytes=BytesWritten;
+        }
+        else if(Stamp-gNcClientLiveMetrics.LastRateSampleUs>=1000000ull)
+        {
+          UINT64 DeltaBytes=BytesWritten>=gNcClientLiveMetrics.LastRateBytes?
+              BytesWritten-gNcClientLiveMetrics.LastRateBytes:0ull;
+          UINT64 DeltaUs=Stamp-gNcClientLiveMetrics.LastRateSampleUs;
+          UINT64 KiBps=((DeltaBytes/1024ull)*1000000ull)/DeltaUs;
+          gNcClientLiveMetrics.DiskWriteKiBps=KiBps>0xFFFFFFFFull?
+              0xFFFFFFFFu:(UINT32)KiBps;
+          gNcClientLiveMetrics.LastRateSampleUs=Stamp;
+          gNcClientLiveMetrics.LastRateBytes=BytesWritten;
+          if(gNcGui.Enabled)
+            NcGuiClientProgress("PXE DISK RESTORE",BytesWritten,
+                                ExpectedImageBytes,TRUE,FALSE);
+        }
       }
       LastFeedbackSentUs = NetCloneGetTimeUs();
       (VOID) NetCloneClientSendFeedback(
