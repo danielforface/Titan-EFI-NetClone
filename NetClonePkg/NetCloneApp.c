@@ -972,6 +972,7 @@ STATIC VOID NetCloneConnectAllNics(VOID);
 STATIC VOID NetCloneCloseUdp4ChildOnController(IN EFI_HANDLE Controller, IN OUT EFI_HANDLE *InOutChild, IN OUT EFI_UDP4_PROTOCOL **InOutUdp4);
 STATIC VOID NetCloneCtrlSockCloseOnController(IN EFI_HANDLE Controller, IN OUT NETCLONE_CTRL_SOCKET *S);
 STATIC EFI_STATUS NetCloneOpenUdp4(OUT EFI_HANDLE *OutChildHandle, OUT EFI_UDP4_PROTOCOL **OutUdp4);
+STATIC VOID NetCloneServerPumpBootDuringSend(VOID);
 STATIC EFI_STATUS NetCloneSendImageFileMulticast(IN EFI_UDP4_PROTOCOL *Udp4, IN OUT NETCLONE_CTRL_SOCKET *CtrlSock, IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *ImgPath, IN UINTN StallMicros, IN UINTN BurstSize, IN OUT NETCLONE_SERVER_STATS *Stats);
 STATIC EFI_STATUS NetCloneFileClearReadOnlyAndTruncate(IN EFI_FILE_PROTOCOL *File);
 
@@ -1426,6 +1427,7 @@ STATIC VOID NetCloneServerServeNacks(
 
   // Keep a real-time-ish tick even while inside long send loops.
   gServerTickMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+  NetCloneServerPumpBootDuringSend();
 
   (VOID) CtrlSock->Udp4->Poll(CtrlSock->Udp4);
 
@@ -3925,6 +3927,7 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
         {
           UINTN Take = (Remaining > (1024u * 1024u)) ? (1024u * 1024u) : (UINTN)Remaining;
           NcSha256Update(&Ctx, Scratch, Take);
+          NetCloneServerPumpBootDuringSend();
           Hashed += Take;
           NetCloneHashProgress(Stats, Hashed, &LastShown);
           Remaining -= Take;
@@ -3946,6 +3949,7 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
             goto HashExit;
           }
           NcSha256Update(&Ctx, Scratch, Take);
+          NetCloneServerPumpBootDuringSend();
           Hashed += Take;
           NetCloneHashProgress(Stats, Hashed, &LastShown);
           Remaining -= Take;
@@ -3986,6 +3990,7 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
         goto HashExit;
       }
       NcSha256Update(&Ctx, Scratch, Take);
+          NetCloneServerPumpBootDuringSend();
       Hashed += Take;
       NetCloneHashProgress(Stats, Hashed, &LastShown);
       Done += Take;
@@ -7269,6 +7274,717 @@ STATIC VOID NetCloneTftpHandleAck(
 STATIC VOID NcGuiScanImageCatalog(IN EFI_FILE_PROTOCOL *Root,
                                   IN OUT NETCLONE_SERVER_STATS *S,
                                   IN CONST CHAR16 *Active);
+/* Cooperative EFI service pump: DHCP, ProxyDHCP, TFTP and READY remain
+ * operational while sender streams data and hashes source. No preemptive
+ * threads, no nested pump. Late clients remain in the next-wave queue. */
+typedef struct {
+  NETCLONE_UDP_RX_SOCKET *Dhcp, *Proxy, *TftpListen, *ReadyListen;
+  NETCLONE_READY_CLIENT *ReadyClients;
+  NETCLONE_DHCP_LEASE *Leases;
+  NETCLONE_TFTP_SESSION *Sessions;
+  UINTN ReadyCount, LeaseCount, SessionCount;
+  EFI_HANDLE Controller;
+  EFI_IPv4_ADDRESS ServerIp, Mask, PoolStart, PoolEnd, Broadcast;
+  CONST UINT8 *BootBase;
+  UINTN BootSize;
+  UINT32 LastServiceMs;
+  BOOLEAN InPump, AdmissionClosed;
+  EFI_STATUS Error;
+  UINT64 ServiceQuantaDuringSend, LateReadyArrivals, ExistingReadyHeartbeats;
+} NETCLONE_PXE_SERVICE_CONTEXT;
+STATIC NETCLONE_PXE_SERVICE_CONTEXT *gNcPxeService = NULL;
+
+STATIC EFI_STATUS NetCloneServicePxeOnce(IN OUT NETCLONE_PXE_SERVICE_CONTEXT *Ctx,
+                                         IN UINT32 NowMs)
+{
+  EFI_STATUS Status = EFI_SUCCESS;
+  UINTN i;
+  BOOLEAN Quiet;
+  if (Ctx == NULL || Ctx->InPump) return EFI_NOT_READY;
+  if (EFI_ERROR(Ctx->Error)) return Ctx->Error;
+  Ctx->InPump = TRUE;
+  gServerTickMs = NowMs;
+  Quiet = (BOOLEAN)(gServerStats != NULL &&
+                     gServerStats->DashboardEnabled && !gServerStats->Verbose);
+
+    // Poll sockets.
+    if ((*Ctx->Dhcp).Udp4 != NULL)
+    {
+      (VOID) (*Ctx->Dhcp).Udp4->Poll((*Ctx->Dhcp).Udp4);
+    }
+    if ((*Ctx->Proxy).Udp4 != NULL)
+    {
+      (VOID) (*Ctx->Proxy).Udp4->Poll((*Ctx->Proxy).Udp4);
+    }
+    if ((*Ctx->TftpListen).Udp4 != NULL)
+    {
+      (VOID) (*Ctx->TftpListen).Udp4->Poll((*Ctx->TftpListen).Udp4);
+    }
+    if ((*Ctx->ReadyListen).Udp4 != NULL)
+    {
+      (VOID) (*Ctx->ReadyListen).Udp4->Poll((*Ctx->ReadyListen).Udp4);
+    }
+
+    if ((*Ctx->ReadyListen).RxDone)
+    {
+      EFI_UDP4_RECEIVE_DATA *Rx = (*Ctx->ReadyListen).RxToken.Packet.RxData;
+      (*Ctx->ReadyListen).RxDone = FALSE;
+      if (!EFI_ERROR((*Ctx->ReadyListen).RxToken.Status) && Rx != NULL && Rx->DataLength == 8u)
+      {
+        UINT8 Msg[8];
+        UINTN Copied = 0;
+        UINT32 Frag;
+        for (Frag = 0; Frag < Rx->FragmentCount && Copied < sizeof(Msg); Frag++)
+        {
+          UINTN Size = (UINTN)Rx->FragmentTable[Frag].FragmentLength;
+          VOID *Ptr = Rx->FragmentTable[Frag].FragmentBuffer;
+          if (Ptr == NULL || Size > sizeof(Msg) - Copied)
+            break;
+          CopyMem(Msg + Copied, Ptr, Size);
+          Copied += Size;
+        }
+        if (Copied == sizeof(Msg))
+        {
+          UINT32 MagicBe, VersionBe;
+          UINT32 ClientAddr = NetCloneIpv4ToU32(Rx->UdpSession.SourceAddress);
+          UINT32 Subnet = NetCloneIpv4ToU32(Ctx->Mask);
+          CopyMem(&MagicBe, Msg, 4);
+          CopyMem(&VersionBe, Msg + 4, 4);
+          if (SwapBytes32(MagicBe) == NETCLONE_READY_MAGIC &&
+              SwapBytes32(VersionBe) == NETCLONE_READY_VERSION &&
+              (ClientAddr & Subnet) == (NetCloneIpv4ToU32(Ctx->ServerIp) & Subnet) &&
+              ClientAddr != NetCloneIpv4ToU32(Ctx->ServerIp))
+          {
+            UINTN CIdx;
+            NetCloneServerStatsTouchClient(Rx->UdpSession.SourceAddress, NowMs,
+                                         FALSE, FALSE, FALSE, FALSE);
+            if (gServerStats != NULL)
+            {
+              for (CIdx = 0; CIdx < NETCLONE_MAX_CLIENTS; CIdx++)
+              {
+                NETCLONE_SERVER_CLIENT *C = &gServerStats->Clients[CIdx];
+                if (C->Active &&
+                    CompareMem(&C->Ip, &Rx->UdpSession.SourceAddress, sizeof(C->Ip)) == 0)
+                {
+                  C->ReadySeen = TRUE;
+                  C->ReadyLastSeenMs = NowMs;
+                  break;
+                }
+              }
+            }
+            if (Ctx->AdmissionClosed &&
+                NetCloneCohortContains(gServerStats, Rx->UdpSession.SourceAddress))
+              Ctx->ExistingReadyHeartbeats++;
+            else if (NetCloneReadyTouch(Ctx->ReadyClients,
+                                  Ctx->ReadyCount,
+                                  Rx->UdpSession.SourceAddress, NowMs))
+            {
+              if (Ctx->AdmissionClosed)
+              {
+                Ctx->LateReadyArrivals++;
+                if (gServerStats != NULL)
+                {
+                  gServerStats->DashReadyActive = (UINT32)NetCloneReadyActiveCount(
+                      Ctx->ReadyClients, Ctx->ReadyCount, NowMs);
+                  UnicodeSPrint(gServerStats->UiEvent, sizeof(gServerStats->UiEvent),
+                      L"NEW PXE WAITING: queued next wave; active cohort protected");
+                  gServerStats->ProgressRevision++;
+                }
+                Print(L"READY_QUEUED_NEXT_WAVE (active transfer unchanged)\n");
+              }
+              Print(L"READY_REGISTERED %u.%u.%u.%u count=%u\n",
+                    Rx->UdpSession.SourceAddress.Addr[0],
+                    Rx->UdpSession.SourceAddress.Addr[1],
+                    Rx->UdpSession.SourceAddress.Addr[2],
+                    Rx->UdpSession.SourceAddress.Addr[3],
+                    (UINT32)NetCloneReadyActiveCount(
+                        Ctx->ReadyClients, Ctx->ReadyCount, NowMs));
+            }
+          }
+        }
+      }
+      if (Rx != NULL)
+        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+      Status = NetCloneUdpArmReceive(&(*Ctx->ReadyListen));
+      if (EFI_ERROR(Status))
+      {
+        Print(L"READY receive rearm failed: %r\n", Status);
+        goto PumpExit;
+      }
+    }
+
+    // Poll active TFTP sessions (ephemeral ports).
+    for (i = 0; i < (Ctx->SessionCount); i++)
+    {
+      if (Ctx->Sessions[i].Active && Ctx->Sessions[i].Sock.Udp4 != NULL)
+      {
+        (VOID) Ctx->Sessions[i].Sock.Udp4->Poll(Ctx->Sessions[i].Sock.Udp4);
+      }
+    }
+
+
+    // DHCP packet ready?
+    if ((*Ctx->Dhcp).RxDone)
+    {
+      EFI_UDP4_RECEIVE_DATA *Rx = (*Ctx->Dhcp).RxToken.Packet.RxData;
+      (*Ctx->Dhcp).RxDone = FALSE;
+
+      if ((Rx != NULL) && (Rx->FragmentCount == 1) &&
+        (Rx->FragmentTable[0].FragmentBuffer != NULL) &&
+        (Rx->FragmentTable[0].FragmentLength >= Rx->DataLength) &&
+        (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
+      {
+        UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
+        UINTN Len = Rx->DataLength;
+        NETCLONE_DHCP_HDR *Req = (NETCLONE_DHCP_HDR *)Buf;
+        UINT32 Magic = SwapBytes32(Req->Magic);
+
+        if ((Magic == NETCLONE_DHCP_MAGIC_COOKIE) &&
+            NetCloneDhcpIsBootRequest(Req, Len) &&
+            (CompareMem(&Rx->UdpSession.SourceAddress, &Ctx->ServerIp, sizeof(Ctx->ServerIp)) != 0))
+        {
+          UINT8 MsgType;
+          UINTN OptOff;
+          UINTN OptLen;
+          NETCLONE_DHCP_LEASE *Lease;
+          UINT8 Reply[600];
+          NETCLONE_DHCP_HDR *Rep;
+          UINT8 Mt;
+          EFI_IPv4_ADDRESS Yi;
+          UINT32 LeaseTime;
+          UINT8 ServerId[4];
+          UINT8 Subnet[4];
+
+          OptOff = (UINTN)((UINT8 *)Req->Options - Buf);
+          OptLen = (Len > OptOff) ? (Len - OptOff) : 0;
+          MsgType = NetCloneDhcpGetMsgType(Req->Options, OptLen);
+
+          Lease = NetCloneFindOrAllocLease(Ctx->Leases, Ctx->LeaseCount, Req->Chaddr, Req->Hlen, Ctx->PoolStart, Ctx->PoolEnd);
+          if (Lease != NULL)
+          {
+            Yi = Lease->Ip;
+            if (gServerStats != NULL)
+            {
+              gServerStats->DhcpRx++;
+              NetCloneServerStatsTouchClient(Yi, NowMs, TRUE, FALSE, FALSE, FALSE);
+            }
+
+            if (!Quiet)
+            {
+              Print(L"DHCP: type=%u -> %d.%d.%d.%d\n", (UINT32)MsgType, Yi.Addr[0], Yi.Addr[1], Yi.Addr[2], Yi.Addr[3]);
+            }
+
+            ZeroMem(Reply, sizeof(Reply));
+            Rep = (NETCLONE_DHCP_HDR *)Reply;
+            Rep->Op = 2; // BOOTREPLY
+            Rep->Htype = Req->Htype;
+            Rep->Hlen = Req->Hlen;
+            Rep->Hops = 0;
+            Rep->Xid = Req->Xid;
+            Rep->Secs = 0;
+            Rep->Flags = Req->Flags;
+            Rep->Ciaddr = 0;
+            Rep->Yiaddr = SwapBytes32(NetCloneIpv4ToU32(Yi));
+            Rep->Siaddr = SwapBytes32(NetCloneIpv4ToU32(Ctx->ServerIp));
+            Rep->Giaddr = 0;
+            CopyMem(Rep->Chaddr, Req->Chaddr, sizeof(Rep->Chaddr));
+            // Offer boot filename.
+            {
+              CONST CHAR8 *Boot = "EFI/BOOT/BOOTX64.EFI";
+              UINTN j;
+              for (j = 0; j < 127 && Boot[j] != 0; j++)
+              {
+                Rep->File[j] = (UINT8)Boot[j];
+              }
+              Rep->File[127] = 0;
+            }
+            Rep->Magic = SwapBytes32(NETCLONE_DHCP_MAGIC_COOKIE);
+
+            // Options
+            OptOff = (UINTN)((UINT8 *)Rep->Options - Reply);
+            OptLen = sizeof(Reply);
+
+            if (MsgType == 1)
+            {
+              Mt = 2; // OFFER
+              if (gServerStats != NULL)
+                gServerStats->DhcpOfferTx++;
+            }
+            else if (MsgType == 3)
+            {
+              Mt = 5; // ACK
+              if (gServerStats != NULL)
+                gServerStats->DhcpAckTx++;
+            }
+            else
+            {
+              Mt = 2;
+              if (gServerStats != NULL)
+                gServerStats->DhcpOfferTx++;
+            }
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 53, &Mt, 1);
+
+            // Server identifier
+            ServerId[0] = Ctx->ServerIp.Addr[0];
+            ServerId[1] = Ctx->ServerIp.Addr[1];
+            ServerId[2] = Ctx->ServerIp.Addr[2];
+            ServerId[3] = Ctx->ServerIp.Addr[3];
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 54, ServerId, 4);
+
+            // Subnet mask
+            Subnet[0] = Ctx->Mask.Addr[0];
+            Subnet[1] = Ctx->Mask.Addr[1];
+            Subnet[2] = Ctx->Mask.Addr[2];
+            Subnet[3] = Ctx->Mask.Addr[3];
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 1, Subnet, 4);
+
+            // Router (default gateway) -> server itself
+            {
+              UINT8 RouterOpt[4];
+              RouterOpt[0] = Ctx->ServerIp.Addr[0];
+              RouterOpt[1] = Ctx->ServerIp.Addr[1];
+              RouterOpt[2] = Ctx->ServerIp.Addr[2];
+              RouterOpt[3] = Ctx->ServerIp.Addr[3];
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 3, RouterOpt, 4);
+            }
+
+            // DNS -> server itself
+            {
+              UINT8 DnsOpt[4];
+              DnsOpt[0] = Ctx->ServerIp.Addr[0];
+              DnsOpt[1] = Ctx->ServerIp.Addr[1];
+              DnsOpt[2] = Ctx->ServerIp.Addr[2];
+              DnsOpt[3] = Ctx->ServerIp.Addr[3];
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 6, DnsOpt, 4);
+            }
+
+            // Ctx->Broadcast address
+            {
+              UINT8 BcOpt[4];
+              BcOpt[0] = 192;
+              BcOpt[1] = 168;
+              BcOpt[2] = 10;
+              BcOpt[3] = 255;
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 28, BcOpt, 4);
+            }
+
+            // Lease time
+            LeaseTime = SwapBytes32(3600);
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 51, &LeaseTime, 4);
+
+            // Bootfile name (option 67). Many PXE clients also accept the DHCP 'file' field.
+            {
+              CONST CHAR8 *BootName = "EFI/BOOT/BOOTX64.EFI";
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 67, BootName, (UINT8)AsciiStrLen(BootName));
+            }
+
+            // TFTP server name (option 66). Some PXE clients require this even if siaddr/file are set.
+            {
+              CHAR8 TftpName[32];
+              AsciiSPrint(TftpName, sizeof(TftpName), "%u.%u.%u.%u",
+                          (UINT32)Ctx->ServerIp.Addr[0], (UINT32)Ctx->ServerIp.Addr[1], (UINT32)Ctx->ServerIp.Addr[2], (UINT32)Ctx->ServerIp.Addr[3]);
+              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 66, TftpName, (UINT8)AsciiStrLen(TftpName));
+            }
+
+            // End
+            if (OptOff < OptLen)
+            {
+              Reply[OptOff++] = 0xFF;
+            }
+
+            (VOID) NetCloneUdp4SendBlockingFrom((*Ctx->Dhcp).Udp4, NETCLONE_DHCP_SERVER_PORT, Ctx->Broadcast, NETCLONE_DHCP_CLIENT_PORT, Reply, OptOff);
+          }
+        }
+      }
+
+      if (Rx != NULL)
+      {
+        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+      }
+      (VOID) NetCloneUdpArmReceive(&(*Ctx->Dhcp));
+    }
+
+    // ProxyDHCP packet ready?
+    if ((*Ctx->Proxy).RxDone)
+    {
+      EFI_UDP4_RECEIVE_DATA *Rx = (*Ctx->Proxy).RxToken.Packet.RxData;
+      (*Ctx->Proxy).RxDone = FALSE;
+
+      if ((Rx != NULL) && (Rx->FragmentCount == 1) &&
+        (Rx->FragmentTable[0].FragmentBuffer != NULL) &&
+        (Rx->FragmentTable[0].FragmentLength >= Rx->DataLength) &&
+        (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
+      {
+        UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
+        UINTN Len = Rx->DataLength;
+        NETCLONE_DHCP_HDR *Req = (NETCLONE_DHCP_HDR *)Buf;
+        UINT32 Magic = SwapBytes32(Req->Magic);
+
+        if ((Magic == NETCLONE_DHCP_MAGIC_COOKIE) &&
+            NetCloneDhcpIsBootRequest(Req, Len) &&
+            (CompareMem(&Rx->UdpSession.SourceAddress, &Ctx->ServerIp, sizeof(Ctx->ServerIp)) != 0))
+        {
+          UINT8 MsgType;
+          UINTN OptOff;
+          UINTN OptLen;
+          UINT8 Reply[600];
+          NETCLONE_DHCP_HDR *Rep;
+          UINT8 Mt;
+          UINT32 LeaseTime;
+          UINT8 ServerId[4];
+          UINT8 Subnet[4];
+
+          OptOff = (UINTN)((UINT8 *)Req->Options - Buf);
+          OptLen = (Len > OptOff) ? (Len - OptOff) : 0;
+          MsgType = NetCloneDhcpGetMsgType(Req->Options, OptLen);
+
+          if (gServerStats != NULL)
+          {
+            gServerStats->ProxyRx++;
+            NetCloneServerStatsTouchClient(Rx->UdpSession.SourceAddress, NowMs, FALSE, TRUE, FALSE, FALSE);
+          }
+
+          if (!Quiet)
+          {
+            Print(L"ProxyDHCP: type=%u\n", (UINT32)MsgType);
+          }
+
+          ZeroMem(Reply, sizeof(Reply));
+          Rep = (NETCLONE_DHCP_HDR *)Reply;
+          Rep->Op = 2; // BOOTREPLY
+          Rep->Htype = Req->Htype;
+          Rep->Hlen = Req->Hlen;
+          Rep->Hops = 0;
+          Rep->Xid = Req->Xid;
+          Rep->Secs = 0;
+          Rep->Flags = Req->Flags;
+          Rep->Ciaddr = 0;
+          Rep->Yiaddr = 0; // ProxyDHCP does not assign an IP
+          Rep->Siaddr = SwapBytes32(NetCloneIpv4ToU32(Ctx->ServerIp));
+          Rep->Giaddr = 0;
+          CopyMem(Rep->Chaddr, Req->Chaddr, sizeof(Rep->Chaddr));
+          {
+            CONST CHAR8 *Boot = "EFI/BOOT/BOOTX64.EFI";
+            UINTN j;
+            for (j = 0; j < 127 && Boot[j] != 0; j++)
+            {
+              Rep->File[j] = (UINT8)Boot[j];
+            }
+            Rep->File[127] = 0;
+          }
+          Rep->Magic = SwapBytes32(NETCLONE_DHCP_MAGIC_COOKIE);
+
+          OptOff = (UINTN)((UINT8 *)Rep->Options - Reply);
+          OptLen = sizeof(Reply);
+
+          if (MsgType == 1)
+          {
+            Mt = 2; // OFFER
+            if (gServerStats != NULL)
+              gServerStats->ProxyOfferTx++;
+          }
+          else if (MsgType == 3)
+          {
+            Mt = 5; // ACK
+            if (gServerStats != NULL)
+              gServerStats->ProxyAckTx++;
+          }
+          else
+          {
+            Mt = 2;
+            if (gServerStats != NULL)
+              gServerStats->ProxyOfferTx++;
+          }
+          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 53, &Mt, 1);
+
+          ServerId[0] = Ctx->ServerIp.Addr[0];
+          ServerId[1] = Ctx->ServerIp.Addr[1];
+          ServerId[2] = Ctx->ServerIp.Addr[2];
+          ServerId[3] = Ctx->ServerIp.Addr[3];
+          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 54, ServerId, 4);
+
+          Subnet[0] = Ctx->Mask.Addr[0];
+          Subnet[1] = Ctx->Mask.Addr[1];
+          Subnet[2] = Ctx->Mask.Addr[2];
+          Subnet[3] = Ctx->Mask.Addr[3];
+          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 1, Subnet, 4);
+
+          LeaseTime = SwapBytes32(3600);
+          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 51, &LeaseTime, 4);
+
+          {
+            CONST CHAR8 *BootName = "EFI/BOOT/BOOTX64.EFI";
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 67, BootName, (UINT8)AsciiStrLen(BootName));
+          }
+          {
+            CHAR8 TftpName[32];
+            AsciiSPrint(TftpName, sizeof(TftpName), "%u.%u.%u.%u",
+                        (UINT32)Ctx->ServerIp.Addr[0], (UINT32)Ctx->ServerIp.Addr[1], (UINT32)Ctx->ServerIp.Addr[2], (UINT32)Ctx->ServerIp.Addr[3]);
+            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 66, TftpName, (UINT8)AsciiStrLen(TftpName));
+          }
+
+          if (OptOff < OptLen)
+          {
+            Reply[OptOff++] = 0xFF;
+          }
+
+          (VOID) NetCloneUdp4SendBlockingFrom((*Ctx->Proxy).Udp4, NETCLONE_PXE_PROXY_PORT, Ctx->Broadcast, NETCLONE_DHCP_CLIENT_PORT, Reply, OptOff);
+        }
+      }
+
+      if (Rx != NULL)
+      {
+        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+      }
+      (VOID) NetCloneUdpArmReceive(&(*Ctx->Proxy));
+    }
+
+    // TFTP RRQ packet ready on port 69?
+    if ((*Ctx->TftpListen).RxDone)
+    {
+      EFI_UDP4_RECEIVE_DATA *Rx = (*Ctx->TftpListen).RxToken.Packet.RxData;
+      (*Ctx->TftpListen).RxDone = FALSE;
+
+      if ((Rx != NULL) && (Rx->DataLength >= 4))
+      {
+        UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
+        UINTN Len = Rx->DataLength;
+        UINT16 Op = (UINT16)((Buf[0] << 8) | Buf[1]);
+        if (Op == 1)
+        {
+          // RRQ
+          EFI_IPv4_ADDRESS ClientIp = Rx->UdpSession.SourceAddress;
+          UINT16 ClientPort = Rx->UdpSession.SourcePort;
+          UINT16 BlockSize = 512;
+          BOOLEAN WantsOptions = FALSE;
+          BOOLEAN ReqBlkOpt = FALSE;
+          BOOLEAN ReqTsizeOpt = FALSE;
+          NETCLONE_TFTP_SESSION *S;
+
+          if (gServerStats != NULL)
+          {
+            gServerStats->TftpRrqRx++;
+            NetCloneServerStatsTouchClient(ClientIp, NowMs, FALSE, FALSE, TRUE, FALSE);
+          }
+
+          if (!Quiet)
+          {
+            Print(L"TFTP RRQ from %d.%d.%d.%d:%u (len=%u)\n", ClientIp.Addr[0], ClientIp.Addr[1], ClientIp.Addr[2], ClientIp.Addr[3], (UINT32)ClientPort, (UINT32)Len);
+          }
+
+          // Parse option-extension RRQ (RFC2347). If options are present, we must
+          // respond with OACK and then wait for ACK(0) before sending DATA(1).
+          NetCloneTftpParseRrqOptions(Buf, Len, &WantsOptions, &BlockSize, &ReqBlkOpt, &ReqTsizeOpt);
+
+          S = NetCloneTftpFindSession(Ctx->Sessions, (Ctx->SessionCount), ClientIp, ClientPort);
+          if (S != NULL && S->Active)
+          {
+            // Retransmit from the session's server TID.
+            if (!Quiet)
+            {
+              Print(L"TFTP RRQ retransmit (client %u) -> serverport=%u\n", (UINT32)ClientPort, (UINT32)S->ServerPort);
+            }
+            if (S->AwaitAck0)
+            {
+              (VOID) NetCloneTftpSendOack(S->Sock.Udp4, S);
+            }
+            else
+            {
+              (VOID) NetCloneTftpSendData(S->Sock.Udp4, S);
+            }
+            S->LastSendTickMs = NowMs;
+            S->RetryCount = 0;
+          }
+          else
+          {
+            S = NetCloneTftpAllocSession(Ctx->Sessions, (Ctx->SessionCount));
+            if (S == NULL)
+            {
+              if (!Quiet)
+              {
+                Print(L"No free TFTP session slots.\n");
+              }
+            }
+            else
+            {
+              Status = NetCloneTftpStartSession(
+                  Ctx->Controller,
+                  Ctx->ServerIp,
+                  Ctx->Mask,
+                  ClientIp,
+                  ClientPort,
+                  (CONST UINT8 *)Ctx->BootBase,
+                  Ctx->BootSize,
+                  BlockSize,
+                  S);
+              if (EFI_ERROR(Status))
+              {
+                if (gServerStats != NULL)
+                  gServerStats->TftpErrors++;
+                if (!Quiet)
+                {
+                  Print(L"TFTP session start failed: %r\n", Status);
+                }
+                NetCloneTftpCloseSessionOnController(Ctx->Controller, S);
+              }
+              else
+              {
+                S->Stats = gServerStats;
+                if (gServerStats != NULL)
+                  gServerStats->TftpSessionsStarted++;
+
+                if (!Quiet)
+                {
+                  Print(L"TFTP session: clientport=%u blksize=%u serverport=%u\n", (UINT32)S->ClientPort, (UINT32)S->BlockSize, (UINT32)S->ServerPort);
+                }
+                // // --- FIX: Disable OACK (Options) to prevent Error Code 4/8 ---
+                // // We ignore the client's option requests and force standard mode.
+                // S->WantsOptions = FALSE;
+                // S->AwaitAck0 = FALSE;
+
+                // // Immediately send the first DATA block (Block 1)
+                // (VOID)NetCloneTftpSendData(S->Sock.Udp4, S);
+                // S->LastSendTickMs = NowMs;
+                // // -------------------------------------------------------------
+                S->WantsOptions = WantsOptions;
+                S->OptReqBlkSize = ReqBlkOpt;
+                S->OptReqTsize = ReqTsizeOpt;
+                if (WantsOptions)
+                {
+                  // מחזירים את ה-OACK לפעולה!
+                  S->AwaitAck0 = TRUE;
+                  (VOID) NetCloneTftpSendOack(S->Sock.Udp4, S);
+                  S->LastSendTickMs = NowMs;
+                }
+                else
+                {
+                  (VOID) NetCloneTftpSendData(S->Sock.Udp4, S);
+                  S->LastSendTickMs = NowMs;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (Rx != NULL)
+      {
+        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+      }
+      (VOID) NetCloneUdpArmReceive(&(*Ctx->TftpListen));
+    }
+
+    // Service active TFTP sessions (ACK receive + retransmit).
+    for (i = 0; i < (Ctx->SessionCount); i++)
+    {
+      NETCLONE_TFTP_SESSION *S = &Ctx->Sessions[i];
+      if (!S->Active)
+      {
+        continue;
+      }
+
+      // ACK/ERROR ready on the session port?
+      if (S->Sock.RxDone)
+      {
+        EFI_UDP4_RECEIVE_DATA *Rx = S->Sock.RxToken.Packet.RxData;
+        S->Sock.RxDone = FALSE;
+
+        if ((Rx != NULL) && (Rx->DataLength >= 4))
+        {
+          UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
+          UINT16 Op = (UINT16)((Buf[0] << 8) | Buf[1]);
+          EFI_IPv4_ADDRESS SrcIp = Rx->UdpSession.SourceAddress;
+          UINT16 SrcPort = Rx->UdpSession.SourcePort;
+
+          if ((CompareMem(&SrcIp, &S->ClientIp, sizeof(SrcIp)) != 0) || (SrcPort != S->ClientPort))
+          {
+            // Wrong transfer ID/client; ignore.
+          }
+          else if (Op == 4)
+          {
+            UINT16 AckBlock = (UINT16)((Buf[2] << 8) | Buf[3]);
+            NetCloneTftpHandleAck(Ctx->Controller, S->Sock.Udp4, S, AckBlock, NowMs);
+          }
+          else if (Op == 5)
+          {
+            UINT16 ErrCode = (UINT16)((Buf[2] << 8) | Buf[3]);
+            if (gServerStats != NULL)
+              gServerStats->TftpErrors++;
+            if (!Quiet)
+            {
+              Print(L"TFTP ERROR code=%u from %d.%d.%d.%d:%u (closing)\n",
+                    (UINT32)ErrCode,
+                    SrcIp.Addr[0], SrcIp.Addr[1], SrcIp.Addr[2], SrcIp.Addr[3],
+                    (UINT32)SrcPort);
+            }
+            NetCloneTftpCloseSessionOnController(Ctx->Controller, S);
+          }
+        }
+
+        if (Rx != NULL)
+        {
+          (VOID) gBS->SignalEvent(Rx->RecycleSignal);
+        }
+
+        if (S->Active)
+        {
+          (VOID) NetCloneUdpArmReceive(&S->Sock);
+        }
+      }
+
+      if (S->Active)
+      {
+        if ((NowMs - S->LastSendTickMs) >= NETCLONE_TFTP_RETX_MS)
+        {
+          if (S->RetryCount >= NETCLONE_TFTP_MAX_RETRIES)
+          {
+            if (gServerStats != NULL)
+              gServerStats->TftpTimeouts++;
+            if (!Quiet)
+            {
+              Print(L"TFTP timeout for %d.%d.%d.%d (closing)\n", S->ClientIp.Addr[0], S->ClientIp.Addr[1], S->ClientIp.Addr[2], S->ClientIp.Addr[3]);
+            }
+            NetCloneTftpCloseSessionOnController(Ctx->Controller, S);
+          }
+          else
+          {
+            S->RetryCount++;
+            S->LastSendTickMs = NowMs;
+            if (S->AwaitAck0)
+            {
+              (VOID) NetCloneTftpSendOack(S->Sock.Udp4, S);
+            }
+            else
+            {
+              // Resend the current data block.
+              (VOID) NetCloneTftpSendData(S->Sock.Udp4, S);
+            }
+          }
+        }
+      }
+    }
+
+
+  /* Handled per-session TFTP errors must not kill the main PXE socket. */
+  Status = EFI_SUCCESS;
+PumpExit:
+  Ctx->LastServiceMs = NowMs;
+  Ctx->InPump = FALSE;
+  if (EFI_ERROR(Status)) Ctx->Error = Status;
+  return Status;
+}
+
+STATIC VOID NetCloneServerPumpBootDuringSend(VOID)
+{
+  NETCLONE_PXE_SERVICE_CONTEXT *Ctx = gNcPxeService;
+  UINT32 NowMs;
+  if (Ctx == NULL || Ctx->InPump || EFI_ERROR(Ctx->Error)) return;
+  NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+  if ((UINT32)(NowMs - Ctx->LastServiceMs) < 5u) return;
+  Ctx->ServiceQuantaDuringSend++;
+  (VOID)NetCloneServicePxeOnce(Ctx, NowMs);
+}
+
 STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *ImgPath)
 {
   EFI_STATUS Status;
@@ -7294,6 +8010,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   BOOLEAN ReadyCountHasDigits;
   STATIC NETCLONE_DHCP_LEASE Leases[NETCLONE_MAX_CLIENTS];
   STATIC NETCLONE_TFTP_SESSION Sessions[NETCLONE_MAX_CONCURRENT_TFTP];
+  NETCLONE_PXE_SERVICE_CONTEXT PxeService;
 
   UINTN i;
   UINT32 TickMs;
@@ -7329,7 +8046,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   ZeroMem(Leases, sizeof(Leases));
   ZeroMem(Sessions, sizeof(Sessions));
 
-  TickMs = 0;
+  TickMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+  ZeroMem(&PxeService, sizeof(PxeService));
 
   ZeroMem(&Stats, sizeof(Stats));
   Stats.DashboardEnabled = TRUE;
@@ -7507,6 +8225,28 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     Print(L"Selected image to send: %s\n", ImgPath);
   }
 
+  PxeService.Dhcp = &Dhcp;
+  PxeService.Proxy = &Proxy;
+  PxeService.TftpListen = &TftpListen;
+  PxeService.ReadyListen = &ReadyListen;
+  PxeService.ReadyClients = ReadyClients;
+  PxeService.ReadyCount = sizeof(ReadyClients) / sizeof(ReadyClients[0]);
+  PxeService.Leases = Leases;
+  PxeService.LeaseCount = sizeof(Leases) / sizeof(Leases[0]);
+  PxeService.Sessions = Sessions;
+  PxeService.SessionCount = sizeof(Sessions) / sizeof(Sessions[0]);
+  PxeService.Controller = Controller;
+  PxeService.ServerIp = ServerIp;
+  PxeService.Mask = Mask;
+  PxeService.PoolStart = PoolStart;
+  PxeService.PoolEnd = PoolEnd;
+  PxeService.Broadcast = Broadcast;
+  PxeService.BootBase = (CONST UINT8 *)BootBase;
+  PxeService.BootSize = BootSize;
+  PxeService.Error = EFI_SUCCESS;
+  PxeService.LastServiceMs = TickMs;
+  gNcPxeService = &PxeService;
+
   for (;;)
   {
     EFI_INPUT_KEY K;
@@ -7515,109 +8255,17 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     ZeroMem(&K, sizeof(K));
     HasKey = FALSE;
 
+    TickMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
     gServerTickMs = TickMs;
     Stats.DashServerTickMs = TickMs;
     Quiet = (gServerStats != NULL && gServerStats->DashboardEnabled && !gServerStats->Verbose);
 
-    // Poll sockets.
-    if (Dhcp.Udp4 != NULL)
+    Status = NetCloneServicePxeOnce(&PxeService, TickMs);
+    if (EFI_ERROR(Status))
     {
-      (VOID) Dhcp.Udp4->Poll(Dhcp.Udp4);
+      Print(L"PXE_SERVICE_FAILURE=%r; server stopping cleanly\n", Status);
+      break;
     }
-    if (Proxy.Udp4 != NULL)
-    {
-      (VOID) Proxy.Udp4->Poll(Proxy.Udp4);
-    }
-    if (TftpListen.Udp4 != NULL)
-    {
-      (VOID) TftpListen.Udp4->Poll(TftpListen.Udp4);
-    }
-    if (ReadyListen.Udp4 != NULL)
-    {
-      (VOID) ReadyListen.Udp4->Poll(ReadyListen.Udp4);
-    }
-
-    if (ReadyListen.RxDone)
-    {
-      EFI_UDP4_RECEIVE_DATA *Rx = ReadyListen.RxToken.Packet.RxData;
-      ReadyListen.RxDone = FALSE;
-      if (!EFI_ERROR(ReadyListen.RxToken.Status) && Rx != NULL && Rx->DataLength == 8u)
-      {
-        UINT8 Msg[8];
-        UINTN Copied = 0;
-        UINT32 Frag;
-        for (Frag = 0; Frag < Rx->FragmentCount && Copied < sizeof(Msg); Frag++)
-        {
-          UINTN Size = (UINTN)Rx->FragmentTable[Frag].FragmentLength;
-          VOID *Ptr = Rx->FragmentTable[Frag].FragmentBuffer;
-          if (Ptr == NULL || Size > sizeof(Msg) - Copied)
-            break;
-          CopyMem(Msg + Copied, Ptr, Size);
-          Copied += Size;
-        }
-        if (Copied == sizeof(Msg))
-        {
-          UINT32 MagicBe, VersionBe;
-          UINT32 ClientAddr = NetCloneIpv4ToU32(Rx->UdpSession.SourceAddress);
-          UINT32 Subnet = NetCloneIpv4ToU32(Mask);
-          CopyMem(&MagicBe, Msg, 4);
-          CopyMem(&VersionBe, Msg + 4, 4);
-          if (SwapBytes32(MagicBe) == NETCLONE_READY_MAGIC &&
-              SwapBytes32(VersionBe) == NETCLONE_READY_VERSION &&
-              (ClientAddr & Subnet) == (NetCloneIpv4ToU32(ServerIp) & Subnet) &&
-              ClientAddr != NetCloneIpv4ToU32(ServerIp))
-          {
-            UINTN CIdx;
-            NetCloneServerStatsTouchClient(Rx->UdpSession.SourceAddress, TickMs,
-                                         FALSE, FALSE, FALSE, FALSE);
-            if (gServerStats != NULL)
-            {
-              for (CIdx = 0; CIdx < NETCLONE_MAX_CLIENTS; CIdx++)
-              {
-                NETCLONE_SERVER_CLIENT *C = &gServerStats->Clients[CIdx];
-                if (C->Active &&
-                    CompareMem(&C->Ip, &Rx->UdpSession.SourceAddress, sizeof(C->Ip)) == 0)
-                {
-                  C->ReadySeen = TRUE;
-                  C->ReadyLastSeenMs = TickMs;
-                  break;
-                }
-              }
-            }
-            if (NetCloneReadyTouch(ReadyClients,
-                                  sizeof(ReadyClients) / sizeof(ReadyClients[0]),
-                                  Rx->UdpSession.SourceAddress, TickMs))
-            {
-              Print(L"READY_REGISTERED %u.%u.%u.%u count=%u\n",
-                    Rx->UdpSession.SourceAddress.Addr[0],
-                    Rx->UdpSession.SourceAddress.Addr[1],
-                    Rx->UdpSession.SourceAddress.Addr[2],
-                    Rx->UdpSession.SourceAddress.Addr[3],
-                    (UINT32)NetCloneReadyActiveCount(
-                        ReadyClients, sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs));
-            }
-          }
-        }
-      }
-      if (Rx != NULL)
-        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
-      Status = NetCloneUdpArmReceive(&ReadyListen);
-      if (EFI_ERROR(Status))
-      {
-        Print(L"READY receive rearm failed: %r\n", Status);
-        break;
-      }
-    }
-
-    // Poll active TFTP sessions (ephemeral ports).
-    for (i = 0; i < (sizeof(Sessions) / sizeof(Sessions[0])); i++)
-    {
-      if (Sessions[i].Active && Sessions[i].Sock.Udp4 != NULL)
-      {
-        (VOID) Sessions[i].Sock.Udp4->Poll(Sessions[i].Sock.Udp4);
-      }
-    }
-
     if(gNcGui.Enabled)
     {
       NC_GUI_ACTION Action=NcServerGuiPollInput(
@@ -7868,6 +8516,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
               {
                 NetCloneFreezeCohort(gServerStats, ReadyClients,
                     sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
+                PxeService.AdmissionClosed = TRUE;
                 gServerStats->DashReadyRequired = RequiredReadyClients;
               }
               ZeroMem(ReadyClients, sizeof(ReadyClients));
@@ -7910,6 +8559,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
               Print(L"\nStarting real multicast send...\n");
             }
             Status = NetCloneSendImageFileMulticast(Udp4, &CtrlSock, Root, ImgPath, FinalDelay, FinalBurst, gServerStats);
+          PxeService.AdmissionClosed = FALSE;
             if (!Quiet)
             {
               Print(L"Multicast send finished: %r\n", Status);
@@ -7943,6 +8593,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
         {
           NetCloneFreezeCohort(gServerStats, ReadyClients,
               sizeof(ReadyClients) / sizeof(ReadyClients[0]), TickMs);
+          PxeService.AdmissionClosed = TRUE;
           gServerStats->DashReadyRequired = RequiredReadyClients;
         }
         ZeroMem(ReadyClients, sizeof(ReadyClients));
@@ -8012,6 +8663,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
 
           // Step 1: Real send using the negotiated settings
           Status = NetCloneSendImageFileMulticast(Udp4, &CtrlSock, Root, ImgPath, FinalDelay, FinalBurst, gServerStats);
+          PxeService.AdmissionClosed = FALSE;
           UnicodeSPrint(Stats.UiEvent, sizeof(Stats.UiEvent), L"S finished status=%r; client verify still required", Status);
           Stats.ProgressRevision++;
 
@@ -8022,547 +8674,6 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
         {
           Print(L"Multicast send finished: %r\n", Status);
           Print(L"PXE server continues. Press 'S' to resend.\n");
-        }
-      }
-    }
-
-    // DHCP packet ready?
-    if (Dhcp.RxDone)
-    {
-      EFI_UDP4_RECEIVE_DATA *Rx = Dhcp.RxToken.Packet.RxData;
-      Dhcp.RxDone = FALSE;
-
-      if ((Rx != NULL) && (Rx->FragmentCount == 1) &&
-        (Rx->FragmentTable[0].FragmentBuffer != NULL) &&
-        (Rx->FragmentTable[0].FragmentLength >= Rx->DataLength) &&
-        (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
-      {
-        UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
-        UINTN Len = Rx->DataLength;
-        NETCLONE_DHCP_HDR *Req = (NETCLONE_DHCP_HDR *)Buf;
-        UINT32 Magic = SwapBytes32(Req->Magic);
-
-        if ((Magic == NETCLONE_DHCP_MAGIC_COOKIE) &&
-            NetCloneDhcpIsBootRequest(Req, Len) &&
-            (CompareMem(&Rx->UdpSession.SourceAddress, &ServerIp, sizeof(ServerIp)) != 0))
-        {
-          UINT8 MsgType;
-          UINTN OptOff;
-          UINTN OptLen;
-          NETCLONE_DHCP_LEASE *Lease;
-          UINT8 Reply[600];
-          NETCLONE_DHCP_HDR *Rep;
-          UINT8 Mt;
-          EFI_IPv4_ADDRESS Yi;
-          UINT32 LeaseTime;
-          UINT8 ServerId[4];
-          UINT8 Subnet[4];
-
-          OptOff = (UINTN)((UINT8 *)Req->Options - Buf);
-          OptLen = (Len > OptOff) ? (Len - OptOff) : 0;
-          MsgType = NetCloneDhcpGetMsgType(Req->Options, OptLen);
-
-          Lease = NetCloneFindOrAllocLease(Leases, sizeof(Leases) / sizeof(Leases[0]), Req->Chaddr, Req->Hlen, PoolStart, PoolEnd);
-          if (Lease != NULL)
-          {
-            Yi = Lease->Ip;
-            if (gServerStats != NULL)
-            {
-              gServerStats->DhcpRx++;
-              NetCloneServerStatsTouchClient(Yi, TickMs, TRUE, FALSE, FALSE, FALSE);
-            }
-
-            if (!Quiet)
-            {
-              Print(L"DHCP: type=%u -> %d.%d.%d.%d\n", (UINT32)MsgType, Yi.Addr[0], Yi.Addr[1], Yi.Addr[2], Yi.Addr[3]);
-            }
-
-            ZeroMem(Reply, sizeof(Reply));
-            Rep = (NETCLONE_DHCP_HDR *)Reply;
-            Rep->Op = 2; // BOOTREPLY
-            Rep->Htype = Req->Htype;
-            Rep->Hlen = Req->Hlen;
-            Rep->Hops = 0;
-            Rep->Xid = Req->Xid;
-            Rep->Secs = 0;
-            Rep->Flags = Req->Flags;
-            Rep->Ciaddr = 0;
-            Rep->Yiaddr = SwapBytes32(NetCloneIpv4ToU32(Yi));
-            Rep->Siaddr = SwapBytes32(NetCloneIpv4ToU32(ServerIp));
-            Rep->Giaddr = 0;
-            CopyMem(Rep->Chaddr, Req->Chaddr, sizeof(Rep->Chaddr));
-            // Offer boot filename.
-            {
-              CONST CHAR8 *Boot = "EFI/BOOT/BOOTX64.EFI";
-              UINTN j;
-              for (j = 0; j < 127 && Boot[j] != 0; j++)
-              {
-                Rep->File[j] = (UINT8)Boot[j];
-              }
-              Rep->File[127] = 0;
-            }
-            Rep->Magic = SwapBytes32(NETCLONE_DHCP_MAGIC_COOKIE);
-
-            // Options
-            OptOff = (UINTN)((UINT8 *)Rep->Options - Reply);
-            OptLen = sizeof(Reply);
-
-            if (MsgType == 1)
-            {
-              Mt = 2; // OFFER
-              if (gServerStats != NULL)
-                gServerStats->DhcpOfferTx++;
-            }
-            else if (MsgType == 3)
-            {
-              Mt = 5; // ACK
-              if (gServerStats != NULL)
-                gServerStats->DhcpAckTx++;
-            }
-            else
-            {
-              Mt = 2;
-              if (gServerStats != NULL)
-                gServerStats->DhcpOfferTx++;
-            }
-            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 53, &Mt, 1);
-
-            // Server identifier
-            ServerId[0] = ServerIp.Addr[0];
-            ServerId[1] = ServerIp.Addr[1];
-            ServerId[2] = ServerIp.Addr[2];
-            ServerId[3] = ServerIp.Addr[3];
-            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 54, ServerId, 4);
-
-            // Subnet mask
-            Subnet[0] = Mask.Addr[0];
-            Subnet[1] = Mask.Addr[1];
-            Subnet[2] = Mask.Addr[2];
-            Subnet[3] = Mask.Addr[3];
-            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 1, Subnet, 4);
-
-            // Router (default gateway) -> server itself
-            {
-              UINT8 RouterOpt[4];
-              RouterOpt[0] = ServerIp.Addr[0];
-              RouterOpt[1] = ServerIp.Addr[1];
-              RouterOpt[2] = ServerIp.Addr[2];
-              RouterOpt[3] = ServerIp.Addr[3];
-              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 3, RouterOpt, 4);
-            }
-
-            // DNS -> server itself
-            {
-              UINT8 DnsOpt[4];
-              DnsOpt[0] = ServerIp.Addr[0];
-              DnsOpt[1] = ServerIp.Addr[1];
-              DnsOpt[2] = ServerIp.Addr[2];
-              DnsOpt[3] = ServerIp.Addr[3];
-              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 6, DnsOpt, 4);
-            }
-
-            // Broadcast address
-            {
-              UINT8 BcOpt[4];
-              BcOpt[0] = 192;
-              BcOpt[1] = 168;
-              BcOpt[2] = 10;
-              BcOpt[3] = 255;
-              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 28, BcOpt, 4);
-            }
-
-            // Lease time
-            LeaseTime = SwapBytes32(3600);
-            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 51, &LeaseTime, 4);
-
-            // Bootfile name (option 67). Many PXE clients also accept the DHCP 'file' field.
-            {
-              CONST CHAR8 *BootName = "EFI/BOOT/BOOTX64.EFI";
-              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 67, BootName, (UINT8)AsciiStrLen(BootName));
-            }
-
-            // TFTP server name (option 66). Some PXE clients require this even if siaddr/file are set.
-            {
-              CHAR8 TftpName[32];
-              AsciiSPrint(TftpName, sizeof(TftpName), "%u.%u.%u.%u",
-                          (UINT32)ServerIp.Addr[0], (UINT32)ServerIp.Addr[1], (UINT32)ServerIp.Addr[2], (UINT32)ServerIp.Addr[3]);
-              OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 66, TftpName, (UINT8)AsciiStrLen(TftpName));
-            }
-
-            // End
-            if (OptOff < OptLen)
-            {
-              Reply[OptOff++] = 0xFF;
-            }
-
-            (VOID) NetCloneUdp4SendBlockingFrom(Dhcp.Udp4, NETCLONE_DHCP_SERVER_PORT, Broadcast, NETCLONE_DHCP_CLIENT_PORT, Reply, OptOff);
-          }
-        }
-      }
-
-      if (Rx != NULL)
-      {
-        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
-      }
-      (VOID) NetCloneUdpArmReceive(&Dhcp);
-    }
-
-    // ProxyDHCP packet ready?
-    if (Proxy.RxDone)
-    {
-      EFI_UDP4_RECEIVE_DATA *Rx = Proxy.RxToken.Packet.RxData;
-      Proxy.RxDone = FALSE;
-
-      if ((Rx != NULL) && (Rx->FragmentCount == 1) &&
-        (Rx->FragmentTable[0].FragmentBuffer != NULL) &&
-        (Rx->FragmentTable[0].FragmentLength >= Rx->DataLength) &&
-        (Rx->DataLength >= sizeof(NETCLONE_DHCP_HDR)))
-      {
-        UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
-        UINTN Len = Rx->DataLength;
-        NETCLONE_DHCP_HDR *Req = (NETCLONE_DHCP_HDR *)Buf;
-        UINT32 Magic = SwapBytes32(Req->Magic);
-
-        if ((Magic == NETCLONE_DHCP_MAGIC_COOKIE) &&
-            NetCloneDhcpIsBootRequest(Req, Len) &&
-            (CompareMem(&Rx->UdpSession.SourceAddress, &ServerIp, sizeof(ServerIp)) != 0))
-        {
-          UINT8 MsgType;
-          UINTN OptOff;
-          UINTN OptLen;
-          UINT8 Reply[600];
-          NETCLONE_DHCP_HDR *Rep;
-          UINT8 Mt;
-          UINT32 LeaseTime;
-          UINT8 ServerId[4];
-          UINT8 Subnet[4];
-
-          OptOff = (UINTN)((UINT8 *)Req->Options - Buf);
-          OptLen = (Len > OptOff) ? (Len - OptOff) : 0;
-          MsgType = NetCloneDhcpGetMsgType(Req->Options, OptLen);
-
-          if (gServerStats != NULL)
-          {
-            gServerStats->ProxyRx++;
-            NetCloneServerStatsTouchClient(Rx->UdpSession.SourceAddress, TickMs, FALSE, TRUE, FALSE, FALSE);
-          }
-
-          if (!Quiet)
-          {
-            Print(L"ProxyDHCP: type=%u\n", (UINT32)MsgType);
-          }
-
-          ZeroMem(Reply, sizeof(Reply));
-          Rep = (NETCLONE_DHCP_HDR *)Reply;
-          Rep->Op = 2; // BOOTREPLY
-          Rep->Htype = Req->Htype;
-          Rep->Hlen = Req->Hlen;
-          Rep->Hops = 0;
-          Rep->Xid = Req->Xid;
-          Rep->Secs = 0;
-          Rep->Flags = Req->Flags;
-          Rep->Ciaddr = 0;
-          Rep->Yiaddr = 0; // ProxyDHCP does not assign an IP
-          Rep->Siaddr = SwapBytes32(NetCloneIpv4ToU32(ServerIp));
-          Rep->Giaddr = 0;
-          CopyMem(Rep->Chaddr, Req->Chaddr, sizeof(Rep->Chaddr));
-          {
-            CONST CHAR8 *Boot = "EFI/BOOT/BOOTX64.EFI";
-            UINTN j;
-            for (j = 0; j < 127 && Boot[j] != 0; j++)
-            {
-              Rep->File[j] = (UINT8)Boot[j];
-            }
-            Rep->File[127] = 0;
-          }
-          Rep->Magic = SwapBytes32(NETCLONE_DHCP_MAGIC_COOKIE);
-
-          OptOff = (UINTN)((UINT8 *)Rep->Options - Reply);
-          OptLen = sizeof(Reply);
-
-          if (MsgType == 1)
-          {
-            Mt = 2; // OFFER
-            if (gServerStats != NULL)
-              gServerStats->ProxyOfferTx++;
-          }
-          else if (MsgType == 3)
-          {
-            Mt = 5; // ACK
-            if (gServerStats != NULL)
-              gServerStats->ProxyAckTx++;
-          }
-          else
-          {
-            Mt = 2;
-            if (gServerStats != NULL)
-              gServerStats->ProxyOfferTx++;
-          }
-          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 53, &Mt, 1);
-
-          ServerId[0] = ServerIp.Addr[0];
-          ServerId[1] = ServerIp.Addr[1];
-          ServerId[2] = ServerIp.Addr[2];
-          ServerId[3] = ServerIp.Addr[3];
-          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 54, ServerId, 4);
-
-          Subnet[0] = Mask.Addr[0];
-          Subnet[1] = Mask.Addr[1];
-          Subnet[2] = Mask.Addr[2];
-          Subnet[3] = Mask.Addr[3];
-          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 1, Subnet, 4);
-
-          LeaseTime = SwapBytes32(3600);
-          OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 51, &LeaseTime, 4);
-
-          {
-            CONST CHAR8 *BootName = "EFI/BOOT/BOOTX64.EFI";
-            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 67, BootName, (UINT8)AsciiStrLen(BootName));
-          }
-          {
-            CHAR8 TftpName[32];
-            AsciiSPrint(TftpName, sizeof(TftpName), "%u.%u.%u.%u",
-                        (UINT32)ServerIp.Addr[0], (UINT32)ServerIp.Addr[1], (UINT32)ServerIp.Addr[2], (UINT32)ServerIp.Addr[3]);
-            OptOff = NetCloneDhcpAppendOption(Reply, OptLen, OptOff, 66, TftpName, (UINT8)AsciiStrLen(TftpName));
-          }
-
-          if (OptOff < OptLen)
-          {
-            Reply[OptOff++] = 0xFF;
-          }
-
-          (VOID) NetCloneUdp4SendBlockingFrom(Proxy.Udp4, NETCLONE_PXE_PROXY_PORT, Broadcast, NETCLONE_DHCP_CLIENT_PORT, Reply, OptOff);
-        }
-      }
-
-      if (Rx != NULL)
-      {
-        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
-      }
-      (VOID) NetCloneUdpArmReceive(&Proxy);
-    }
-
-    // TFTP RRQ packet ready on port 69?
-    if (TftpListen.RxDone)
-    {
-      EFI_UDP4_RECEIVE_DATA *Rx = TftpListen.RxToken.Packet.RxData;
-      TftpListen.RxDone = FALSE;
-
-      if ((Rx != NULL) && (Rx->DataLength >= 4))
-      {
-        UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
-        UINTN Len = Rx->DataLength;
-        UINT16 Op = (UINT16)((Buf[0] << 8) | Buf[1]);
-        if (Op == 1)
-        {
-          // RRQ
-          EFI_IPv4_ADDRESS ClientIp = Rx->UdpSession.SourceAddress;
-          UINT16 ClientPort = Rx->UdpSession.SourcePort;
-          UINT16 BlockSize = 512;
-          BOOLEAN WantsOptions = FALSE;
-          BOOLEAN ReqBlkOpt = FALSE;
-          BOOLEAN ReqTsizeOpt = FALSE;
-          NETCLONE_TFTP_SESSION *S;
-
-          if (gServerStats != NULL)
-          {
-            gServerStats->TftpRrqRx++;
-            NetCloneServerStatsTouchClient(ClientIp, TickMs, FALSE, FALSE, TRUE, FALSE);
-          }
-
-          if (!Quiet)
-          {
-            Print(L"TFTP RRQ from %d.%d.%d.%d:%u (len=%u)\n", ClientIp.Addr[0], ClientIp.Addr[1], ClientIp.Addr[2], ClientIp.Addr[3], (UINT32)ClientPort, (UINT32)Len);
-          }
-
-          // Parse option-extension RRQ (RFC2347). If options are present, we must
-          // respond with OACK and then wait for ACK(0) before sending DATA(1).
-          NetCloneTftpParseRrqOptions(Buf, Len, &WantsOptions, &BlockSize, &ReqBlkOpt, &ReqTsizeOpt);
-
-          S = NetCloneTftpFindSession(Sessions, (sizeof(Sessions) / sizeof(Sessions[0])), ClientIp, ClientPort);
-          if (S != NULL && S->Active)
-          {
-            // Retransmit from the session's server TID.
-            if (!Quiet)
-            {
-              Print(L"TFTP RRQ retransmit (client %u) -> serverport=%u\n", (UINT32)ClientPort, (UINT32)S->ServerPort);
-            }
-            if (S->AwaitAck0)
-            {
-              (VOID) NetCloneTftpSendOack(S->Sock.Udp4, S);
-            }
-            else
-            {
-              (VOID) NetCloneTftpSendData(S->Sock.Udp4, S);
-            }
-            S->LastSendTickMs = TickMs;
-            S->RetryCount = 0;
-          }
-          else
-          {
-            S = NetCloneTftpAllocSession(Sessions, (sizeof(Sessions) / sizeof(Sessions[0])));
-            if (S == NULL)
-            {
-              if (!Quiet)
-              {
-                Print(L"No free TFTP session slots.\n");
-              }
-            }
-            else
-            {
-              Status = NetCloneTftpStartSession(
-                  Controller,
-                  ServerIp,
-                  Mask,
-                  ClientIp,
-                  ClientPort,
-                  (CONST UINT8 *)BootBase,
-                  BootSize,
-                  BlockSize,
-                  S);
-              if (EFI_ERROR(Status))
-              {
-                if (gServerStats != NULL)
-                  gServerStats->TftpErrors++;
-                if (!Quiet)
-                {
-                  Print(L"TFTP session start failed: %r\n", Status);
-                }
-                NetCloneTftpCloseSessionOnController(Controller, S);
-              }
-              else
-              {
-                S->Stats = gServerStats;
-                if (gServerStats != NULL)
-                  gServerStats->TftpSessionsStarted++;
-
-                if (!Quiet)
-                {
-                  Print(L"TFTP session: clientport=%u blksize=%u serverport=%u\n", (UINT32)S->ClientPort, (UINT32)S->BlockSize, (UINT32)S->ServerPort);
-                }
-                // // --- FIX: Disable OACK (Options) to prevent Error Code 4/8 ---
-                // // We ignore the client's option requests and force standard mode.
-                // S->WantsOptions = FALSE;
-                // S->AwaitAck0 = FALSE;
-
-                // // Immediately send the first DATA block (Block 1)
-                // (VOID)NetCloneTftpSendData(S->Sock.Udp4, S);
-                // S->LastSendTickMs = TickMs;
-                // // -------------------------------------------------------------
-                S->WantsOptions = WantsOptions;
-                S->OptReqBlkSize = ReqBlkOpt;
-                S->OptReqTsize = ReqTsizeOpt;
-                if (WantsOptions)
-                {
-                  // מחזירים את ה-OACK לפעולה!
-                  S->AwaitAck0 = TRUE;
-                  (VOID) NetCloneTftpSendOack(S->Sock.Udp4, S);
-                  S->LastSendTickMs = TickMs;
-                }
-                else
-                {
-                  (VOID) NetCloneTftpSendData(S->Sock.Udp4, S);
-                  S->LastSendTickMs = TickMs;
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (Rx != NULL)
-      {
-        (VOID) gBS->SignalEvent(Rx->RecycleSignal);
-      }
-      (VOID) NetCloneUdpArmReceive(&TftpListen);
-    }
-
-    // Service active TFTP sessions (ACK receive + retransmit).
-    for (i = 0; i < (sizeof(Sessions) / sizeof(Sessions[0])); i++)
-    {
-      NETCLONE_TFTP_SESSION *S = &Sessions[i];
-      if (!S->Active)
-      {
-        continue;
-      }
-
-      // ACK/ERROR ready on the session port?
-      if (S->Sock.RxDone)
-      {
-        EFI_UDP4_RECEIVE_DATA *Rx = S->Sock.RxToken.Packet.RxData;
-        S->Sock.RxDone = FALSE;
-
-        if ((Rx != NULL) && (Rx->DataLength >= 4))
-        {
-          UINT8 *Buf = (UINT8 *)Rx->FragmentTable[0].FragmentBuffer;
-          UINT16 Op = (UINT16)((Buf[0] << 8) | Buf[1]);
-          EFI_IPv4_ADDRESS SrcIp = Rx->UdpSession.SourceAddress;
-          UINT16 SrcPort = Rx->UdpSession.SourcePort;
-
-          if ((CompareMem(&SrcIp, &S->ClientIp, sizeof(SrcIp)) != 0) || (SrcPort != S->ClientPort))
-          {
-            // Wrong transfer ID/client; ignore.
-          }
-          else if (Op == 4)
-          {
-            UINT16 AckBlock = (UINT16)((Buf[2] << 8) | Buf[3]);
-            NetCloneTftpHandleAck(Controller, S->Sock.Udp4, S, AckBlock, TickMs);
-          }
-          else if (Op == 5)
-          {
-            UINT16 ErrCode = (UINT16)((Buf[2] << 8) | Buf[3]);
-            if (gServerStats != NULL)
-              gServerStats->TftpErrors++;
-            if (!Quiet)
-            {
-              Print(L"TFTP ERROR code=%u from %d.%d.%d.%d:%u (closing)\n",
-                    (UINT32)ErrCode,
-                    SrcIp.Addr[0], SrcIp.Addr[1], SrcIp.Addr[2], SrcIp.Addr[3],
-                    (UINT32)SrcPort);
-            }
-            NetCloneTftpCloseSessionOnController(Controller, S);
-          }
-        }
-
-        if (Rx != NULL)
-        {
-          (VOID) gBS->SignalEvent(Rx->RecycleSignal);
-        }
-
-        if (S->Active)
-        {
-          (VOID) NetCloneUdpArmReceive(&S->Sock);
-        }
-      }
-
-      if (S->Active)
-      {
-        if ((TickMs - S->LastSendTickMs) >= NETCLONE_TFTP_RETX_MS)
-        {
-          if (S->RetryCount >= NETCLONE_TFTP_MAX_RETRIES)
-          {
-            if (gServerStats != NULL)
-              gServerStats->TftpTimeouts++;
-            if (!Quiet)
-            {
-              Print(L"TFTP timeout for %d.%d.%d.%d (closing)\n", S->ClientIp.Addr[0], S->ClientIp.Addr[1], S->ClientIp.Addr[2], S->ClientIp.Addr[3]);
-            }
-            NetCloneTftpCloseSessionOnController(Controller, S);
-          }
-          else
-          {
-            S->RetryCount++;
-            S->LastSendTickMs = TickMs;
-            if (S->AwaitAck0)
-            {
-              (VOID) NetCloneTftpSendOack(S->Sock.Udp4, S);
-            }
-            else
-            {
-              // Resend the current data block.
-              (VOID) NetCloneTftpSendData(S->Sock.Udp4, S);
-            }
-          }
         }
       }
     }
@@ -8635,9 +8746,12 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
     }
 
     gBS->Stall(1000);
-    TickMs++;
   }
 
+  gNcPxeService = NULL;
+  Print(L"PXE_PUMP_QUANTA_DURING_SEND=%lu LATE_READY=%lu ACTIVE_HEARTBEATS=%lu\n",
+        PxeService.ServiceQuantaDuringSend, PxeService.LateReadyArrivals,
+        PxeService.ExistingReadyHeartbeats);
   if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
   // Cleanup: release the persistent READY/9002 service binding child.
   if (ReadyListen.RxEvent != NULL)

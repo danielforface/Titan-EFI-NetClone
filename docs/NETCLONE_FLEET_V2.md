@@ -451,3 +451,22 @@ bytes are scheduled/committed or BlockIo2 is active. Missing exact expanded
 length fails before writing. No change to the Multicast/READY wire protocol.
 Native phase predicates and source-control tests cover the boundaries; the
 real end-to-end QEMU gate remains mandatory for the exact new HEAD.
+
+## Cooperative continuous PXE admission (stage 1, 2026-11-12)
+
+The UEFI service loop now runs from both the idle server cycle and the
+active multicast sender / source SHA256 preflight. DHCP, ProxyDHCP, TFTP
+and READY each retain their existing independent UDP sockets and per-TFTP
+ACK/retry state. Each cooperative quantum runs at most every 5ms while
+streaming, using monotonic milliseconds. Existing active receivers remain
+in a frozen, immutable multicast cohort. New PXE clients can boot and
+register READY while an image is transmitting, but enter a separate
+NEXT WAVE waiting list: they do not acquire NACK or completion authority
+for the active session. Readiness heartbeats from current cohort members
+are not added to the waiting list. A new station may be ready for the
+next image transmission without halting ongoing receivers.
+
+This is NOT arbitrary midstream join or independent per-client random-access
+chunk delivery yet. That requires session-bound authorization, chunk-indexed
+source reads and durable per-client progress maps; current staged admission
+is deliberately fail-closed rather than risk partial disk restoration.
