@@ -192,3 +192,43 @@ These are firmware-local latency guards, NOT performance claims about actual
 NIC throughput. Full framebuffer recovery also occurs after every 16 render
 requests because firmware text output can invalidate a pixel cache without
 notifying GOP.
+
+## PXE hard-freeze recovery + continuous graphical session (November 2026)
+
+A physical PXE workstation displayed the four text options and then stopped
+responding. This is **not** proven to be caused by the GOP firmware callback,
+but the previous code called GOP allocation + Blt before accepting keyboard
+input; a hung firmware Blt cannot safely be preempted from a single-threaded
+UEFI application. The UI is now **opt-in with G** from the boot menu or from
+any ordinary client wizard prompt. The default PXE path requires no GOP calls
+and remains capable of choosing modes 1–4 and proceeding with disk clone.
+
+The application now polls UEFI ConIn->ReadKeyStroke with short intervals
+rather than blocking on WaitForKey events that may not be signalled by some
+PXE / GOP firmware combinations. A 30-second idle diagnostic is available
+in CLI. A missing keyboard remains a firmware limitation and cannot be fixed
+by drawing a screen.
+
+After explicit G selection, the UI owns the display: all application Print()
+messages are **formatted into a bounded 24-entry in-memory diagnostic ring**
+without forwarding to the underlying UEFI text console. The ring is replayed
+only when the operator presses G a second time to **explicitly** return to
+CLI. The server no longer force-closes its existing graphical session during
+source->server handoff or when selecting the Network tab by D. Calibration C
+is clearly disabled in the GUI until it has a fully nonblocking graphical
+workflow; to calibrate, the operator explicitly presses G then C in console.
+
+When an NVMe/SATA model/serial is missing, the GUI displays a RED blocked
+W confirmation, and a read-only instruction to press G to inspect the real
+firmware disk path; it can never authorize W while the GUI is still open.
+The same rule applies even if the operator switches from text to graphics
+at the confirmation step. It avoids exposing the old console suddenly while
+maintaining original physical identification safety.
+
+**Important physical limitation:** opt-in G still invokes firmware GOP and
+could expose a buggy machine-specific GOP implementation. The current change
+prevents *automatic* freezes but does not certify graphical usability on
+that specific workstation until tested. A further hardware-led fallback
+strategy, potentially a text-only or reduced-resolution GOP configuration,
+will be required if G consistently blocks. No unattended 14-disk destructive
+clone is authorized by this CI result.

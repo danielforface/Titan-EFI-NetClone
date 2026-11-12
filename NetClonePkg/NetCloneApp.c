@@ -40,6 +40,15 @@
 #include <Guid/FileInfo.h>
 #include <Guid/Gpt.h>
 
+ /* Display control is an application concern: firmware text and GOP both
+  * target the SAME screen and cannot render simultaneously without flicker. */
+STATIC UINTN EFIAPI NcUiPrint(IN CONST CHAR16 *Format, ...);
+STATIC UINTN NcUiRawPrint(IN CONST CHAR16 *Line)
+{
+  return Print(L"%s",Line); /* original UefiLib Print, before the macro */
+}
+#define Print NcUiPrint
+
 // =============================================================
 //  DIAGNOSTIC ERROR CODES (E####)
 //
@@ -392,6 +401,70 @@ typedef struct
 STATIC NETCLONE_SERVER_STATS *gServerStats = NULL;
 STATIC NC_SERVER_GUI gNcGui;
 STATIC volatile UINT32 gServerTickMs = 0;
+/* An opt-in guard on PXE boot; never invoke GOP before the keyboard is live
+ * on unknown NIC firmware. A GOP fault can hang synchronously inside a
+ * firmware callback and cannot be recovered by the application thread. */
+STATIC BOOLEAN gNcUiAllowGraphics=FALSE; /* opt-in, never auto-GOP at PXE launch */
+STATIC BOOLEAN gNcUiPxeSafeBoot=FALSE;
+STATIC BOOLEAN gNcUiCaptureLog=TRUE;
+#define NC_UI_LOG_ENTRIES 24u
+#define NC_UI_LOG_CHARS 512u
+STATIC CHAR16 gNcUiLog[NC_UI_LOG_ENTRIES][NC_UI_LOG_CHARS];
+STATIC UINTN gNcUiLogNext=0u,gNcUiLogCount=0u;
+STATIC UINTN EFIAPI NcUiPrint(IN CONST CHAR16 *Format, ...)
+{
+  CHAR16 Line[NC_UI_LOG_CHARS];
+  VA_LIST Marker;
+  UINTN Len;
+  if(Format==NULL) return 0u;
+  VA_START(Marker,Format);
+  UnicodeVSPrint(Line,sizeof(Line),Format,Marker);
+  VA_END(Marker);
+  Len=StrLen(Line);
+  if(gNcUiCaptureLog)
+  {
+    CopyMem(gNcUiLog[gNcUiLogNext],Line,(Len+1u)*sizeof(CHAR16));
+    gNcUiLogNext=(gNcUiLogNext+1u)%NC_UI_LOG_ENTRIES;
+    if(gNcUiLogCount<NC_UI_LOG_ENTRIES) gNcUiLogCount++;
+  }
+  if(gNcGui.Enabled && gNcUiAllowGraphics)
+    return Len; /* diagnostics retained without touching text framebuffer */
+  return NcUiRawPrint(Line);
+}
+STATIC VOID NcUiShowRecentLog(VOID)
+{
+  UINTN I,Start=(gNcUiLogNext+NC_UI_LOG_ENTRIES-gNcUiLogCount)%NC_UI_LOG_ENTRIES;
+  if(gST!=NULL && gST->ConOut!=NULL)
+    (VOID)gST->ConOut->ClearScreen(gST->ConOut);
+  NcUiRawPrint(L"TITAN / CONSOLE (explicit G fallback)\n");
+  /* Do not let replay overwrite the ring buffer. */
+  for(I=0u;I<gNcUiLogCount;I++)
+    NcUiRawPrint(gNcUiLog[(Start+I)%NC_UI_LOG_ENTRIES]);
+  NcUiRawPrint(L"\nChoose an option from the last prompt.\n");
+}
+STATIC BOOLEAN NcUiLoadedViaPxe(IN EFI_HANDLE ImageHandle)
+{
+  EFI_LOADED_IMAGE_PROTOCOL *Loaded=NULL;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs=NULL;
+  EFI_PXE_BASE_CODE_PROTOCOL *Pxe=NULL;
+  EFI_SIMPLE_NETWORK_PROTOCOL *Nic=NULL;
+  EFI_STATUS St;
+  St=gBS->HandleProtocol(ImageHandle,&gEfiLoadedImageProtocolGuid,(VOID**)&Loaded);
+  if(EFI_ERROR(St)||Loaded==NULL||Loaded->DeviceHandle==NULL)
+    return TRUE; /* unknown boot provenance -> conservative */
+  if(!EFI_ERROR(gBS->HandleProtocol(Loaded->DeviceHandle,
+                                  &gEfiPxeBaseCodeProtocolGuid,(VOID**)&Pxe)))
+    return TRUE;
+  if(!EFI_ERROR(gBS->HandleProtocol(Loaded->DeviceHandle,
+                                  &gEfiSimpleNetworkProtocolGuid,(VOID**)&Nic)))
+    return TRUE;
+  /* Filesystem-backed EFI can use automatic GOP, network boot without a
+   * filesystem stays keyboard/text first even on atypical PXE loaders. */
+  St=gBS->HandleProtocol(Loaded->DeviceHandle,
+                        &gEfiSimpleFileSystemProtocolGuid,(VOID**)&Fs);
+  return (BOOLEAN)EFI_ERROR(St);
+}
+
 
 STATIC VOID NetCloneServerStatsTouchClient(
     IN EFI_IPv4_ADDRESS Ip,
@@ -643,6 +716,11 @@ STATIC UINT32 NcGuiIp(EFI_IPv4_ADDRESS Ip)
 STATIC BOOLEAN gNcGuiClientRole=FALSE;
 STATIC BOOLEAN gNcGuiUnsupported=FALSE;
 STATIC UINT64 gNcGuiClientLastDrawUs=0ull;
+STATIC NC_GUI_FLOW_SCREEN gNcUiLastScreen;
+STATIC CHAR8 gNcUiLastTitle[64];
+STATIC CHAR8 gNcUiLastSubtitle[96];
+STATIC CHAR8 gNcUiLastDetails[128];
+STATIC BOOLEAN gNcUiHaveLastScreen=FALSE;
 STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
                                  CONST CHAR8 *Subtitle, CONST CHAR8 *Details,
                                  IN CONST NC_GUI_FLOW_ITEM *Rows, UINTN Count,
@@ -650,16 +728,6 @@ STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
 {
   NC_GUI_FLOW_SCREEN Screen;
   EFI_STATUS S;
-  if(!gNcGui.Enabled)
-  {
-    if(gNcGuiUnsupported) return;
-    S=NcServerGuiOpen(&gNcGui);
-    if(EFI_ERROR(S))
-    {
-      gNcGuiUnsupported=TRUE;
-      return; /* unavailable GOP: use CLI for remainder of this boot */
-    }
-  }
   ZeroMem(&Screen,sizeof(Screen));
   Screen.Scope=Scope;
   Screen.IsServer=(BOOLEAN)(Scope!=NcGuiScopeLauncher && !gNcGuiClientRole);
@@ -672,6 +740,31 @@ STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
     CopyMem(Screen.Items,Rows,Screen.ItemCount*sizeof(Screen.Items[0]));
   Screen.CommittedBytes=Done;
   Screen.TotalBytes=Total;
+  /* Snapshot the semantic state even with graphics disabled. Copy strings:
+   * row arrays are temporary and often live on caller's stack. */
+  if(Heading!=gNcUiLastTitle)
+    AsciiSPrint(gNcUiLastTitle,sizeof(gNcUiLastTitle),"%a",Heading?Heading:"");
+  if(Subtitle!=gNcUiLastSubtitle)
+    AsciiSPrint(gNcUiLastSubtitle,sizeof(gNcUiLastSubtitle),"%a",Subtitle?Subtitle:"");
+  if(Details!=gNcUiLastDetails)
+    AsciiSPrint(gNcUiLastDetails,sizeof(gNcUiLastDetails),"%a",Details?Details:"");
+  CopyMem(&gNcUiLastScreen,&Screen,sizeof(Screen));
+  gNcUiLastScreen.Title=gNcUiLastTitle;
+  gNcUiLastScreen.Subtitle=gNcUiLastSubtitle;
+  gNcUiLastScreen.Description=gNcUiLastDetails;
+  gNcUiHaveLastScreen=TRUE;
+  if(!gNcUiAllowGraphics || gNcGuiUnsupported) return;
+  if(!gNcGui.Enabled)
+  {
+    S=NcServerGuiOpen(&gNcGui);
+    if(EFI_ERROR(S))
+    {
+      gNcGuiUnsupported=TRUE;
+      gNcUiAllowGraphics=FALSE;
+      Print(L"GOP_UNAVAILABLE=%r; text console is safe\n",S);
+      return;
+    }
+  }
   {
     UINT64 StartPaintUs=NetCloneGetTimeUs();
     S=NcGuiRenderOperator(&gNcGui,&Screen);
@@ -684,7 +777,8 @@ STATIC VOID NcGuiPresentOperator(NC_GUI_SCOPE Scope, CONST CHAR8 *Heading,
   if(EFI_ERROR(S))
   {
     NcServerGuiClose(&gNcGui);
-    Print(L"CLIENT_GUI_FAILED=%r; safe text console active\\n",S);
+    gNcUiAllowGraphics=FALSE; /* don't retrigger a failing GOP every prompt */
+    Print(L"CLIENT_GUI_FAILED=%r; console remains available\n",S);
   }
 }
 STATIC VOID NcGuiClientProgress(CONST CHAR8 *Step,UINT64 Committed,
@@ -5729,15 +5823,11 @@ STATIC VOID NetCloneInitGop(VOID)
 
 STATIC VOID NetClonePause(VOID)
 {
-  EFI_INPUT_KEY Key;
-  UINTN Index;
-
   if ((gST == NULL) || (gST->ConIn == NULL))
   {
     gBS->Stall(3 * 1000 * 1000);
     return;
   }
-
   if(gNcGui.Enabled)
     NcGuiPresentOperator(NcGuiScopeClientResult,
        gNcGuiClientRole?"CLIENT / STOPPED":"SERVER / SETUP STOPPED",
@@ -5745,25 +5835,66 @@ STATIC VOID NetClonePause(VOID)
        "ANY KEY ACKNOWLEDGES. NO DISK OPERATION IS AUTOMATIC.",
        NULL,0u,0ull,0ull,TRUE);
   Print(L"Press any key to continue...\n");
-  (VOID) gBS->WaitForEvent(1, &gST->ConIn->WaitForKey, &Index);
-  (VOID) gST->ConIn->ReadKeyStroke(gST->ConIn, &Key);
+  (VOID)NetCloneReadKey();
   if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
 }
 
 STATIC EFI_INPUT_KEY NetCloneReadKey(VOID)
 {
   EFI_INPUT_KEY Key;
-  UINTN Index;
-
-  ZeroMem(&Key, sizeof(Key));
-  if ((gST == NULL) || (gST->ConIn == NULL))
+  EFI_STATUS Status;
+  UINT32 IdleTicks=0u;
+  ZeroMem(&Key,sizeof(Key));
+  if(gST==NULL || gST->ConIn==NULL) return Key;
+  /* A PXE firmware may not signal WaitForKey after graphical mode changes.
+   * Poll the primary UEFI input protocol directly. No wait-event deadlock,
+   * and a 30s heartbeat proves the menu is alive on a serial/text console. */
+  for(;;)
   {
+    Status=gST->ConIn->ReadKeyStroke(gST->ConIn,&Key);
+    if(Status==EFI_NOT_READY)
+    {
+      gBS->Stall(10000u);
+      if(++IdleTicks>=3000u)
+      {
+        IdleTicks=0u;
+        Print(L"INPUT_IDLE: waiting for UEFI keyboard. Press listed key.\n");
+      }
+      continue;
+    }
+    if(EFI_ERROR(Status))
+    {
+      Print(L"INPUT_ERROR=%r; no destructive action authorized.\n",Status);
+      ZeroMem(&Key,sizeof(Key));
+      return Key;
+    }
+    /* G only changes presentation mode; no disk or send authorization. */
+    if(Key.UnicodeChar==L'G'||Key.UnicodeChar==L'g')
+    {
+      if(gNcGui.Enabled)
+      {
+        NcServerGuiClose(&gNcGui);
+        gNcUiAllowGraphics=FALSE;
+        NcUiShowRecentLog();
+      }
+      else if(gNcUiHaveLastScreen && !gNcGuiUnsupported)
+      {
+        gNcUiAllowGraphics=TRUE;
+        NcGuiPresentOperator(gNcUiLastScreen.Scope,
+            gNcUiLastTitle,gNcUiLastSubtitle,gNcUiLastDetails,
+            gNcUiLastScreen.Items,gNcUiLastScreen.ItemCount,
+            gNcUiLastScreen.CommittedBytes,gNcUiLastScreen.TotalBytes,
+            gNcUiLastScreen.Warning);
+        if(gNcGui.Enabled)
+          Print(L"UI_MODE=GRAPHIC; diagnostics buffered; G switches to console\n");
+      }
+      else
+        Print(L"Graphics unavailable; continue in text mode.\n");
+      ZeroMem(&Key,sizeof(Key));
+      continue;
+    }
     return Key;
   }
-
-  (VOID) gBS->WaitForEvent(1, &gST->ConIn->WaitForKey, &Index);
-  (VOID) gST->ConIn->ReadKeyStroke(gST->ConIn, &Key);
-  return Key;
 }
 
 STATIC BOOLEAN NetCloneTryReadKey(OUT EFI_INPUT_KEY *OutKey)
@@ -7172,7 +7303,8 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
 
   /* All boot/verification/image picker flows share GOP. The real server
    * GUI still opens with G, preserving the tested PXE boot/control sequence. */
-  if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
+  /* Retain the active GOP session during source-to-server handoff.
+   * Closing it briefly exposed the underlying text and broke continuity. */
   ZeroMem(&Dhcp, sizeof(Dhcp));
   ZeroMem(&Proxy, sizeof(Proxy));
   ZeroMem(&TftpListen, sizeof(TftpListen));
@@ -7499,22 +7631,29 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
         if(gNcGui.Enabled)
         {
           NcServerGuiClose(&gNcGui);
+          gNcUiAllowGraphics=FALSE;
           Stats.LastRenderTickMs=0u;
           Stats.DashLastClearTickMs=0u;
+          NcUiShowRecentLog(); /* operator-initiated CLI, no intermediate flash */
           Print(L"GUI_EXIT_CONSOLE\n");
         }
         else
         {
-          EFI_STATUS ViewStatus=NcServerGuiOpen(&gNcGui);
+          EFI_STATUS ViewStatus;
+          gNcUiAllowGraphics=TRUE;
+          ViewStatus=NcServerGuiOpen(&gNcGui);
           if(EFI_ERROR(ViewStatus))
+          {
+            gNcUiAllowGraphics=FALSE;
             Print(L"GOP_GUI_UNAVAILABLE=%r; CLI remains active\n",ViewStatus);
+          }
           else
           {
             Stats.DashboardEnabled=TRUE;
             Stats.LastRenderTickMs=0u;
             Stats.ProgressRevision++;
-            Print(L"GOP_GUI_ACTIVE: pointer optional, G returns to console\n");
             NetCloneServerMaybeRenderDashboard(&Stats);
+            Print(L"GOP_GUI_ACTIVE: text logs stay off the framebuffer\n");
           }
         }
         continue;
@@ -7542,13 +7681,24 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           NetCloneServerMaybeRenderDashboard(&Stats);
           continue;
         }
-        if(K.UnicodeChar==L'C' || K.UnicodeChar==L'c' ||
-           K.UnicodeChar==L'D' || K.UnicodeChar==L'd')
+        if(K.UnicodeChar==L'D' || K.UnicodeChar==L'd')
         {
-          NcServerGuiClose(&gNcGui);
+          NcServerGuiSetTab(&gNcGui,2u); /* live network diagnostics */
+          Stats.ProgressRevision++;
           Stats.LastRenderTickMs=0u;
-          Stats.DashLastClearTickMs=0u;
-          Print(L"GUI_EXIT_FOR_TEXT_CONTROL\n");
+          NetCloneServerMaybeRenderDashboard(&Stats);
+          continue;
+        }
+        if(K.UnicodeChar==L'C' || K.UnicodeChar==L'c')
+        {
+          /* Calibration is a blocking text-oriented workflow, not safe
+           * to imply it runs interactively inside the live GOP cockpit. */
+          UnicodeSPrint(Stats.UiEvent,sizeof(Stats.UiEvent),
+              L"CALIBRATION: press G then C (explicit console control)");
+          Stats.ProgressRevision++;
+          Stats.LastRenderTickMs=0u;
+          NetCloneServerMaybeRenderDashboard(&Stats);
+          continue;
         }
       }
       if (SelectingReadyCount)
@@ -7631,7 +7781,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
           gServerStats->LastRenderTickMs = 0;
           gServerStats->DashLastClearTickMs = 0;
 
-          if (gST != NULL && gST->ConOut != NULL)
+          if (!gNcGui.Enabled && gST != NULL && gST->ConOut != NULL)
           {
             (VOID) gST->ConOut->ClearScreen(gST->ConOut);
             (VOID) gST->ConOut->SetCursorPosition(gST->ConOut, 0, 0);
@@ -9083,15 +9233,16 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
              "%lu MiB / Sector %u / Serial %a",Capacity>>20,
              CandidateBios[Chosen]->Media->BlockSize,Serial);
         AsciiSPrint(Selected.Meta,sizeof(Selected.Meta),"DISK %u",(UINT32)Chosen);
-        if(!Known && gNcGui.Enabled)
+        if(!Known)
         {
-          /* Do not hide an unresolved hardware identity inside a GUI.
-           * The existing console prints full firmware device paths. */
-          NcServerGuiClose(&gNcGui);
-          /* GOP pixels may still cover the preceding text-mode identity.
-           * Clear and REPRINT the chosen drive before accepting W. */
-          if(gST!=NULL && gST->ConOut!=NULL)
-            (VOID)gST->ConOut->ClearScreen(gST->ConOut);
+          /* Even if this step starts in text mode, an opt-in G must never
+           * switch to a graphical W authorization for an unknown disk.
+           * Snapshot the blocked state in BOTH presentation modes. */
+          NcGuiPresentOperator(NcGuiScopeUnknownDisk,
+              "TARGET IDENTITY UNAVAILABLE",
+              "DESTRUCTIVE WRITE BLOCKED IN GRAPHICS MODE",
+              "PRESS G TO VIEW FULL HARDWARE PATH BEFORE W",
+              &Selected,1u,0ull,0ull,TRUE);
           Print(L"DISK IDENTITY INCOMPLETE: hardware path shown below.\n");
           NetClonePrintDiskInfo(Candidates[Chosen],CandidateBios[Chosen]);
           Print(L"GUI DISK ID UNAVAILABLE: verify device path/capacity before W\n");
@@ -9101,10 +9252,15 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
              "AUTHORIZE ONLY THE EXACT DISK IDENTIFIED BELOW",
              "W = IRREVERSIBLE WRITE  /  ANY OTHER KEY = CANCEL",
              &Selected,1u,0ull,0ull,TRUE);
+        do {
+          Confirm = NetCloneReadKey();
+        } while (Confirm.UnicodeChar == L'\r' || Confirm.UnicodeChar == L'\n');
+        if(!Known && gNcGui.Enabled)
+        {
+          Print(L"TARGET_ERASE_BLOCKED: press G and inspect console before W.\n");
+          return EFI_ACCESS_DENIED;
+        }
       }
-      do {
-        Confirm = NetCloneReadKey();
-      } while (Confirm.UnicodeChar == L'\r' || Confirm.UnicodeChar == L'\n');
       if (Confirm.UnicodeChar != L'W' && Confirm.UnicodeChar != L'w')
       {
         Print(L"Cancelled: destructive write was not authorized.\n");
@@ -13772,7 +13928,12 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   // Avoid firmware watchdog resets during long network/disk operations.
   (VOID) gBS->SetWatchdogTimer(0, 0, 0, NULL);
 
-  Print(L"NetClone v1.1\n");
+  gNcUiPxeSafeBoot=NcUiLoadedViaPxe(ImageHandle);
+  /* No GOP call before the keyboard is operational; previous auto-draw
+   * froze real PXE firmware at the four-option startup menu. */
+  gNcUiAllowGraphics=FALSE;
+  Print(L"NetClone v1.1 / PXE safe boot (%s)\n",
+        gNcUiPxeSafeBoot?L"NETWORK":L"LOCAL");
   NetCloneInitGop();
 
   Print(L"\nSelect mode:\n");
@@ -13780,8 +13941,10 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   Print(L"  [2] Restore disk from image file (offline)\n");
   Print(L"  [3] Restore disk from network stream (multicast)\n");
   Print(L"  [4] Server mode: PXE (DHCP+TFTP) + multicast image send\n");
+  Print(L"  [G] Enable graphic mode (experimental on PXE firmware)\n");
   Print(L"Choice (1-4): ");
-  /* Draw last: firmware text output can otherwise overwrite GOP pixels. */
+  /* Snapshot menu state while operating in text. G may opt into the exact
+   * state at any subsequent keyboard prompt. */
   {
     NC_GUI_FLOW_ITEM Modes[4];
     ZeroMem(Modes,sizeof(Modes));
@@ -13795,7 +13958,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     AsciiSPrint(Modes[3].Description,sizeof(Modes[3].Description),"Source image, DHCP/TFTP, READY cohort");
     NcGuiPresentOperator(NcGuiScopeLauncher,"CHOOSE YOUR ROLE",
           "CLIENT / CAPTURE / RESTORE   OR   SERVER / DISTRIBUTE",
-          "ONLY EXPLICIT OPERATIONS; DESTRUCTIVE WRITES REQUIRE W",
+          "G ENABLES GRAPHICS; G AGAIN RETURNS TO TEXT CONSOLE",
           Modes,4u,0ull,0ull,FALSE);
   }
 

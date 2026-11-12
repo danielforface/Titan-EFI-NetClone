@@ -22,21 +22,26 @@ int main(void)
   assert(NcGuiChoiceDisplayKey(NcGuiScopeDisk,9u)=='9');
   assert(NcGuiChoiceDisplayKey(NcGuiScopeAuthorize,0u)=='W');
   N=NcGuiContextCommands(NcGuiScopeLauncher,0,0,1,C);
-  assert(N==5 && enabled(C,N,"1") && enabled(C,N,"4") &&
-         enabled(C,N,"OTHER"));
+  assert(N==6 && enabled(C,N,"1") && enabled(C,N,"4") &&
+         enabled(C,N,"OTHER") && enabled(C,N,"G"));
   N=NcGuiContextCommands(NcGuiScopeVerification,0,0,1,C);
-  assert(N==3 && enabled(C,N,"1") && enabled(C,N,"2") &&
-         enabled(C,N,"OTHER"));
+  assert(N==4 && enabled(C,N,"1") && enabled(C,N,"2") &&
+         enabled(C,N,"OTHER") && enabled(C,N,"G"));
   N=NcGuiContextCommands(NcGuiScopeDisk,3,0,1,C);
-  assert(N==2 && enabled(C,N,"0-2") && enabled(C,N,"OTHER"));
+  assert(N==3 && enabled(C,N,"0-2") && enabled(C,N,"OTHER") &&
+         enabled(C,N,"G"));
   N=NcGuiContextCommands(NcGuiScopeDisk,10,0,1,C);
   assert(enabled(C,N,"0-9"));
   N=NcGuiContextCommands(NcGuiScopeDisk,11,0,1,C);
-  assert(N==1 && !enabled(C,N,"0-9"));
+  assert(N==2 && !enabled(C,N,"0-9") && enabled(C,N,"G"));
   N=NcGuiContextCommands(NcGuiScopeAuthorize,1,0,1,C);
-  assert(enabled(C,N,"W") && enabled(C,N,"OTHER"));
+  assert(enabled(C,N,"W") && enabled(C,N,"OTHER") && enabled(C,N,"G"));
+  N=NcGuiContextCommands(NcGuiScopeUnknownDisk,1,0,1,C);
+  assert(N==3 && !enabled(C,N,"W") && enabled(C,N,"G") &&
+         enabled(C,N,"OTHER"));
   N=NcGuiContextCommands(NcGuiScopeServerIdle,0,0,2,C);
-  assert(N==9 && !enabled(C,N,"S"));
+  assert(N==9 && !enabled(C,N,"S") && !enabled(C,N,"C") &&
+         enabled(C,N,"D") && enabled(C,N,"G"));
   N=NcGuiContextCommands(NcGuiScopeServerIdle,0,2,2,C);
   assert(enabled(C,N,"S"));
   N=NcGuiContextCommands(NcGuiScopeServerSending,0,2,2,C);

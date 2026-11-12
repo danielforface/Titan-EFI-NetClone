@@ -917,7 +917,10 @@ def main() -> int:
             _wait_tail(server_stats, "Choice (1-4):", timeout_s=45)
             _wait_tail(client1_stats, "Choice (1-4):", timeout_s=45)
             if args.gui_probe:
-                time.sleep(0.65)
+                # New PXE-safe boot: text first; GOP is never invoked before
+                # the operator explicitly presses G. QEMU confirms both paths.
+                _send_keys(client1_sock,"g")
+                time.sleep(0.85)
                 client_gui = LOGS_DIR / "client_gui_launcher.ppm"
                 if client_gui.exists():
                     client_gui.unlink()
@@ -934,7 +937,10 @@ def main() -> int:
                 data = client_gui.read_bytes()
                 if len(data)<100000 or not data.startswith(b"P6") or b"\xae\x91\xff" not in data:
                     raise RuntimeError("UEFI client graphical role launcher was not drawn in GOP")
-                print("[qemu] UEFI CLIENT GUI LAUNCHER PASS: role-specific violet pixels",flush=True)
+                print("[qemu] UEFI CLIENT GUI LAUNCHER PASS: PXE G opt-in / violet GOP pixels",flush=True)
+                _send_keys(client1_sock,"g")
+                _wait_tail(client1_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
+                print("[qemu] PXE GOP -> CONSOLE PASS: no role selection was consumed by G",flush=True)
             if args.clients == 2:
                 _wait_tail(client2_stats, "Choice (1-4):", timeout_s=45)
 
@@ -965,32 +971,37 @@ def main() -> int:
             # selecting the disk number; never bypass this in firmware.
             _wait_tail(client1_stats, "Press uppercase W to authorize", timeout_s=45)
             if args.gui_probe:
-                time.sleep(0.6)
-                # Virtio-blk often exposes no model/serial in OVMF. In that
-                # situation firmware intentionally closes GOP to reveal the
-                # full physical device path before the destructive W. This is
-                # a safety fallback, NOT a graphical erase confirmation.
-                missing_identity = _tail_has(client1_stats, "GUI DISK ID UNAVAILABLE")
-                if missing_identity:
-                    print("[qemu] CLIENT DISK ID FALLBACK PASS: no spoofed identity; W still required",flush=True)
-                else:
-                    erase_gui=LOGS_DIR/"client_gui_erase.ppm"
-                    if erase_gui.exists():
-                        erase_gui.unlink()
-                    with socket.create_connection(("127.0.0.1", args.gui_monitor_port+1), timeout=5) as mon:
-                        mon.settimeout(5)
-                        mon.sendall(f"screendump {erase_gui.resolve()}\n".encode("utf-8"))
-                        time.sleep(0.7)
-                        try:
-                            hmp=mon.recv(8192).decode("utf-8",errors="replace")
-                            if "Error" in hmp or "error" in hmp:
-                                raise RuntimeError("Client erase view HMP failure: "+hmp[-200:])
-                        except socket.timeout:
-                            pass
-                    data=erase_gui.read_bytes()
-                    if len(data)<100000 or not data.startswith(b"P6") or b"\xae\x91\xff" not in data:
-                        raise RuntimeError("UEFI client destructive confirmation GOP view missing")
-                    print("[qemu] UEFI CLIENT ERASE CONFIRM PASS: W not auto-submitted",flush=True)
+                # An unknown physical disk is RED and write-disabled in GOP.
+                # G is required to expose the true UEFI device path first.
+                _send_keys(client1_sock,"g")
+                time.sleep(0.7)
+                erase_gui=LOGS_DIR/"client_gui_erase.ppm"
+                if erase_gui.exists():
+                    erase_gui.unlink()
+                with socket.create_connection(("127.0.0.1", args.gui_monitor_port+1), timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {erase_gui.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.7)
+                    try:
+                        hmp=mon.recv(8192).decode("utf-8",errors="replace")
+                        if "Error" in hmp or "error" in hmp:
+                            raise RuntimeError("Client erase view HMP failure: "+hmp[-200:])
+                    except socket.timeout:
+                        pass
+                data=erase_gui.read_bytes()
+                if len(data)<100000 or not data.startswith(b"P6"):
+                    raise RuntimeError("No UEFI graphical target-review screen")
+                # Red indicates the W authorization is intentionally blocked
+                # by missing model/serial; violet is normal verified identity.
+                blocked=b"\xfa\x71\x7b" in data
+                known=b"\xae\x91\xff" in data
+                if not (blocked or known):
+                    raise RuntimeError("Unsafe/unknown GUI confirmation palette")
+                print("[qemu] TARGET GUI PASS: "+("UNKNOWN-DISK BLOCKED" if blocked else "IDENTIFIED-DISK W") ,flush=True)
+                _send_keys(client1_sock,"g")
+                _wait_tail(client1_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
+                if blocked:
+                    _wait_tail(client1_stats,"DISK IDENTITY INCOMPLETE: hardware path",timeout_s=15)
             _send_keys(client1_sock, "W")
             if client2_sock is not None:
                 _wait_tail(client2_stats, "Press uppercase W to authorize", timeout_s=45)
@@ -1005,9 +1016,10 @@ def main() -> int:
             _send_keys(server_sock, "4")
             _wait_tail(server_stats, "Choose 1 or 2 (explicit", timeout_s=45)
             if args.gui_probe:
-                # Verify role-specific SERVER source wizard, not merely the
-                # cyan cockpit reachable after PXE has already been started.
-                time.sleep(0.65)
+                # Server text-safe startup; inspect source wizard only after
+                # an explicit G, then use G to resume visible CLI automation.
+                _send_keys(server_sock,"g")
+                time.sleep(0.75)
                 server_wizard = LOGS_DIR / "server_gui_source_wizard.ppm"
                 if server_wizard.exists():
                     server_wizard.unlink()
@@ -1025,6 +1037,8 @@ def main() -> int:
                 if len(frame) < 100000 or not frame.startswith(b"P6") or b"\x57\xe0\xd9" not in frame:
                     raise RuntimeError("Server preflight wizard is missing cyan role-specific GOP pixels")
                 print("[qemu] UEFI SERVER SOURCE WIZARD PASS: cyan role-specific GOP", flush=True)
+                _send_keys(server_sock,"g")
+                _wait_tail(server_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
             _send_keys(server_sock, "2")
 
             # Server: pick volume.
@@ -1049,8 +1063,9 @@ def main() -> int:
                 # Opening a REAL EFI framebuffer dashboard must not kill DHCP,
                 # TFTP, READY or the native CLI used for destructive approval.
                 _send_keys(server_sock, "g")
-                _wait_tail(server_stats, "GOP_GUI_ACTIVE", timeout_s=15)
-                time.sleep(0.8)
+                # GUI logger intentionally never writes to the text display.
+                # Screenshot pixels, not hidden Print(), certify rendering.
+                time.sleep(0.9)
                 screenshot = LOGS_DIR / "server_gui.ppm"
                 if screenshot.exists():
                     screenshot.unlink()

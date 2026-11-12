@@ -23,6 +23,7 @@ typedef enum {
   NcGuiScopeImage,
   NcGuiScopeDisk,
   NcGuiScopeAuthorize,
+  NcGuiScopeUnknownDisk,
   NcGuiScopeClientReceive,
   NcGuiScopeClientCopy,
   NcGuiScopeClientResult,
@@ -39,6 +40,7 @@ typedef struct {
 static inline char NcGuiChoiceDisplayKey(NC_GUI_SCOPE Scope, UINT32 Index)
 {
   if(Scope==NcGuiScopeAuthorize) return 'W';
+  if(Scope==NcGuiScopeUnknownDisk) return '!';
   if(Scope==NcGuiScopeLauncher || Scope==NcGuiScopeVerification ||
      Scope==NcGuiScopeStorage)
     return (char)('1'+Index);
@@ -71,16 +73,19 @@ static inline UINTN NcGuiContextCommands(
       NcGuiAppend(Out,&N,"3","PXE CLIENT",TRUE);
       NcGuiAppend(Out,&N,"4","PXE SERVER",TRUE);
       NcGuiAppend(Out,&N,"OTHER","CANCEL",TRUE);
+      NcGuiAppend(Out,&N,"G","CONSOLE",TRUE);
       break;
     case NcGuiScopeVerification:
       NcGuiAppend(Out,&N,"1","FAST",TRUE);
       NcGuiAppend(Out,&N,"2","VERIFY",TRUE);
       NcGuiAppend(Out,&N,"OTHER","CANCEL",TRUE);
+      NcGuiAppend(Out,&N,"G","CONSOLE",TRUE);
       break;
     case NcGuiScopeStorage:
       NcGuiAppend(Out,&N,"1","SYNC DISK",TRUE);
       NcGuiAppend(Out,&N,"2","ASYNC OPT-IN",TRUE);
       NcGuiAppend(Out,&N,"OTHER","CANCEL",TRUE);
+      NcGuiAppend(Out,&N,"G","CONSOLE",TRUE);
       break;
     case NcGuiScopeDisk:
     case NcGuiScopeVolume:
@@ -88,9 +93,16 @@ static inline UINTN NcGuiContextCommands(
       if (Choices > 0u && Choices <= 10u)
         NcGuiAppend(Out,&N,Ranges[Choices-1u],"SELECT",TRUE);
       NcGuiAppend(Out,&N,"OTHER","CANCEL",TRUE);
+      NcGuiAppend(Out,&N,"G","CONSOLE",TRUE);
       break;
     case NcGuiScopeAuthorize:
       NcGuiAppend(Out,&N,"W","AUTHORIZE ERASE",TRUE);
+      NcGuiAppend(Out,&N,"OTHER","CANCEL",TRUE);
+      NcGuiAppend(Out,&N,"G","CONSOLE",TRUE);
+      break;
+    case NcGuiScopeUnknownDisk:
+      NcGuiAppend(Out,&N,"W","ERASE BLOCKED",FALSE);
+      NcGuiAppend(Out,&N,"G","VIEW DEVICE PATH",TRUE);
       NcGuiAppend(Out,&N,"OTHER","CANCEL",TRUE);
       break;
     case NcGuiScopeClientReceive:
@@ -108,8 +120,8 @@ static inline UINTN NcGuiContextCommands(
       NcGuiAppend(Out,&N,"N","COHORT",TRUE);
       NcGuiAppend(Out,&N,"R","READY",TRUE);
       NcGuiAppend(Out,&N,"S","SEND", (BOOLEAN)(Required!=0u && Ready>=Required));
-      NcGuiAppend(Out,&N,"C","CALIBRATE",TRUE);
-      NcGuiAppend(Out,&N,"D","DIAGNOSTICS",TRUE);
+      NcGuiAppend(Out,&N,"C","CONSOLE ONLY",FALSE);
+      NcGuiAppend(Out,&N,"D","NETWORK",TRUE);
       NcGuiAppend(Out,&N,"G","CONSOLE",TRUE);
       NcGuiAppend(Out,&N,"Q","QUIT",TRUE);
       break;

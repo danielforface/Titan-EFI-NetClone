@@ -104,6 +104,30 @@ class GuiContract(unittest.TestCase):
         self.assertIn("NcServerGuiHasMotion(&gNcGui)",APP)
         self.assertIn("ActiveTftp==0u",APP)
         self.assertIn("NetCloneSendImageFileMulticast(",APP)
+    def test_pxe_never_invokes_gop_before_user_opts_in(self):
+        self.assertIn("gNcUiAllowGraphics=FALSE; /* opt-in, never auto-GOP",APP)
+        self.assertIn("gNcUiPxeSafeBoot=NcUiLoadedViaPxe(ImageHandle);",APP)
+        self.assertIn('Print(L"Choice (1-4): ");',APP)
+        self.assertIn("if(!gNcUiAllowGraphics || gNcGuiUnsupported) return;",APP)
+        self.assertIn("gNcUiHaveLastScreen=TRUE;",APP)
+        self.assertIn("if(Key.UnicodeChar==L'G'||Key.UnicodeChar==L'g')",APP)
+    def test_graphics_never_temporarily_shows_text_console(self):
+        self.assertIn("#define Print NcUiPrint",APP)
+        self.assertIn("if(gNcGui.Enabled && gNcUiAllowGraphics)",APP)
+        self.assertIn("gNcUiLog[NC_UI_LOG_ENTRIES]",APP)
+        self.assertIn("NcUiShowRecentLog();",APP)
+        self.assertIn("Retain the active GOP session during source-to-server handoff",APP)
+        self.assertIn("NcGuiScopeUnknownDisk",APP)
+        self.assertIn("if(!Known && gNcGui.Enabled)",APP)
+        self.assertIn("NcGuiScopeUnknownDisk", (ROOT/"NetClonePkg"/"NetCloneGuiKeymap.h").read_text())
+        self.assertIn("TARGET_ERASE_BLOCKED: press G",APP)
+    def test_keyboard_wait_is_polled_not_wait_event(self):
+        start=APP.index("STATIC EFI_INPUT_KEY NetCloneReadKey(VOID)\n{")
+        end=APP.index("STATIC BOOLEAN NetCloneTryReadKey(",start)
+        fn=APP[start:end]
+        self.assertIn("ReadKeyStroke(",fn)
+        self.assertIn("Status==EFI_NOT_READY",fn)
+        self.assertNotIn("WaitForEvent(",fn)
     def test_existing_ready_safeguards_unchanged(self):
         self.assertIn("if (ActiveReady < RequiredReadyClients)",APP)
         self.assertIn("NetCloneFreezeCohort(",APP)
