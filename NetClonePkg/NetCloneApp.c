@@ -1006,6 +1006,7 @@ STATIC VOID NcUiToggleGraphics(VOID)
     NcServerGuiClose(&gNcGui);
     NcUiShowRecentLog();
     Print(L"UI_MODE=CONSOLE (explicit G)\n");
+    Print(L"GUI_EXIT_CONSOLE\n");
     return;
   }
   if(gNcGui.Enabled) NcServerGuiClose(&gNcGui);
@@ -1043,7 +1044,11 @@ STATIC VOID NcUiToggleGraphics(VOID)
     gNcUiAllowGraphics=FALSE;
     Print(L"GRAPHIC_FIRST_G_FAILED=%r; console retained\n",S);
   }
-  else Print(L"UI_MODE=GRAPHIC_FIRST_G\n");
+  else
+  {
+    Print(L"UI_MODE=GRAPHIC_FIRST_G\n");
+    Print(L"GOP_GUI_ACTIVE: text logs stay off the framebuffer\n");
+  }
 }
 
 // הצהרות על פונקציות (כדי שהמהדר יכיר אותן גם אם הן כתובות למטה)
