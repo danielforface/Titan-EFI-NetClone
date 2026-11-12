@@ -367,6 +367,9 @@ typedef struct
   UINT64 McastPacketsSent;
   UINT64 McastBytesSent;
   UINT64 McastZeroBytesElided;
+  UINT64 SourceReadCalls;
+  UINT64 SourceReadUs;
+  UINT64 SourceReadMaxUs;
   UINT32 McastLastDelayUs;
   UINT32 McastLastBurst;
   EFI_STATUS McastLastStatus;
@@ -1591,13 +1594,14 @@ STATIC VOID NetCloneServerServeNacks(
         }
       }
       if (DiskReports == 0u) MinDiskKiBps = 0u;
-      Print(L"NET_PERF_5S dataKiBs=%u logicalKiBs=%u nackPerSec=%u repairsPerSec=%u cacheMissPerSec=%u nackPer1000=%u clients=%u reports=%u stale=%u peakRAM=%u%% worstLossPm=%u delayUs=%u burst=%u diskMinKiBs=%u diskReports=%u\n",
+      Print(L"NET_PERF_5S dataKiBs=%u logicalKiBs=%u nackPerSec=%u repairsPerSec=%u cacheMissPerSec=%u nackPer1000=%u clients=%u reports=%u stale=%u peakRAM=%u%% worstLossPm=%u delayUs=%u burst=%u diskMinKiBs=%u diskReports=%u sourceReads=%lu sourceWorstUs=%lu\n",
             Perf.NewDataKiBps, Perf.LogicalKiBps, Perf.NacksPerSec,
             Perf.RepairsPerSec, Perf.MissesPerSec, Perf.NacksPer1000Packets,
             Stats->AuthorizedCount, Stats->Governor.ReportingClients,
             Stats->Governor.StaleClients, Stats->Governor.PeakBufferPct,
             Stats->Governor.WorstLossPermille, Stats->McastLastDelayUs,
-            Stats->McastLastBurst, MinDiskKiBps, DiskReports);
+            Stats->McastLastBurst, MinDiskKiBps, DiskReports,
+            Stats->SourceReadCalls, Stats->SourceReadMaxUs);
     }
   }
 
@@ -2063,6 +2067,27 @@ STATIC EFI_STATUS NetCloneMpReaderRead(IN OUT NETCLONE_MP_READER *R, IN OUT UINT
 
   *InOutSize = GotTotal;
   return EFI_SUCCESS;
+}
+
+/* Timed source I/O: each bounded foreground Read is cooperative with PXE.
+ * Interleaving source reads and transmit progress is NOT firmware FileIo2.
+ * A slow synchronous Read can still block for its individual duration. */
+STATIC EFI_STATUS NetCloneStreamReadSource(
+    IN OUT NETCLONE_MP_READER *R, IN OUT UINTN *Size,
+    OUT VOID *Buffer, IN OUT NETCLONE_SERVER_STATS *Stats)
+{
+  UINT64 Begin=NetCloneGetTimeUs();
+  EFI_STATUS Result=NetCloneMpReaderRead(R,Size,Buffer);
+  UINT64 Elapsed=NetCloneGetTimeUs()-Begin;
+  if(Stats!=NULL && Stats->McastSending)
+  {
+    Stats->SourceReadCalls++;
+    Stats->SourceReadUs+=Elapsed;
+    if(Elapsed>Stats->SourceReadMaxUs)
+      Stats->SourceReadMaxUs=Elapsed;
+  }
+  NetCloneServerPumpBootDuringSend();
+  return Result;
 }
 
 STATIC VOID NetCloneMpReaderClose(IN OUT NETCLONE_MP_READER *R)
@@ -4242,6 +4267,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
   // --- שינוי: באפר ענק לקריאה (1MB) ---
   NETCLONE_BUFFER MegaBuf;
+  NETCLONE_BUFFER ReadAheadBuf;
   NETCLONE_BUFFER ZeroBuf; // לפאקטים ריקים
 
   UINT64 SentBytes;
@@ -4379,8 +4405,22 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   }
 
   ZeroMem(&MegaBuf, sizeof(MegaBuf));
+  ZeroMem(&ReadAheadBuf, sizeof(ReadAheadBuf));
   ZeroMem(&ZeroBuf, sizeof(ZeroBuf));
-  Status = NetCloneAllocAlignedPages(1024u * 1024u, 1, &MegaBuf);
+  /* 8MiB is a source staging slab, not the 128MiB replay cache.
+   * EFI memory pressure falls back to 4MiB then the proven 1MiB. */
+  {
+    STATIC CONST UINTN SlabSizes[] = {
+      8u*1024u*1024u,4u*1024u*1024u,1024u*1024u
+    };
+    UINTN I;
+    Status=EFI_OUT_OF_RESOURCES;
+    for(I=0u;I<sizeof(SlabSizes)/sizeof(SlabSizes[0]);I++)
+    {
+      Status=NetCloneAllocAlignedPages(SlabSizes[I],1,&MegaBuf);
+      if(!EFI_ERROR(Status)) break;
+    }
+  }
   if (EFI_ERROR(Status))
   {
     gBS->CloseEvent(TxEvent);
@@ -4388,11 +4428,22 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     NetCloneRetxCacheFree(&Retx);
     return Status;
   }
+  if(!IsSparse)
+  {
+    /* Optional second source buffer; inability to allocate it MUST NOT
+     * disable the safe one-buffer stream or invent an uninitialized read. */
+    Status=NetCloneAllocAlignedPages(MegaBuf.Size,1,&ReadAheadBuf);
+    if(EFI_ERROR(Status))
+      ZeroMem(&ReadAheadBuf,sizeof(ReadAheadBuf));
+  }
+  Print(L"SOURCE_RAM_STAGING slabMiB=%u dualBuffer=%u\n",
+        (UINT32)(MegaBuf.Size>>20),(UINT32)(ReadAheadBuf.Aligned!=NULL));
 
   Status = NetCloneAllocAlignedPages(NETCLONE_SEND_CHUNK_BYTES, 1, &ZeroBuf);
   if (EFI_ERROR(Status))
   {
     NetCloneFreeBuffer(&MegaBuf);
+    NetCloneFreeBuffer(&ReadAheadBuf);
     gBS->CloseEvent(TxEvent);
     NetCloneMpReaderClose(&Mp);
     NetCloneRetxCacheFree(&Retx);
@@ -4448,6 +4499,9 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->McastSends++;
     Stats->McastSending = TRUE;
     NcPerfReset(&Stats->Perf);
+    Stats->SourceReadCalls=0ull;
+    Stats->SourceReadUs=0ull;
+    Stats->SourceReadMaxUs=0ull;
     MarkedSending = TRUE;
     Print(L"STREAM_TRANSPORT=%s ready_cohort=%u\n",
           Stats->AuthorizedCount == 1u ? L"UNICAST_SINGLE" : L"MULTICAST_FLEET",
@@ -4522,18 +4576,17 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
   if (!IsSparse)
   {
-    // --- RAW MODE (BUFFERED) ---
-    for (;;)
+    /* RAW: while buffer A is in the packet sender, incrementally refill B
+     * from a multi-part image. Each disk read is at most 256KiB so PXE,
+     * READY and NACK processing can continue between I/O operations. */
+    UINTN LoadSize=MegaBuf.Size;
+    UINTN ReadAheadFilled=0u;
+    BOOLEAN ReadAheadEof=FALSE;
+    Status=NetCloneStreamReadSource(&Mp,&LoadSize,MegaBuf.Aligned,Stats);
+    for(;!EFI_ERROR(Status) && LoadSize!=0u;)
     {
-      // 1. קרא צ'אנק ענק מהדיסק (1MB)
-      UINTN LoadSize = MegaBuf.Size;
-      Status = NetCloneMpReaderRead(&Mp, &LoadSize, MegaBuf.Aligned);
-      if (EFI_ERROR(Status) || LoadSize == 0)
-        break;
-
-      // 2. חתוך לפאקטים קטנים ושלח מהזיכרון
-      UINT8 *Ptr = (UINT8 *)MegaBuf.Aligned;
-      UINTN Offset = 0;
+      UINT8 *Ptr=(UINT8 *)MegaBuf.Aligned;
+      UINTN Offset=0u;
 
       while (Offset < LoadSize)
       {
@@ -4581,6 +4634,22 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           }
         }
 
+        /* Cooperative read-ahead: do a small amount of source I/O every
+         * 128 transmitted packets; never mutate current TX buffer. */
+        if(ReadAheadBuf.Aligned!=NULL && !ReadAheadEof &&
+           ReadAheadFilled<ReadAheadBuf.Size &&
+           (PktCounter % 128ull)==0ull)
+        {
+          UINTN Want=ReadAheadBuf.Size-ReadAheadFilled;
+          UINTN Requested;
+          if(Want>256u*1024u) Want=256u*1024u;
+          Requested=Want;
+          Status=NetCloneStreamReadSource(&Mp,&Want,
+              (UINT8 *)ReadAheadBuf.Aligned+ReadAheadFilled,Stats);
+          if(EFI_ERROR(Status)) break;
+          ReadAheadFilled+=Want;
+          if(Want<Requested) ReadAheadEof=TRUE;
+        }
         SentBytes += This;
         Offset += This;
       }
@@ -4592,6 +4661,36 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         if ((Stats == NULL) || Stats->Verbose)
           Print(L"Sent %lu MiB\n", SentBytes >> 20);
         ReportAt += 256ull << 20;
+      }
+      if(ReadAheadBuf.Aligned!=NULL)
+      {
+        /* If disk is slower than the network, finish only the remaining
+         * bounded slices rather than claiming zero read wait. */
+        while(!ReadAheadEof && ReadAheadFilled<ReadAheadBuf.Size)
+        {
+          UINTN Want=ReadAheadBuf.Size-ReadAheadFilled;
+          UINTN Requested;
+          if(Want>256u*1024u) Want=256u*1024u;
+          Requested=Want;
+          Status=NetCloneStreamReadSource(&Mp,&Want,
+              (UINT8 *)ReadAheadBuf.Aligned+ReadAheadFilled,Stats);
+          if(EFI_ERROR(Status)) break;
+          ReadAheadFilled+=Want;
+          if(Want<Requested) ReadAheadEof=TRUE;
+        }
+        if(EFI_ERROR(Status) || ReadAheadFilled==0u) break;
+        {
+          NETCLONE_BUFFER Old=MegaBuf;
+          MegaBuf=ReadAheadBuf;
+          ReadAheadBuf=Old;
+        }
+        LoadSize=ReadAheadFilled;
+        ReadAheadFilled=0u;
+      }
+      else
+      {
+        LoadSize=MegaBuf.Size;
+        Status=NetCloneStreamReadSource(&Mp,&LoadSize,MegaBuf.Aligned,Stats);
       }
     }
   }
@@ -4707,7 +4806,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             LoadRequest = (UINTN)RecRem;
 
           // קריאה מהדיסק לזיכרון (יעיל!)
-          Status = NetCloneMpReaderRead(&Mp, &LoadRequest, MegaBuf.Aligned);
+          Status = NetCloneStreamReadSource(&Mp, &LoadRequest, MegaBuf.Aligned,Stats);
           if (EFI_ERROR(Status) || LoadRequest == 0)
             break;
 
@@ -4861,6 +4960,7 @@ EndStreamSend:
     Print(L"Done. Total: %lu MiB\n", SentBytes >> 20);
 
   NetCloneFreeBuffer(&MegaBuf);
+  NetCloneFreeBuffer(&ReadAheadBuf);
   NetCloneFreeBuffer(&ZeroBuf);
   gBS->CloseEvent(TxEvent);
   NetCloneMpReaderClose(&Mp);

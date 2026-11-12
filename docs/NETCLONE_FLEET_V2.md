@@ -569,3 +569,20 @@ rate-limited. This is committed bytes rather than simply scheduled DMA
 writes. ZeroRuns counts 1MiB ZERO extents (not direct received packets).
 Successful final Flush and optional SHA verification retain their own
 independent completion checks and are never inferred from the dashboard.
+
+## 2026-11-12 cooperative RAM source read-ahead
+
+The sender already had a 1MiB staging buffer and a ~128MiB *post-send*
+NACK replay cache; the latter is NOT source read-ahead. The new RAW
+sender chooses 8MiB/4MiB/1MiB staging according to available EFI pages,
+then optionally allocates an equally sized second slab. While it sends
+packets from A it reads up to 256KiB into B every 128 packets, services
+PXE in each source-read step, and swaps slabs without copying data. If a
+second slab is unavailable, the original single-buffer source path remains.
+Sparse DATA reads use the larger chosen staging slab as well, preserving
+ZERO compression. Source-read calls and maximum observed firmware read
+latency are exposed as sourceReads/sourceWorstUs in NET_PERF_5S.
+EFI_FILE_PROTOCOL.Read is synchronous: this cooperatively interleaves
+reads and sends, NOT concurrent DMA/FileIo2. A slow individual firmware
+Read can still block, and on-wire TX completion still limits throughput.
+Only QEMU end-to-end SHA and physical benchmarks determine benefit.
