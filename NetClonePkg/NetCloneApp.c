@@ -22,6 +22,7 @@
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/GraphicsOutput.h>
 #include "NetCloneServerGui.h"
+#include "NetCloneSparseEofGuard.h"
 #include <Protocol/Ip4Config2.h>
 #include <Protocol/Dhcp4.h>
 #include <Protocol/PxeBaseCode.h>
@@ -1092,6 +1093,7 @@ typedef struct
   CHAR16 *BasePath;
   EFI_FILE_PROTOCOL *File;
   UINTN PartIndex;
+  UINT64 LogicalReadOffset;
 } NETCLONE_MP_READER;
 
 // Forward declarations (MSVC C mode does not allow implicit function declarations with /WX).
@@ -2002,6 +2004,7 @@ STATIC EFI_STATUS NetCloneMpReaderReset(IN OUT NETCLONE_MP_READER *R)
     return EFI_INVALID_PARAMETER;
   }
   R->PartIndex = 0;
+  R->LogicalReadOffset = 0ull;
   return NetCloneMpReaderOpenPart(R);
 }
 
@@ -2065,6 +2068,12 @@ STATIC EFI_STATUS NetCloneMpReaderRead(IN OUT NETCLONE_MP_READER *R, IN OUT UINT
       continue;
     }
 
+    if(R->LogicalReadOffset > ~(UINT64)0 - (UINT64)ReadSize)
+    {
+      *InOutSize=GotTotal;
+      return EFI_COMPROMISED_DATA;
+    }
+    R->LogicalReadOffset += (UINT64)ReadSize;
     GotTotal += ReadSize;
   }
 
@@ -2146,6 +2155,64 @@ typedef struct
   UINT32 Length;
 } NETCLONE_SPARSE_REC;
 #pragma pack(pop)
+
+/* A corrupted sparse footer must not be accepted in FAST or VERIFY.
+ * If UEFI File->Read transiently misread the final eight bytes, recover
+ * only at a known single-part position after TWO independent matching
+ * re-reads. A persistent or multipart fault always refuses completion. */
+STATIC EFI_STATUS NetCloneReadSparseEof(IN OUT NETCLONE_MP_READER *R,
+    IN UINT64 Done, IN UINT64 Declared, OUT NETCLONE_SPARSE_REC *Eof)
+{
+  EFI_STATUS St;
+  UINT64 Before,At;
+  UINTN ReadSize,Attempt;
+  BOOLEAN PositionSafe=FALSE;
+  if(R==NULL || Eof==NULL || R->File==NULL ||
+     Declared==0ull || Done!=Declared)
+    return EFI_COMPROMISED_DATA;
+  Before=R->LogicalReadOffset;
+  if(R->PartIndex==0u && R->File->GetPosition!=NULL)
+  {
+    St=R->File->GetPosition(R->File,&At);
+    if(!EFI_ERROR(St))
+    {
+      if(At!=Before)
+      {
+        Print(L"SPARSE_EOF_POSITION_MISMATCH actual=%lu expected=%lu\n",
+              At,Before);
+        return EFI_COMPROMISED_DATA;
+      }
+      PositionSafe=TRUE;
+    }
+  }
+  ZeroMem(Eof,sizeof(*Eof));
+  ReadSize=sizeof(*Eof);
+  St=NetCloneMpReaderRead(R,&ReadSize,Eof);
+  if(!EFI_ERROR(St) && ReadSize==sizeof(*Eof) &&
+     NcSparseEofAccept(Eof->Kind,Eof->Length,Done,Declared))
+    return EFI_SUCCESS;
+  Print(L"SPARSE_EOF_INVALID part=%u before=%lu got=%u kind=%u len=%u status=%r\n",
+        (UINT32)R->PartIndex,Before,(UINT32)ReadSize,
+        Eof->Kind,Eof->Length,St);
+  if(!PositionSafe || EFI_ERROR(St) || ReadSize!=sizeof(*Eof) ||
+     R->PartIndex!=0u || R->File->SetPosition==NULL)
+    return EFI_COMPROMISED_DATA;
+  for(Attempt=0u;Attempt<NC_SPARSE_EOF_REREADS;Attempt++)
+  {
+    St=R->File->SetPosition(R->File,Before);
+    if(EFI_ERROR(St)) return EFI_COMPROMISED_DATA;
+    R->LogicalReadOffset=Before;
+    ZeroMem(Eof,sizeof(*Eof));
+    ReadSize=sizeof(*Eof);
+    St=NetCloneMpReaderRead(R,&ReadSize,Eof);
+    if(EFI_ERROR(St) || ReadSize!=sizeof(*Eof) ||
+       !NcSparseEofAccept(Eof->Kind,Eof->Length,Done,Declared))
+      return EFI_COMPROMISED_DATA;
+  }
+  Print(L"SPARSE_EOF_RECOVERED_RECHECKS=%u position=%lu\n",
+        (UINT32)NC_SPARSE_EOF_REREADS,Before);
+  return EFI_SUCCESS;
+}
 
 typedef enum
 {
@@ -4168,14 +4235,10 @@ STATIC EFI_STATUS NetCloneHashExpandedImage(
     }
     {
       NETCLONE_SPARSE_REC Eof;
-      UINTN Size = sizeof(Eof);
-      Result = NetCloneMpReaderRead(Mp, &Size, &Eof);
-      if (EFI_ERROR(Result) || Size != sizeof(Eof) ||
-          Eof.Kind != NETCLONE_REC_EOF || Eof.Length != 0u)
+      Result=NetCloneReadSparseEof(Mp,Done,ExpandedBytes,&Eof);
+      if(EFI_ERROR(Result))
       {
-        Print(L"SPARSE_SHA_DIAG EOF got=%u kind=%u len=%u status=%r\n",
-              (UINT32)Size,Eof.Kind,Eof.Length,Result);
-        Result = EFI_COMPROMISED_DATA;
+        Print(L"SPARSE_SHA_DIAG EOF verification rejected\n");
         goto HashExit;
       }
     }
@@ -4704,18 +4767,18 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     {
       NETCLONE_SPARSE_REC Rec;
       UINTN ReadSize = sizeof(Rec);
-      Status = NetCloneMpReaderRead(&Mp, &ReadSize, &Rec);
-      if (EFI_ERROR(Status))
-        break;
-      if (ReadSize != sizeof(Rec))
+      /* Structural EOF remains mandatory in FAST even without SHA. */
+      if(SentBytes==Hdr.DiskBytes)
       {
-        Status = EFI_COMPROMISED_DATA;
+        Status=NetCloneReadSparseEof(&Mp,SentBytes,Hdr.DiskBytes,&Rec);
         break;
       }
-      if (Rec.Kind == 2 /*EOF*/)
+      Status=NetCloneMpReaderRead(&Mp,&ReadSize,&Rec);
+      if(EFI_ERROR(Status)) break;
+      if(ReadSize!=sizeof(Rec) || Rec.Kind==NETCLONE_REC_EOF)
       {
-        if (SentBytes != Hdr.DiskBytes)
-          Status = EFI_COMPROMISED_DATA;
+        Status=EFI_COMPROMISED_DATA;
+        Print(L"SPARSE_EARLY_EOF_OR_TRUNCATED_RECORD\n");
         break;
       }
       if ((Rec.Length == 0) || ((Hdr.BlockSize != 0) && ((Rec.Length % Hdr.BlockSize) != 0)) ||

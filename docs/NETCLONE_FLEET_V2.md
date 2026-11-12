@@ -594,3 +594,17 @@ cohort even if later clients sent READY v3. CLI now appends live recent
 READY stations outside the cohort and displays WAITING with no stale disk
 progress. No late station is added to current image stream without a
 separate session authorization.
+
+## Strict FAST/VERIFY sparse footer and bounded UEFI read recovery (2026-11-12)
+
+The initial CI #195 Sparse QEMU preflight encountered a malformed source EOF
+before sending any data. The same job passed on retry with byte-exact SHA and
+disk flush. The intermittent underlying firmware/FAT read behavior is not
+fully understood. Both VERIFY preflight and FAST transport now enforce the
+same strict EOF contract: record kind=2, record length=0, and logical image
+bytes processed exactly equal the declared image length. The multipart reader
+maintains a logical byte ledger, reset on rewind. If a single read of a footer
+fails, only the unsplit source with confirmed UEFI file position may perform
+exactly two independent read-only rereads at that same offset. Both must match
+the valid footer; otherwise the session fails without emitting a final EOF.
+No multipart data can be skipped or repaired by an arbitrary seek.
