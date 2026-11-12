@@ -12669,6 +12669,7 @@ STATIC EFI_STATUS NetCloneWriteBlocksSliced(
 }
 
 STATIC UINT32 gNetCloneClientNackRequests = 0u;
+STATIC UINT32 gNetCloneClientNackSendFailures = 0u;
 
 STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 MissingSeq)
 {
@@ -12690,8 +12691,21 @@ STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 Missing
   Msg.MagicBe = SwapBytes32((UINT32)NETCLONE_NACK_MAGIC);
   Msg.SeqBe = SwapBytes64(MissingSeq);
 
-  gNetCloneClientNackRequests++;
-  (VOID) NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT, ServerIp, (UINT16)NETCLONE_CTRL_PORT, &Msg, sizeof(Msg));
+  {
+    EFI_STATUS Tx = NetCloneUdp4SendBlockingFrom(
+        Udp4, (UINT16)NETCLONE_UDP_PORT, ServerIp,
+        (UINT16)NETCLONE_CTRL_PORT, &Msg, sizeof(Msg));
+    if (!EFI_ERROR(Tx))
+      gNetCloneClientNackRequests++;
+    else
+    {
+      gNetCloneClientNackSendFailures++;
+      if (gNetCloneClientNackSendFailures == 1u ||
+          gNetCloneClientNackSendFailures % 1000u == 0u)
+        Print(L"NACK_TX_FAILURE status=%r total_failures=%u\n",
+              Tx, gNetCloneClientNackSendFailures);
+    }
+  }
 }
 
 // The legacy client sent 8 NACKs immediately on observing any gap, often
@@ -13352,12 +13366,12 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       }
     }
 
-    // One small feedback frame per second (50 clients -> ~50 UDP/s).
+    // Five bounded feedback frames per second (~250 UDP/s for 50 clients).
     // The sender follows the slowest live receiver rather than hardcoding
     // a single timeout or presuming all disks can sustain the same rate.
     if (RealStreamStarted &&
         (LastFeedbackSentUs == 0 ||
-         NetCloneGetTimeUs() - LastFeedbackSentUs >= 1000000ull))
+         NetCloneGetTimeUs() - LastFeedbackSentUs >= 200000ull))
     {
       UINT64 TankBytes = (Tank.Capacity != 0) ? NetCloneTankUsedBytes(&Tank) : 0u;
       UINT32 UsedPct = (Tank.Capacity != 0) ?
@@ -13369,6 +13383,15 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       }
       if (AsyncDisk.InFlight)
         UsedPct = NcGovMax(UsedPct, 65u);
+      /* Reorder backlog is resident RAM and must influence sender pacing,
+       * not just the network Tank and current disk staging buffer. */
+      {
+        UINTN Slot, Backlogged = 0u;
+        for (Slot = 0u; Slot < NETCLONE_RX_REORDER_WINDOW; Slot++)
+          if (ReorderValid[Slot]) Backlogged++;
+        UsedPct = NcGovMax(UsedPct,
+                (UINT32)(Backlogged * 100u / NETCLONE_RX_REORDER_WINDOW));
+      }
       LastFeedbackSentUs = NetCloneGetTimeUs();
       (VOID) NetCloneClientSendFeedback(
           Udp4, ExpectedSeq, NcGovMin(UsedPct, 100u),

@@ -482,3 +482,16 @@ real speed must be measured, not inferred from this code. The TX cache now
 attempts 65536 packets (~94MiB) then 32768/16384/8192 under EFI RAM
 allocation pressure, logs real allocation and preserves same-sequence NACK
 replay. PXE services also advance during UDP TX completion polling.
+
+## Buffer-aware receiver feedback and honest NACK accounting
+
+The receiver now publishes flow feedback every 200ms instead of 1s
+(~250 lightweight UDP messages/s for a 50-client fleet). Buffer occupancy
+is the maximum of the network RX Tank, disk staging buffer, reorder window
+and outstanding BlockIo2 write state, so the sender can throttle before
+memory pressure becomes catastrophic. NACK_TX counts now increment only
+when the firmware confirms a control message was transmitted; failed
+NACK sends are counted separately as NACK_TX_FAILURE, avoiding conflation
+of requested repairs with actually dispatched packets. The total number
+of NACKs received at the server is separately measured; neither metric by
+itself establishes physical Ethernet frame loss.

@@ -1,7 +1,7 @@
 """The one-READY cohort must use the same destination for DATA and markers."""
 import unittest
 from pathlib import Path
-S=(Path(__file__).resolve().parents[1]/"NetClonePkg"/"NetCloneApp.c").read_text()
+S=(Path(__file__).resolve().parents[1]/"NetClonePkg"/"NetCloneApp.c").read_text(encoding="utf-8")
 class UnicastTest(unittest.TestCase):
   def test_target(self):
     self.assertIn("STATIC EFI_IPv4_ADDRESS NetCloneStreamDestination(VOID)",S)
