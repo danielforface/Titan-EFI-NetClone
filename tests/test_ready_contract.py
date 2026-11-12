@@ -28,7 +28,7 @@ class ReadyContract(unittest.TestCase):
 
     def test_ready_is_persistent_and_uses_correct_port(self):
         self.assertIn("#define NETCLONE_READY_PORT 9002u", SRC)
-        self.assertIn("NetCloneReadyTouch(ReadyClients", SRC)
+        self.assertIn("NetCloneReadyTouch(Ctx->ReadyClients", SRC)
         self.assertIn("NetCloneReadyActiveCount(", SRC)
         self.assertIn("NETCLONE_READY_TTL_MS 15000u", SRC)
         self.assertIn("NetCloneUdpArmReceive(&ReadyListen)", SRC)
@@ -43,7 +43,7 @@ class ReadyContract(unittest.TestCase):
         self.assertIn("NetCloneFreezeCohort(", SRC)
         self.assertIn("NetCloneCohortContains(Stats, ClientIp)", SRC)
         self.assertIn("C->ReadySeen = TRUE;", SRC)
-        self.assertIn("C->ReadyLastSeenMs = TickMs;", SRC)
+        self.assertIn("C->ReadyLastSeenMs = NowMs;", SRC)
 
     def test_client_announces_after_rx_pump_and_buffers(self):
         # READY messages may only be issued from the active network loop:

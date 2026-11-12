@@ -1273,6 +1273,24 @@ STATIC BOOLEAN NetCloneCohortContains(IN CONST NETCLONE_SERVER_STATS *Stats,
   return FALSE;
 }
 
+/* Single frozen READY receiver gets reliable unicast rather than multicast.
+ * New PXE arrivals may register but never change this active destination. */
+STATIC EFI_IPv4_ADDRESS NetCloneStreamDestination(VOID)
+{
+  EFI_IPv4_ADDRESS Target = mMulticastIp;
+  if (gServerStats != NULL && gServerStats->McastSending &&
+      gServerStats->AuthorizedCount == 1u &&
+      gServerStats->AuthorizedClientKeys[0] != 0u)
+  {
+    UINT32 Ip = gServerStats->AuthorizedClientKeys[0];
+    Target.Addr[0] = (UINT8)(Ip >> 24);
+    Target.Addr[1] = (UINT8)(Ip >> 16);
+    Target.Addr[2] = (UINT8)(Ip >> 8);
+    Target.Addr[3] = (UINT8)Ip;
+  }
+  return Target;
+}
+
 STATIC EFI_STATUS NetCloneCtrlArmReceive(IN OUT NETCLONE_CTRL_SOCKET *S)
 {
   if ((S == NULL) || (S->Udp4 == NULL) || (S->RxEvent == NULL))
@@ -1297,7 +1315,7 @@ typedef struct
 
 STATIC EFI_STATUS NetCloneRetxCacheInit(OUT NETCLONE_RETX_CACHE *C)
 {
-  STATIC CONST UINTN Candidates[] = {32768u, 16384u, 8192u, 4096u};
+  STATIC CONST UINTN Candidates[] = {65536u, 32768u, 16384u, 8192u};
   UINTN i;
 
   if (C == NULL)
@@ -1321,6 +1339,8 @@ STATIC EFI_STATUS NetCloneRetxCacheInit(OUT NETCLONE_RETX_CACHE *C)
     C->Valid = AllocateZeroPool(C->Slots * sizeof(BOOLEAN));
     if ((C->Packets != NULL) && (C->Lens != NULL) && (C->Seq != NULL) && (C->Valid != NULL))
     {
+      Print(L"RETX_CACHE_CAPACITY slots=%u payloadMiB=%u\n",
+            (UINT32)C->Slots, (UINT32)((C->Slots * NETCLONE_PACKET_MAX) >> 20));
       return EFI_SUCCESS;
     }
 
@@ -3699,7 +3719,7 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
   ZeroMem(&Session, sizeof(Session));
   Session.SourcePort = NETCLONE_UDP_PORT;
   Session.DestinationPort = NETCLONE_UDP_PORT;
-  CopyMem(&Session.DestinationAddress, &mMulticastIp, sizeof(EFI_IPv4_ADDRESS));
+  Session.DestinationAddress = NetCloneStreamDestination();
   ZeroMem(Raw, sizeof(Raw));
   TxData = (EFI_UDP4_TRANSMIT_DATA *)Raw;
   TxData->UdpSessionData = &Session;
@@ -3738,7 +3758,11 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
       PollStatus = Udp4->Poll(Udp4);
       if (EFI_ERROR(PollStatus) && PollStatus != EFI_NOT_READY) break;
       if (NetCloneGetTimeUs() - BeginUs >= NC_STREAM_TX_TIMEOUT_US) break;
-      if ((++Spin & 255u) == 0u) gBS->Stall(1u);
+      if ((++Spin & 255u) == 0u)
+      {
+        NetCloneServerPumpBootDuringSend();
+        gBS->Stall(1u);
+      }
     }
     if (Token.Status == EFI_SUCCESS)
     {
@@ -4272,6 +4296,9 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->McastSends++;
     Stats->McastSending = TRUE;
     MarkedSending = TRUE;
+    Print(L"STREAM_TRANSPORT=%s ready_cohort=%u\n",
+          Stats->AuthorizedCount == 1u ? L"UNICAST_SINGLE" : L"MULTICAST_FLEET",
+          (UINT32)Stats->AuthorizedCount);
     UnicodeSPrint(Stats->UiEvent, sizeof(Stats->UiEvent),
                  L"SENDING v2 seq=0 zero-run enabled (not client-verified)");
     Stats->ProgressRevision++;
@@ -4290,7 +4317,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     for (Repeat = 0; Repeat < NC_STREAM_LENGTH_ANNOUNCEMENTS; Repeat++)
     {
       Status = NetCloneUdp4SendBlockingFrom(
-          Udp4, (UINT16)NETCLONE_UDP_PORT, mMulticastIp,
+          Udp4, (UINT16)NETCLONE_UDP_PORT, NetCloneStreamDestination(),
           (UINT16)NETCLONE_UDP_PORT, Marker, sizeof(Marker));
       if (EFI_ERROR(Status))
       {
@@ -4831,7 +4858,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         if (NowUs >= NextRepeatUs)
         {
           EofStatus = NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT,
-                                                   mMulticastIp, (UINT16)NETCLONE_UDP_PORT,
+                                                   NetCloneStreamDestination(), (UINT16)NETCLONE_UDP_PORT,
                                                    EofPacket, sizeof(EofPacket));
           if (EFI_ERROR(EofStatus))
           {

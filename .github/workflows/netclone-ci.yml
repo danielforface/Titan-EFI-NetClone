@@ -135,6 +135,11 @@ jobs:
           cp virtual_lab/logs/client2_log.txt virtual_lab/logs/client2_raw.txt
           python test_runner.py --no-build --clients 2 --timeout 180 --sparse-image --async-client1
           cp virtual_lab/report.json virtual_lab/report_sparse.json
+          python test_runner.py --no-build --clients 1 --timeout 180
+          cp virtual_lab/report.json virtual_lab/report_one_client.json
+          grep -q 'STREAM_TRANSPORT=UNICAST_SINGLE' virtual_lab/logs/server_log.txt
+          cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_unicast.txt
+          cp virtual_lab/logs/client_log.txt virtual_lab/logs/client_unicast.txt
       - name: Upload QEMU report and text logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -144,6 +149,7 @@ jobs:
             virtual_lab/report.json
             virtual_lab/report_raw.json
             virtual_lab/report_sparse.json
+            virtual_lab/report_one_client.json
             virtual_lab/logs/*.txt
             virtual_lab/logs/*.ppm
           if-no-files-found: ignore

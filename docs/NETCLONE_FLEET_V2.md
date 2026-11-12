@@ -470,3 +470,15 @@ This is NOT arbitrary midstream join or independent per-client random-access
 chunk delivery yet. That requires session-bound authorization, chunk-indexed
 source reads and durable per-client progress maps; current staged admission
 is deliberately fail-closed rather than risk partial disk restoration.
+
+## Adaptive single-client transport (2026-11-12)
+
+A frozen cohort of exactly one READY client receives all DATA, ZERO extents,
+length declarations, EOF and repeated EOF as UDP **unicast** packets to that
+receiver. Multi-client cohorts continue to use multicast. The client binds
+port 9000 and accepts unicast while also being a multicast group member.
+The physical single-client case can thus avoid IGMP/switch multicast loss;
+real speed must be measured, not inferred from this code. The TX cache now
+attempts 65536 packets (~94MiB) then 32768/16384/8192 under EFI RAM
+allocation pressure, logs real allocation and preserves same-sequence NACK
+replay. PXE services also advance during UDP TX completion polling.
