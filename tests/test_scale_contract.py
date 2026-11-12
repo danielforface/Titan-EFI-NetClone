@@ -58,7 +58,8 @@ class TestScaleContract(unittest.TestCase):
         self.assertIn("NC_GOV_FEEDBACK_MAGIC", C)
         self.assertIn("NcGovReport(&Stats->Governor", C)
         self.assertIn("NcGovTune(&Stats->Governor", C)
-        self.assertIn("Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients", C)
+        self.assertIn("NcGovTuneBurst(&Stats->Governor", C)
+        self.assertIn("S->ReportingClients < S->ExpectedClients", (pathlib.Path(__file__).resolve().parents[1] / "NetClonePkg" / "NetCloneGovernor.h").read_text(encoding="utf-8"))
         self.assertIn("NetCloneClientSendFeedback(", C)
 
 

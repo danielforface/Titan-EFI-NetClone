@@ -531,3 +531,7 @@ fresh feedback. Native tests simulate sustained 4% loss and assert the
 transport does not crawl, alongside blocked disk / 90% RAM and multi-peer
 backpressure cases. This is a plausible direct performance fix, not a
 physical benchmark or proof of recovery from the 88MiB stall.
+
+## 2026-11-12 physical 5-second networking/SSD diagnostics
+
+One NET_PERF_5S line is recorded each 5s during an actual sender stream. dataKiBs is the rate of new data payload, not full Ethernet throughput or retransmissions; logicalKiBs includes sparse ZERO extents skipped on the wire. Fields separately expose NACK requests/s, successful repairs/s, cache misses/s, NACKs per 1000 new packets (duplicates included), client reports/stale stations, peak receiver RAM use, governor loss-permille, selected burst/delay, and minimum committed disk KiB/s among reporting receivers. Logging is passive and does not trigger transmission or disk I/O. These values make the field 512GB slowdown diagnosable instead of guessing.

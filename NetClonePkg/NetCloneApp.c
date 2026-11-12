@@ -196,6 +196,7 @@ STATIC UINT32 gNcVerification = 1u;
 STATIC BOOLEAN gNcAsyncRequested = FALSE;
 #define NETCLONE_MAX_CONCURRENT_TFTP 64u
 #include "NetCloneGovernor.h"
+#include "NetClonePerfTelemetry.h"
 #include "NetCloneProgress.h"
 #include "NetCloneStreamContract.h"
 #include "NetCloneImageManifest.h"
@@ -388,6 +389,7 @@ typedef struct
 
   NETCLONE_SERVER_CLIENT Clients[NETCLONE_MAX_CLIENTS];
   NC_GOV_STATE Governor;
+  NC_PERF_TRACKER Perf;
   UINT32 AuthorizedClientKeys[NETCLONE_MAX_CLIENTS];
   UINT32 AuthorizedCount;
   UINT32 TransferCohortSize;
@@ -1448,6 +1450,37 @@ STATIC VOID NetCloneServerServeNacks(
   // Keep a real-time-ish tick even while inside long send loops.
   gServerTickMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
   NetCloneServerPumpBootDuringSend();
+  if (Stats != NULL && Stats->McastSending)
+  {
+    NC_PERF_DELTA Perf;
+    if (NcPerfCollect(&Stats->Perf, &Perf, gServerTickMs,
+                      Stats->McastBytesSent, Stats->McastZeroBytesElided,
+                      Stats->NackRx, Stats->NackRetxTx, Stats->NackCacheMiss))
+    {
+      UINTN PeerSlot;
+      UINT32 MinDiskKiBps = 0xFFFFFFFFu;
+      UINT32 DiskReports = 0u;
+      for (PeerSlot = 0u; PeerSlot < NC_GOV_MAX_PEERS; PeerSlot++)
+      {
+        NC_GOV_PEER *Peer = &Stats->Governor.Peers[PeerSlot];
+        if (Peer->InUse && Peer->HasWriteProgress && Peer->HasReport &&
+            (UINT32)(gServerTickMs - Peer->LastReportMs) <= NC_GOV_FEEDBACK_VALID_MS)
+        {
+          if (Peer->WriteRateKiBps < MinDiskKiBps)
+            MinDiskKiBps = Peer->WriteRateKiBps;
+          DiskReports++;
+        }
+      }
+      if (DiskReports == 0u) MinDiskKiBps = 0u;
+      Print(L"NET_PERF_5S dataKiBs=%u logicalKiBs=%u nackPerSec=%u repairsPerSec=%u cacheMissPerSec=%u nackPer1000=%u clients=%u reports=%u stale=%u peakRAM=%u%% worstLossPm=%u delayUs=%u burst=%u diskMinKiBs=%u diskReports=%u\n",
+            Perf.NewDataKiBps, Perf.LogicalKiBps, Perf.NacksPerSec,
+            Perf.RepairsPerSec, Perf.MissesPerSec, Perf.NacksPer1000Packets,
+            Stats->AuthorizedCount, Stats->Governor.ReportingClients,
+            Stats->Governor.StaleClients, Stats->Governor.PeakBufferPct,
+            Stats->Governor.WorstLossPermille, Stats->McastLastDelayUs,
+            Stats->McastLastBurst, MinDiskKiBps, DiskReports);
+    }
+  }
 
   (VOID) CtrlSock->Udp4->Poll(CtrlSock->Udp4);
 
@@ -4295,6 +4328,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
     Stats->McastSends++;
     Stats->McastSending = TRUE;
+    NcPerfReset(&Stats->Perf);
     MarkedSending = TRUE;
     Print(L"STREAM_TRANSPORT=%s ready_cohort=%u\n",
           Stats->AuthorizedCount == 1u ? L"UNICAST_SINGLE" : L"MULTICAST_FLEET",
