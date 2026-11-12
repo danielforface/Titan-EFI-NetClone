@@ -77,6 +77,51 @@ static void verify_feedback_required_before_gigabit_ramp(void) {
   assert(G.LimitingClientKey == 2u);
 }
 
+
+static void verify_nack_progress_ratio_prevents_permanent_collapse(void) {
+  UINT32 tick, delay;
+  UINT64 seq = 1000ull;
+  UINT32 nacks = 0u;
+  NcGovInit(&G, 1000u, 1u, 1000u);
+  assert(NcGovReport(&G, 1u, 1100u, seq, 10u, nacks));
+  for (tick = 1500u; tick <= 40000u; tick += 250u) {
+    seq += 400ull;
+    nacks += 16u; /* 4% of unique forward packets is persistent loss */
+    assert(NcGovReport(&G, 1u, tick, seq, 10u, nacks));
+    delay = NcGovTune(&G, tick);
+    assert(delay <= 1500u); /* must NOT blow up to 20000us */
+    assert(G.WorstLossPermille <= 40u);
+  }
+  assert(delay <= 1000u);
+}
+static void verify_severe_stall_and_ram_pressure_backoff(void) {
+  UINT32 old;
+  NcGovInit(&G, 1000u, 1u, 1000u);
+  assert(NcGovReport(&G, 1u, 1200u, 5000u, 10u, 0u));
+  assert(NcGovTune(&G, 1500u) == 1000u);
+  old=G.DelayUs;
+  assert(NcGovReport(&G, 1u, 1750u, 5000u, 10u, 12u));
+  assert(NcGovTune(&G, 1800u) > old); /* no progress and many NACKs */
+  old=G.DelayUs;
+  assert(NcGovReport(&G, 1u, 2100u, 5500u, 96u, 12u));
+  assert(NcGovTune(&G, 2150u) > old); /* queue saturation never ignored */
+}
+static void verify_burst_ramps_only_with_uncongested_cohort(void) {
+  UINT32 t, burst = 4u;
+  NcGovInit(&G, 1000u, 2u, 1000u);
+  assert(NcGovTuneBurst(&G, 1500u, 16u) == 4u);
+  for(t=1500u; t<=12000u; t+=250u) {
+    assert(NcGovReport(&G, 1u, t, t*4u, 5u, 0u));
+    assert(NcGovReport(&G, 2u, t, t*4u, 5u, 0u));
+    (void)NcGovTune(&G,t);
+    burst=NcGovTuneBurst(&G,t,burst);
+  }
+  assert(burst == 16u);
+  assert(NcGovReport(&G,1u,12250u,49000u,90u,1200u));
+  (void)NcGovTune(&G,12250u);
+  assert(NcGovTuneBurst(&G,12250u,burst)==4u);
+}
+
 int main(void) {
   verify_capacity_and_dedupe();
   verify_worst_receiver_caps_rate();
@@ -84,6 +129,9 @@ int main(void) {
   verify_stale_and_invalid_feedback();
   verify_bounded_slots_and_rate();
   verify_feedback_required_before_gigabit_ramp();
-  puts("NetClone 128-client congestion governor: 6/6 PASS");
+  verify_nack_progress_ratio_prevents_permanent_collapse();
+  verify_severe_stall_and_ram_pressure_backoff();
+  verify_burst_ramps_only_with_uncongested_cohort();
+  puts("NetClone 128-client congestion governor: 9/9 PASS");
   return 0;
 }

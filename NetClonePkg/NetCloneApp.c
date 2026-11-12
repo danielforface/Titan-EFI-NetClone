@@ -4401,91 +4401,15 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         PktCounter++;
         if (Stats != NULL && (PktCounter % 256ull) == 0)
         {
-          UINT64 NowNackRx = Stats->NackRx;
-          UINT64 NowNackMiss = Stats->NackCacheMiss;
-          UINT64 NowRetxFail = Stats->NackRetxFail;
-          UINT64 Dn = NowNackRx - LastNackRx;
-          UINT64 Dm = NowNackMiss - LastNackMiss;
-          UINT64 Df = NowRetxFail - LastNackRetxFail;
-          LastNackRx = NowNackRx;
-          LastNackMiss = NowNackMiss;
-          LastNackRetxFail = NowRetxFail;
-
-          if ((Dm != 0) || (Df != 0) || (Dn > 2u))
-          {
-            // Back off.
-            StableWindows = 0;
-            if ((Dn > 8u) || (Dm != 0) || (Df != 0))
-            {
-              // Storm: aggressive backoff.
-              if (EffBurst > 4u)
-              {
-                EffBurst = (EffBurst > 8u) ? (EffBurst >> 1) : 4u;
-              }
-              if (EffDelayUs < 20000u)
-              {
-                EffDelayUs += 20u;
-              }
-            }
-            else
-            {
-              // Moderate loss: gentle backoff.
-              if (EffBurst > 4u)
-              {
-                EffBurst -= 1u;
-              }
-              if (EffDelayUs < 20000u)
-              {
-                EffDelayUs += 5u;
-              }
-            }
-          }
-          else if (Stats != NULL && Stats->Governor.ExpectedClients != 0u &&
-                   Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
-          {
-            // Stable: ramp up slowly.
-            StableWindows++;
-            if (StableWindows >= 4u)
-            {
-              if (EffDelayUs > BaseDelayUs)
-              {
-                EffDelayUs -= 1u;
-              }
-              if (EffBurst < 16u)
-              {
-                EffBurst += 1u;
-              }
-              StableWindows = 0;
-            }
-          }
-
-          // Keep in range.
-          if (EffBurst < 4u)
-          {
-            EffBurst = 4u;
-          }
-          if (EffBurst > 16u)
-          {
-            EffBurst = 16u;
-          }
-          if (EffDelayUs < BaseDelayUs)
-          {
-            EffDelayUs = BaseDelayUs;
-          }
-
-          // Receiver-limited pacing: no acceleration without all cohort reports.
-          if (Stats->Governor.ExpectedClients != 0u)
-          {
-            UINT32 GovernorDelayUs = NcGovTune(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull));
-            if (Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
-              EffDelayUs = (UINTN)GovernorDelayUs;
-            else if (GovernorDelayUs > (UINT32)EffDelayUs)
-              EffDelayUs = (UINTN)GovernorDelayUs;
-          }
+          UINT32 NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+          /* Receiver feedback is the SINGLE congestion authority. Raw duplicate
+           * NACK counts no longer independently back off every 256 packets. */
+          EffDelayUs = (UINTN)NcGovTune(&Stats->Governor, NowMs);
+          EffBurst = (UINTN)NcGovTuneBurst(&Stats->Governor, NowMs, (UINT32)EffBurst);
           Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
           Stats->McastLastDelayUs = (UINT32)EffDelayUs;
           Stats->McastLastBurst = (UINT32)EffBurst;
-          if(gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
+          if (gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
         }
 
         // Periodic pause (but keep servicing NACKs during the pause).
@@ -4587,86 +4511,15 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           PktCounter++;
           if (Stats != NULL && (PktCounter % 256ull) == 0)
           {
-            UINT64 NowNackRx = Stats->NackRx;
-            UINT64 NowNackMiss = Stats->NackCacheMiss;
-            UINT64 NowRetxFail = Stats->NackRetxFail;
-            UINT64 Dn = NowNackRx - LastNackRx;
-            UINT64 Dm = NowNackMiss - LastNackMiss;
-            UINT64 Df = NowRetxFail - LastNackRetxFail;
-            LastNackRx = NowNackRx;
-            LastNackMiss = NowNackMiss;
-            LastNackRetxFail = NowRetxFail;
-
-            if ((Dm != 0) || (Df != 0) || (Dn > 2u))
-            {
-              StableWindows = 0;
-              if ((Dn > 8u) || (Dm != 0) || (Df != 0))
-              {
-                if (EffBurst > 4u)
-                {
-                  EffBurst = (EffBurst > 8u) ? (EffBurst >> 1) : 4u;
-                }
-                if (EffDelayUs < 20000u)
-                {
-                  EffDelayUs += 20u;
-                }
-              }
-              else
-              {
-                if (EffBurst > 4u)
-                {
-                  EffBurst -= 1u;
-                }
-                if (EffDelayUs < 20000u)
-                {
-                  EffDelayUs += 5u;
-                }
-              }
-            }
-            else if (Stats != NULL && Stats->Governor.ExpectedClients != 0u &&
-                     Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
-            {
-              StableWindows++;
-              if (StableWindows >= 4u)
-              {
-                if (EffDelayUs > BaseDelayUs)
-                {
-                  EffDelayUs -= 1u;
-                }
-                if (EffBurst < 16u)
-                {
-                  EffBurst += 1u;
-                }
-                StableWindows = 0;
-              }
-            }
-
-            if (EffBurst < 4u)
-            {
-              EffBurst = 4u;
-            }
-            if (EffBurst > 16u)
-            {
-              EffBurst = 16u;
-            }
-            if (EffDelayUs < BaseDelayUs)
-            {
-              EffDelayUs = BaseDelayUs;
-            }
-
-            // Receiver-limited pacing: no acceleration without all cohort reports.
-            if (Stats->Governor.ExpectedClients != 0u)
-            {
-              UINT32 GovernorDelayUs = NcGovTune(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull));
-              if (Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
-                EffDelayUs = (UINTN)GovernorDelayUs;
-              else if (GovernorDelayUs > (UINT32)EffDelayUs)
-                EffDelayUs = (UINTN)GovernorDelayUs;
-            }
+            UINT32 NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+            /* Receiver feedback is the SINGLE congestion authority. Raw duplicate
+             * NACK counts no longer independently back off every 256 packets. */
+            EffDelayUs = (UINTN)NcGovTune(&Stats->Governor, NowMs);
+            EffBurst = (UINTN)NcGovTuneBurst(&Stats->Governor, NowMs, (UINT32)EffBurst);
             Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
             Stats->McastLastDelayUs = (UINT32)EffDelayUs;
             Stats->McastLastBurst = (UINT32)EffBurst;
-            if(gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
+            if (gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
           }
 
           if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
@@ -4724,86 +4577,15 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             PktCounter++;
             if (Stats != NULL && (PktCounter % 256ull) == 0)
             {
-              UINT64 NowNackRx = Stats->NackRx;
-              UINT64 NowNackMiss = Stats->NackCacheMiss;
-              UINT64 NowRetxFail = Stats->NackRetxFail;
-              UINT64 Dn = NowNackRx - LastNackRx;
-              UINT64 Dm = NowNackMiss - LastNackMiss;
-              UINT64 Df = NowRetxFail - LastNackRetxFail;
-              LastNackRx = NowNackRx;
-              LastNackMiss = NowNackMiss;
-              LastNackRetxFail = NowRetxFail;
-
-              if ((Dm != 0) || (Df != 0) || (Dn > 2u))
-              {
-                StableWindows = 0;
-                if ((Dn > 8u) || (Dm != 0) || (Df != 0))
-                {
-                  if (EffBurst > 4u)
-                  {
-                    EffBurst = (EffBurst > 8u) ? (EffBurst >> 1) : 4u;
-                  }
-                  if (EffDelayUs < 20000u)
-                  {
-                    EffDelayUs += 20u;
-                  }
-                }
-                else
-                {
-                  if (EffBurst > 4u)
-                  {
-                    EffBurst -= 1u;
-                  }
-                  if (EffDelayUs < 20000u)
-                  {
-                    EffDelayUs += 5u;
-                  }
-                }
-              }
-              else if (Stats != NULL && Stats->Governor.ExpectedClients != 0u &&
-                       Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
-              {
-                StableWindows++;
-                if (StableWindows >= 4u)
-                {
-                  if (EffDelayUs > BaseDelayUs)
-                  {
-                    EffDelayUs -= 1u;
-                  }
-                  if (EffBurst < 16u)
-                  {
-                    EffBurst += 1u;
-                  }
-                  StableWindows = 0;
-                }
-              }
-
-              if (EffBurst < 4u)
-              {
-                EffBurst = 4u;
-              }
-              if (EffBurst > 16u)
-              {
-                EffBurst = 16u;
-              }
-              if (EffDelayUs < BaseDelayUs)
-              {
-                EffDelayUs = BaseDelayUs;
-              }
-
-              // Receiver-limited pacing: no acceleration without all cohort reports.
-              if (Stats->Governor.ExpectedClients != 0u)
-              {
-                UINT32 GovernorDelayUs = NcGovTune(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull));
-                if (Stats->Governor.ReportingClients >= Stats->Governor.ExpectedClients)
-                  EffDelayUs = (UINTN)GovernorDelayUs;
-                else if (GovernorDelayUs > (UINT32)EffDelayUs)
-                  EffDelayUs = (UINTN)GovernorDelayUs;
-              }
+              UINT32 NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+              /* Receiver feedback is the SINGLE congestion authority. Raw duplicate
+               * NACK counts no longer independently back off every 256 packets. */
+              EffDelayUs = (UINTN)NcGovTune(&Stats->Governor, NowMs);
+              EffBurst = (UINTN)NcGovTuneBurst(&Stats->Governor, NowMs, (UINT32)EffBurst);
               Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
               Stats->McastLastDelayUs = (UINT32)EffDelayUs;
               Stats->McastLastBurst = (UINT32)EffBurst;
-              if(gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
+              if (gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
             }
 
             if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)

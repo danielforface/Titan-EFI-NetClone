@@ -511,3 +511,23 @@ GRANT is not cryptographically authenticated and does not constitute
 random-access late-join, source hashing or a final success certificate.
 The QEMU single-receiver run now uses a freshly regenerated RAW image,
 separately proving unicast independent of the prior SPARSE run.
+
+## 2026-11-12 Unified progress-aware network governor
+
+Root-cause candidate for the physical 169k-NACK / <3MiB/s transfer:
+three separate sender loops applied an additional raw-NACK backoff on
+every 256 new packets, independently of the receiver-feedback governor.
+Sustained retry traffic drove bursts toward four and fixed pacing toward
+20ms regardless of useful forward progress, yielding a feedback collapse.
+All three RAW/SPARSE send paths now use a single AIMD governor, paced at
+250ms monotonic tune intervals. Loss is measured against the receiver's
+real expected-sequence progress (unique forward packets), not NACK count
+alone. Steady, modest loss with low buffer pressure holds rather than
+exponentially reducing send speed. Severe loss with stalled progress,
+queue occupancy >=80%, missing receiver reports, and firmware errors still
+trigger bounded backoff. Burst 4..16 also follows the SAME receiver signal
+with >=500ms ramp intervals; no speedup until every frozen receiver has
+fresh feedback. Native tests simulate sustained 4% loss and assert the
+transport does not crawl, alongside blocked disk / 90% RAM and multi-peer
+backpressure cases. This is a plausible direct performance fix, not a
+physical benchmark or proof of recovery from the 88MiB stall.

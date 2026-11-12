@@ -40,6 +40,7 @@ typedef struct {
   UINT32 BufferUsedPct;
   UINT32 CumulativeNacks;
   UINT32 RecentNacks;
+  UINT32 RecentForwardPackets;
   UINT32 RepairCursor;
   UINT64 ExpectedSeq;
   UINT64 CommittedBytes;
@@ -60,7 +61,9 @@ typedef struct {
   UINT32 StartMs;
   UINT32 LastTuneMs;
   UINT32 LastIncreaseMs;
+  UINT32 LastBurstTuneMs;
   UINT32 DelayUs;
+  UINT32 WorstLossPermille;
   UINT32 PeakBufferPct;
   UINT32 ReportingClients;
   UINT32 StaleClients;
@@ -84,7 +87,7 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   for (i = 0; i < NC_GOV_MAX_PEERS; i++) {
     NC_GOV_PEER *P = &State->Peers[i];
     P->Key = P->LastReportMs = P->LastActivityMs = P->BufferUsedPct = 0u;
-    P->CumulativeNacks = P->RecentNacks = P->RepairCursor = 0u;
+    P->CumulativeNacks = P->RecentNacks = P->RecentForwardPackets = P->RepairCursor = 0u;
     P->ExpectedSeq = 0u;
     P->CommittedBytes = 0u;
     P->WriteRateKiBps = P->LastWriteMs = P->ProgressFlags = 0u;
@@ -97,9 +100,9 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
     }
   }
   State->ExpectedClients = NcGovMin(ExpectedClients, NC_GOV_MAX_PEERS);
-  State->StartMs = State->LastTuneMs = State->LastIncreaseMs = NowMs;
+  State->StartMs = State->LastTuneMs = State->LastIncreaseMs = State->LastBurstTuneMs = NowMs;
   State->DelayUs = NcGovMin(NcGovMax(StartDelayUs, NC_GOV_MIN_DELAY_US), NC_GOV_MAX_DELAY_US);
-  State->PeakBufferPct = State->ReportingClients = State->StaleClients = 0u;
+  State->PeakBufferPct = State->ReportingClients = State->StaleClients = State->WorstLossPermille = 0u;
   State->RecentNacks = State->Backoffs = State->SuppressedRepairs = State->RepairAttempts = 0u;
   State->LimitingClientKey = 0u;
 }
@@ -126,7 +129,7 @@ static inline NC_GOV_PEER *NcGovGetPeer(NC_GOV_STATE *S, UINT32 Key, UINT32 NowM
   Vacant->LastReportMs = 0u;
   Vacant->LastActivityMs = NowMs;
   Vacant->BufferUsedPct = 0u;
-  Vacant->CumulativeNacks = Vacant->RecentNacks = 0u;
+  Vacant->CumulativeNacks = Vacant->RecentNacks = Vacant->RecentForwardPackets = 0u;
   Vacant->ExpectedSeq = 0u;
   Vacant->CommittedBytes = 0u;
   Vacant->WriteRateKiBps = Vacant->LastWriteMs = Vacant->ProgressFlags = 0u;
@@ -142,10 +145,15 @@ static inline BOOLEAN NcGovReport(NC_GOV_STATE *S, UINT32 Key, UINT32 NowMs,
 {
   NC_GOV_PEER *P = NcGovGetPeer(S, Key, NowMs);
   UINT32 Delta;
+  UINT64 Progress;
   if (P == 0 || UsedPct > 100u)
     return FALSE;
   if (P->HasReport && ExpectedSeq < P->ExpectedSeq)
     return FALSE; /* out-of-order/stale control packet */
+  Progress = P->HasReport ? ExpectedSeq - P->ExpectedSeq : 0ull;
+  P->RecentForwardPackets = NcGovMin(
+      P->RecentForwardPackets + (UINT32)(Progress > 1000000ull ? 1000000ull : Progress),
+      10000000u);
   Delta = P->HasReport ? (UINT32)(CumulativeNacks - P->CumulativeNacks) : 0u;
   Delta = NcGovMin(Delta, 256u); /* wrap/invalid reports cannot overflow */
   P->RecentNacks = NcGovMin(P->RecentNacks + Delta, 10000u);
@@ -208,23 +216,40 @@ static inline BOOLEAN NcGovShouldRepair(NC_GOV_STATE *S, UINT32 Key,
   return TRUE;
 }
 
+/* Tune using loss relative to REAL forward sequence progress rather than
+ * raw NACK count. A client repeatedly asking for the same gap must not
+ * multiply backoffs every 256 packets until the link is effectively dead.
+ * No external time assumptions: all timestamps are monotonic milliseconds. */
 static inline UINT32 NcGovTune(NC_GOV_STATE *S, UINT32 NowMs)
 {
-  UINT32 i, Nacks = 0u, Reports = 0u, Worst = 0u, Limiter = 0u;
-  BOOLEAN Congested = FALSE, Mild = FALSE;
-  if (S == 0)
-    return NC_GOV_START_DELAY_US;
-  if ((UINT32)(NowMs - S->LastTuneMs) < 250u)
-    return S->DelayUs;
+  UINT32 i, Reports = 0u, Worst = 0u, Limiter = 0u, Nacks = 0u;
+  UINT32 WorstLoss = 0u;
+  BOOLEAN Congested, Mild;
+  if (S == 0) return NC_GOV_START_DELAY_US;
+  if ((UINT32)(NowMs - S->LastTuneMs) < 250u) return S->DelayUs;
   S->LastTuneMs = NowMs;
-  for (i = 0; i < NC_GOV_MAX_PEERS; i++) {
+  for (i = 0u; i < NC_GOV_MAX_PEERS; i++) {
     NC_GOV_PEER *P = &S->Peers[i];
+    UINT32 Loss;
     if (!P->InUse || !P->HasReport ||
         (UINT32)(NowMs - P->LastReportMs) > NC_GOV_FEEDBACK_VALID_MS)
       continue;
     Reports++;
+    /* Rate in parts per thousand. No forward progress with NACK traffic is
+     * a stalled receiver rather than a tiny percentage of a big image. */
+    if (P->RecentNacks == 0u)
+      Loss = 0u;
+    else if (P->RecentForwardPackets == 0u)
+      Loss = 1000u;
+    else {
+      UINT64 Ratio = ((UINT64)P->RecentNacks * 1000ull) /
+                     ((UINT64)P->RecentForwardPackets);
+      Loss = Ratio > 1000ull ? 1000u : (UINT32)Ratio;
+    }
+    if (Loss > WorstLoss) WorstLoss = Loss;
     Nacks += P->RecentNacks;
     P->RecentNacks = 0u;
+    P->RecentForwardPackets = 0u;
     if (P->BufferUsedPct >= Worst) {
       Worst = P->BufferUsedPct;
       Limiter = P->Key;
@@ -233,10 +258,12 @@ static inline UINT32 NcGovTune(NC_GOV_STATE *S, UINT32 NowMs)
   S->ReportingClients = Reports;
   S->StaleClients = S->ExpectedClients > Reports ? S->ExpectedClients - Reports : 0u;
   S->PeakBufferPct = Worst;
+  S->WorstLossPermille = WorstLoss;
   S->RecentNacks = Nacks;
   S->LimitingClientKey = Limiter;
-  Congested = (BOOLEAN)(Worst >= 80u || (Reports != 0u && Nacks >= 3u * Reports));
-  Mild = (BOOLEAN)(Worst >= 60u || (Reports != 0u && Nacks >= Reports));
+
+  Congested = (BOOLEAN)(Worst >= 80u || (Nacks != 0u && WorstLoss >= 150u));
+  Mild = (BOOLEAN)(Worst >= 60u || (Nacks != 0u && WorstLoss >= 100u));
   if (Congested || (S->StaleClients != 0u &&
                     (UINT32)(NowMs - S->StartMs) >= 3000u)) {
     UINT32 Increase = NcGovMax(250u, S->DelayUs / (Congested ? 2u : 4u));
@@ -249,14 +276,36 @@ static inline UINT32 NcGovTune(NC_GOV_STATE *S, UINT32 NowMs)
     S->Backoffs++;
     S->LastIncreaseMs = NowMs;
   } else if (Reports >= S->ExpectedClients && Reports != 0u &&
-             Worst <= 30u && Nacks == 0u &&
-             (UINT32)(NowMs - S->LastIncreaseMs) >= 1000u) {
+             Worst <= 30u && WorstLoss <= 20u &&
+             (UINT32)(NowMs - S->LastIncreaseMs) >=
+                 (WorstLoss == 0u ? 1000u : 2000u)) {
     UINT32 Delta = NcGovMax(50u, S->DelayUs / 10u);
     S->DelayUs = S->DelayUs > Delta ? NcGovMax(NC_GOV_MIN_DELAY_US, S->DelayUs - Delta) :
                  NC_GOV_MIN_DELAY_US;
     S->LastIncreaseMs = NowMs;
   }
   return S->DelayUs;
+}
+
+/* Burst tuning is independent from delay, but governed by the SAME peer
+ * feedback. Only a complete and fresh READY cohort permits ramp-up.
+ * Persistent modest packet loss causes a HOLD, not exponential slowdown. */
+static inline UINT32 NcGovTuneBurst(NC_GOV_STATE *S, UINT32 NowMs, UINT32 Current)
+{
+  UINT32 Burst = NcGovMin(NcGovMax(Current, 4u), 16u);
+  if (S == 0) return 4u;
+  if (S->ReportingClients < S->ExpectedClients || S->ReportingClients == 0u)
+    return 4u;
+  if (S->PeakBufferPct >= 80u || S->WorstLossPermille >= 150u)
+    return 4u;
+  if ((UINT32)(NowMs - S->LastBurstTuneMs) < 500u)
+    return Burst;
+  S->LastBurstTuneMs = NowMs;
+  if (S->PeakBufferPct >= 60u || S->WorstLossPermille >= 100u)
+    return Burst > 4u ? Burst - 1u : 4u;
+  if (S->PeakBufferPct >= 40u || S->WorstLossPermille > 20u)
+    return Burst; /* mild steady loss: HOLD rather than repeated slowdown */
+  return NcGovMin(Burst + 1u, 16u);
 }
 
 static inline UINT32 NcGovRateKbps(UINT32 DelayUs, UINT32 Burst, UINT32 PayloadBytes)
