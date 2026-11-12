@@ -38,10 +38,15 @@ class StreamEpochRegression(unittest.TestCase):
                         stage.index("ExpectedSeq = 0;"))
         self.assertIn("STALE_REAL_START_IGNORED", RUN)
 
-    def test_length_must_be_declared_before_real_write(self):
-        self.assertIn("REAL_STREAM_WITHOUT_LENGTH", RUN)
-        self.assertLess(RUN.index("REAL_STREAM_WITHOUT_LENGTH"), RUN.index("NetCloneReceiveFlushBuffer("))
-        self.assertIn("ExpectedImageBytes == 0ull", RUN)
+    def test_grant_and_length_must_precede_any_real_write(self):
+        # A client booting after another cohort began must WAIT, not
+        # process foreign multicast or abort a locally authorized disk.
+        self.assertIn("WAITING_FOR_TRANSFER_GRANT", RUN)
+        self.assertLess(RUN.index("WAITING_FOR_TRANSFER_GRANT"),
+                        RUN.index("NetCloneReceiveFlushBuffer("))
+        self.assertIn("GrantedImageBytes == 0ull || ExpectedImageBytes == 0ull", RUN)
+        self.assertIn("GrantedImageBytes != ExpectedImageBytes", RUN)
+        self.assertIn("NetCloneTankConsumeCurrent(&Tank, &TankHdr);", RUN)
 
 
 if __name__ == "__main__":
