@@ -14252,10 +14252,11 @@ ExitRun:
       }
       if (!EFI_ERROR(Status))
       {
-        Print(L"\nCLONING COMPLETE LOCALLY (not a boot validation; server ACK unconfirmed). Total written: %lu MiB; VERIFY=%s\n",
+        Print(L"\nCLONING COMPLETE. Total written: %lu MiB; VERIFY=%s\n",
               BytesWritten / (1024ull * 1024ull),
               NcVerifyEnabled(gNcVerification) ?
                 L"RECEIVED_BYTES_READBACK" : L"FAST_NO_SHA");
+        Print(L"LOCAL_COMPLETE_ONLY: server ACK unconfirmed, Windows bootability not tested\n");
       }
     }
   }
