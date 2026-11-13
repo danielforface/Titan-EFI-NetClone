@@ -9,6 +9,7 @@
 [Sources]
   NetCloneApp.c
   NetCloneServerGui.c
+  NetCloneBootAudit.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -39,6 +40,7 @@
   gEfiIp4Config2ProtocolGuid
   gEfiPxeBaseCodeProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
+  gEfiPartitionInfoProtocolGuid
   gEfiSimpleNetworkProtocolGuid
   gEfiUdp4ServiceBindingProtocolGuid
   gEfiUdp4ProtocolGuid
@@ -46,6 +48,8 @@
 [Guids]
   gEfiFileInfoGuid
   gEfiPartTypeUnusedGuid
+  gEfiPartTypeSystemPartGuid
+  gEfiGlobalVariableGuid
   gEfiDiskInfoAhciInterfaceGuid
   gEfiDiskInfoIdeInterfaceGuid
   gEfiDiskInfoUsbInterfaceGuid

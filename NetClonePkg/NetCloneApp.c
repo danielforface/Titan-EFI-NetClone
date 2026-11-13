@@ -22,6 +22,7 @@
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/GraphicsOutput.h>
 #include "NetCloneServerGui.h"
+#include "NetCloneBootAudit.h"
 #include "NetCloneSparseEofGuard.h"
 #include <Protocol/Ip4Config2.h>
 #include <Protocol/Dhcp4.h>
@@ -9059,6 +9060,8 @@ STATIC VOID NcGuiScanImageCatalog(IN EFI_FILE_PROTOCOL *Root,
 /* Disk identity is obtained from firmware only. Raw disks cannot in general
  * expose "used bytes" (encrypted/unsupported file systems are opaque). */
 STATIC EFI_HANDLE gNcBootVolumeHandle = NULL;
+STATIC BOOLEAN gNcBootAuditSelection=FALSE;
+STATIC BOOLEAN gNcPostRestoreBootAudit=FALSE;
 STATIC EFI_HANDLE gNcImageSourceVolumeHandle = NULL;
 STATIC UINT64 gNcRequiredTargetBytes = 0ull;
 STATIC UINT32 gNcRequiredTargetBlockSize = 0u;
@@ -9448,7 +9451,7 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
     return EFI_NOT_FOUND;
   }
 
-  Print(L"\nSelect physical disk (0-%u). No automatic default.\n", (UINT32)(CandidateCount - 1));
+  Print(L"\n%s (0-%u). No automatic default.\n",gNcBootAuditSelection?L"BOOT AUDIT / READ ONLY":L"Select physical disk",(UINT32)(CandidateCount - 1));
   {
     for (Index = 0; Index < CandidateCount; Index++)
     {
@@ -9499,7 +9502,7 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
         }
       }
       NcGuiPresentOperator(NcGuiScopeDisk,
-          Destructive?"CHOOSE DISK TO ERASE":"SELECT SOURCE DISK",
+          Destructive?"CHOOSE DISK TO ERASE":(gNcBootAuditSelection?"BOOT AUDIT / READ ONLY":"SELECT SOURCE DISK"),
           "PHYSICAL DISKS / NEVER AUTOPICK",
           "MODEL, CAPACITY, SECTOR AND SERIAL SHOWN WHEN FIRMWARE REPORTS THEM",
           Items,CandidateCount,0ull,0ull,Destructive);
@@ -14293,6 +14296,76 @@ ExitRun:
   return Status;
 }
 
+
+/* Read-only diagnostic, separate from copy completion and OS boot proof. */
+STATIC EFI_STATUS NcBootAuditPresent(
+    EFI_HANDLE Handle,EFI_BLOCK_IO_PROTOCOL *Disk,CONST CHAR16 *Context)
+{
+  NC_BOOT_AUDIT_REPORT R;
+  NC_GUI_FLOW_ITEM Items[4];
+  EFI_STATUS A;
+  if(Handle==NULL || Disk==NULL) return EFI_INVALID_PARAMETER;
+  ZeroMem(&R,sizeof(R));
+  A=NcBootAuditDiskReadOnly(Handle,Disk,&R);
+  Print(L"BOOT_AUDIT_READ_ONLY context=%s status=%r\n",Context,A);
+  Print(L"GPT_PRIMARY=%u TABLE=%u BACKUP=%u BACKUP_TABLE=%u AGREEMENT=%u GUID=%g\n",
+      R.PrimaryValid,R.GptTableCrcValid,R.BackupValid,
+      R.BackupTableCrcValid,R.CrossHeadersAgree,&R.DiskGuid);
+  Print(L"ESP=%u MOUNTED=%u BOOTMGFW=%u BCD=%u FALLBACK=%u DUPLICATE_GUID=%u\n",
+      R.EspPresent,R.EspMounted,R.WindowsBootManagerFound,
+      R.WindowsBcdFound,R.FallbackEfiFound,R.DuplicateDiskGuid);
+  Print(L"NVRAM_BOOTORDER_READABLE=%u entries=%u (not a boot proof)\n",
+      R.BootOrderReadable,R.BootOrderEntries);
+  Print(L"BOOT_REPAIR_DISABLED: cannot rewrite GPT, BCD, vendor EFI or NVRAM on inference.\n");
+  Print(L"BOOT_AUDIT_IS_NOT_CLONE_VERIFICATION: physical readback required.\n");
+  if(R.EspPresent && !R.EspMounted)
+    Print(L"ESP_NOT_MOUNTED: firmware partition re-enumeration may be required after restore.\n");
+  ZeroMem(Items,sizeof(Items));
+  AsciiSPrint(Items[0].Title,sizeof(Items[0].Title),"GPT / PRIMARY AND BACKUP");
+  AsciiSPrint(Items[0].Description,sizeof(Items[0].Description),
+      "Primary %a | backup %a | tables %a",
+      R.PrimaryValid?"OK":"BAD",R.BackupValid?"OK":"BAD",
+      R.GptTableCrcValid&&R.BackupTableCrcValid?"OK":"BAD");
+  AsciiSPrint(Items[1].Title,sizeof(Items[1].Title),"ESP / EFI SYSTEM PARTITION");
+  AsciiSPrint(Items[1].Description,sizeof(Items[1].Description),
+      "GPT %a | mounted %a | disk GUID collision %a",
+      R.EspPresent?"YES":"NO",R.EspMounted?"YES":"NO",
+      R.DuplicateDiskGuid?"YES":"NO");
+  AsciiSPrint(Items[2].Title,sizeof(Items[2].Title),"WINDOWS BOOT FILES (PRESENCE ONLY)");
+  AsciiSPrint(Items[2].Description,sizeof(Items[2].Description),
+      "bootmgfw %a | BCD %a | fallback EFI %a",
+      R.WindowsBootManagerFound?"YES":"NO",R.WindowsBcdFound?"YES":"NO",
+      R.FallbackEfiFound?"YES":"NO");
+  AsciiSPrint(Items[3].Title,sizeof(Items[3].Title),"NO AUTOMATIC BOOT REPAIR");
+  AsciiSPrint(Items[3].Description,sizeof(Items[3].Description),
+      "Read-only: no changes to disks or firmware variables");
+  NcGuiPresentOperator(NcGuiScopeClientResult,"BOOT INTEGRITY AUDIT",
+      "READ-ONLY / NOT CLONE OR WINDOWS BOOT PROOF",
+      "NO GPT, BCD OR VENDOR LOADER MODIFICATION",
+      Items,4u,0ull,0ull,EFI_ERROR(A));
+  return A;
+}
+STATIC EFI_STATUS NcBootAuditOptIn(VOID)
+{
+  EFI_INPUT_KEY K;
+  NC_GUI_FLOW_ITEM Rows[2];
+  ZeroMem(Rows,sizeof(Rows));
+  Print(L"Post-restore boot audit: [1] SKIP  [2] READ-ONLY AUDIT (no repair)\n");
+  AsciiSPrint(Rows[0].Title,sizeof(Rows[0].Title),"SKIP / NORMAL RESTORE");
+  AsciiSPrint(Rows[1].Title,sizeof(Rows[1].Title),"AUDIT AFTER RESTORE / READ ONLY");
+  AsciiSPrint(Rows[0].Description,sizeof(Rows[0].Description),"No post-copy boot diagnosis");
+  AsciiSPrint(Rows[1].Description,sizeof(Rows[1].Description),"GPT, ESP, Windows EFI files, BootOrder");
+  NcGuiPresentOperator(NcGuiScopeVerification,"OPTIONAL BOOT AUDIT",
+      "CHOOSE BEFORE COPY; DIAGNOSE AFTER COPY",
+      "REPAIR NOT AVAILABLE UNTIL IMAGE INTEGRITY IS PROVEN",
+      Rows,2u,0ull,0ull,FALSE);
+  K=NetCloneReadKey();
+  if(K.UnicodeChar!=L'1' && K.UnicodeChar!=L'2') return EFI_ABORTED;
+  gNcPostRestoreBootAudit=(BOOLEAN)(K.UnicodeChar==L'2');
+  Print(L"POST_RESTORE_AUDIT=%s\n",gNcPostRestoreBootAudit?L"READ_ONLY":L"SKIP");
+  return EFI_SUCCESS;
+}
+
 EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
 {
   EFI_STATUS Status;
@@ -14334,12 +14407,13 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   Print(L"  [2] Restore disk from image file (offline)\n");
   Print(L"  [3] Restore disk from network stream (multicast)\n");
   Print(L"  [4] Server mode: PXE (DHCP+TFTP) + multicast image send\n");
+  Print(L"  [5] Boot integrity audit existing disk (READ ONLY)\n");
   Print(L"  [G] Enable graphic mode (experimental on PXE firmware)\n");
-  Print(L"Choice (1-4): ");
+  Print(L"Choice (1-5): ");
   /* Snapshot menu state while operating in text. G may opt into the exact
    * state at any subsequent keyboard prompt. */
   {
-    NC_GUI_FLOW_ITEM Modes[4];
+    NC_GUI_FLOW_ITEM Modes[5];
     ZeroMem(Modes,sizeof(Modes));
     AsciiSPrint(Modes[0].Title,sizeof(Modes[0].Title),"CAPTURE DISK TO IMAGE");
     AsciiSPrint(Modes[0].Description,sizeof(Modes[0].Description),"Disk -> separate FAT32/other writable volume");
@@ -14349,16 +14423,18 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     AsciiSPrint(Modes[2].Description,sizeof(Modes[2].Description),"Network server -> selected target disk");
     AsciiSPrint(Modes[3].Title,sizeof(Modes[3].Title),"RUN PXE MULTICAST SERVER");
     AsciiSPrint(Modes[3].Description,sizeof(Modes[3].Description),"Source image, DHCP/TFTP, READY cohort");
+    AsciiSPrint(Modes[4].Title,sizeof(Modes[4].Title),"BOOT AUDIT / READ ONLY");
+    AsciiSPrint(Modes[4].Description,sizeof(Modes[4].Description),"Inspect existing disk without changes");
     NcGuiPresentOperator(NcGuiScopeLauncher,"CHOOSE YOUR ROLE",
           "CLIENT / CAPTURE / RESTORE   OR   SERVER / DISTRIBUTE",
           "G ENABLES GRAPHICS; G AGAIN RETURNS TO TEXT CONSOLE",
-          Modes,4u,0ull,0ull,FALSE);
+          Modes,5u,0ull,0ull,FALSE);
   }
 
   EFI_INPUT_KEY Key = NetCloneReadKey();
   Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
 
-  if (!(Key.UnicodeChar == L'1' || Key.UnicodeChar == L'2' || Key.UnicodeChar == L'3' || Key.UnicodeChar == L'4'))
+  if (!(Key.UnicodeChar == L'1' || Key.UnicodeChar == L'2' || Key.UnicodeChar == L'3' || Key.UnicodeChar == L'4' || Key.UnicodeChar == L'5'))
   {
     Status = EFI_INVALID_PARAMETER;
     NC_LOG_ERR(NC_E_MAIN_INVALID_CHOICE, Status, L"Invalid menu choice");
@@ -14368,8 +14444,16 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   }
 
   gNcGuiClientRole=(BOOLEAN)(Key.UnicodeChar!=L'4');
-  Status = NetCloneAskVerificationPolicy(Key.UnicodeChar);
-  if (EFI_ERROR(Status)) return Status;
+  if(Key.UnicodeChar!=L'5')
+  {
+    Status=NetCloneAskVerificationPolicy(Key.UnicodeChar);
+    if(EFI_ERROR(Status)) return Status;
+  }
+  if(Key.UnicodeChar==L'2' || Key.UnicodeChar==L'3')
+  {
+    Status=NcBootAuditOptIn();
+    if(EFI_ERROR(Status)) return Status;
+  }
 
   if (Key.UnicodeChar == L'3')
   {
@@ -14401,7 +14485,22 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
           gNcAsyncRequested ? L"ASYNC_OPT_IN" : L"SYNC");
   }
 
-  if (Key.UnicodeChar == L'1')
+  if (Key.UnicodeChar == L'5')
+  {
+    EFI_HANDLE DiskHandle=NULL;
+    EFI_BLOCK_IO_PROTOCOL *BlockIo=NULL;
+    gNcBootAuditSelection=TRUE;
+    Status=NetCloneSelectTargetDisk(FALSE,&DiskHandle,&BlockIo);
+    gNcBootAuditSelection=FALSE;
+    if(!EFI_ERROR(Status))
+    {
+      Print(L"BOOT_AUDIT_STANDALONE: no disk or NVRAM writes
+");
+      NetClonePrintDiskInfo(DiskHandle,BlockIo);
+      Status=NcBootAuditPresent(DiskHandle,BlockIo,L"STANDALONE");
+    }
+  }
+  else if (Key.UnicodeChar == L'1')
   {
     EFI_HANDLE DiskHandle;
     EFI_BLOCK_IO_PROTOCOL *BlockIo;
@@ -14578,6 +14677,12 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       else if (!EFI_ERROR(Status))
         Print(L"RESTORE FAST COMPLETE: NO SHA256 / NO READBACK bytes=%lu\n", ExpandedBytes);
     }
+    if(gNcPostRestoreBootAudit && !EFI_ERROR(Status))
+    {
+      EFI_STATUS Audit=NcBootAuditPresent(DiskHandle,BlockIo,L"LOCAL_POST_RESTORE");
+      Print(L"BOOT_AUDIT_POST_RESTORE=%r (does not change restore result)
+",Audit);
+    }
     FreePool(ImgPath);
     (VOID) Root->Close(Root);
   }
@@ -14614,6 +14719,12 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     gNcGuiClientLastDrawUs=0ull;
     NcGuiClientProgress("RECEIVING NETWORK IMAGE",0ull,0ull,TRUE,FALSE);
     Status = NetCloneRun(DiskHandle, BlockIo, Udp4);
+    if(gNcPostRestoreBootAudit)
+    {
+      EFI_STATUS Audit=NcBootAuditPresent(DiskHandle,BlockIo,L"NETWORK_POST_RESTORE");
+      Print(L"BOOT_AUDIT_POST_RESTORE=%r (clone status=%r)
+",Audit,Status);
+    }
     if (EFI_ERROR(Status))
     {
       NC_LOG_ERR(NC_E_RUN_FAILED, Status, L"NetCloneRun failed");

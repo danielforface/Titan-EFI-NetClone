@@ -43,6 +43,8 @@ jobs:
           /tmp/netclone-stream-contract
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/sparse_eof_native.c -o /tmp/netclone-sparse-eof
           /tmp/netclone-sparse-eof
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/boot_audit_native.c -o /tmp/netclone-boot-audit
+          /tmp/netclone-boot-audit
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/image_manifest_native.c -o /tmp/netclone-manifest
           /tmp/netclone-manifest
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/hardware_policy_native.c -o /tmp/netclone-hardware-policy
