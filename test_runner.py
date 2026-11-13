@@ -914,8 +914,8 @@ def main() -> int:
             if args.clients == 2:
                 _wait_tail(client2_stats, "NetClone v", timeout_s=45)
 
-            _wait_tail(server_stats, "Choice (1-4):", timeout_s=45)
-            _wait_tail(client1_stats, "Choice (1-4):", timeout_s=45)
+            _wait_tail(server_stats, "Choice (1-5):", timeout_s=45)
+            _wait_tail(client1_stats, "Choice (1-5):", timeout_s=45)
             if args.gui_probe:
                 # New PXE-safe boot: text first; GOP is never invoked before
                 # the operator explicitly presses G. QEMU confirms both paths.
@@ -967,7 +967,7 @@ def main() -> int:
                 _wait_tail(client1_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
                 print("[qemu] PXE GOP -> CONSOLE PASS: G is explicit and consumed",flush=True)
             if args.clients == 2:
-                _wait_tail(client2_stats, "Choice (1-4):", timeout_s=45)
+                _wait_tail(client2_stats, "Choice (1-5):", timeout_s=45)
 
             # Client(s): restore from network stream.
             if not args.gui_probe:

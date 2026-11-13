@@ -17,7 +17,8 @@ class BootAudit(unittest.TestCase):
         self.assertIn("NcBootAuditDiskReadOnly(",APP)
         self.assertIn("BOOT_AUDIT_STANDALONE",APP)
         self.assertIn("BOOT_AUDIT_POST_RESTORE",APP)
-        self.assertIn("POST_RESTORE_AUDIT=READ_ONLY",APP)
+        self.assertIn("POST_RESTORE_AUDIT=%s",APP)
+        self.assertIn('L"READ_ONLY":L"SKIP"',APP)
     def test_repair_not_masquerading_as_clone_success(self):
         self.assertIn("BOOT_AUDIT_IS_NOT_CLONE_VERIFICATION",APP)
         self.assertIn("BOOT_REPAIR_DISABLED",APP)
