@@ -980,6 +980,15 @@ def main() -> int:
                 _wait_tail(client2_stats, "Choose 1 or 2 (explicit", timeout_s=45)
                 _send_keys(client2_sock, "1")
 
+            # V1 boot audit is an explicit separate, read-only post-copy
+            # decision. In a two-client run, exercise it on client 2 (the
+            # synthetic image has no Windows GPT, so it must report an audit
+            # error WITHOUT changing the independent clone/Flush outcome).
+            _wait_tail(client1_stats, "Post-restore boot audit:", timeout_s=45)
+            _send_keys(client1_sock, "1")  # skip for verified client 1
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Post-restore boot audit:", timeout_s=45)
+                _send_keys(client2_sock, "2")  # post-copy read-only audit
             _wait_tail(client1_stats, "Network receiver storage engine:", timeout_s=45)
             _send_keys(client1_sock, "2" if args.async_client1 else "1")
             if client2_sock is not None:
@@ -1187,7 +1196,7 @@ def main() -> int:
             # and receiver-confirmed exact bytes before accepting success.
             while time.time() - start_ts < args.timeout:
                 c1_done = _tail_has(client1_stats, "CLONING COMPLETE.") and _tail_has(client1_stats, "NETWORK_READBACK_MATCH_RECEIVED_BYTES")
-                c2_done = True if args.clients == 1 else _tail_has(client2_stats, "CLONING COMPLETE.")
+                c2_done = True if args.clients == 1 else (_tail_has(client2_stats, "CLONING COMPLETE.") and _tail_has(client2_stats,"BOOT_AUDIT_POST_RESTORE="))
                 if c1_done and c2_done:
                     server_log_text = server_log.read_text(encoding="utf-8", errors="ignore")
                     enrolled = list(dict.fromkeys(re.findall(
