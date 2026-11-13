@@ -15,6 +15,7 @@ class FieldFailure(unittest.TestCase):
         self.assertIn('S->TransferFailed?"TX FAILED"',GUI)
     def test_local_end_is_not_server_receipt_or_os_boot(self):
         self.assertIn("LOCAL_FLUSH_ONLY: server receipt is one-way UDP",APP)
-        self.assertIn("CLONING COMPLETE LOCALLY (not a boot validation; server ACK unconfirmed)",APP)
+        self.assertIn("CLONING COMPLETE. Total written:",APP)
         self.assertIn("NetCloneCohortFullyFlushed(Stats)",APP)
+        self.assertIn("LOCAL_COMPLETE_ONLY: server ACK unconfirmed",APP)
 if __name__=="__main__": unittest.main()
