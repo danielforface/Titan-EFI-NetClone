@@ -14494,8 +14494,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     gNcBootAuditSelection=FALSE;
     if(!EFI_ERROR(Status))
     {
-      Print(L"BOOT_AUDIT_STANDALONE: no disk or NVRAM writes
-");
+      Print(L"BOOT_AUDIT_STANDALONE: no disk or NVRAM writes\n");
       NetClonePrintDiskInfo(DiskHandle,BlockIo);
       Status=NcBootAuditPresent(DiskHandle,BlockIo,L"STANDALONE");
     }
@@ -14680,8 +14679,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     if(gNcPostRestoreBootAudit && !EFI_ERROR(Status))
     {
       EFI_STATUS Audit=NcBootAuditPresent(DiskHandle,BlockIo,L"LOCAL_POST_RESTORE");
-      Print(L"BOOT_AUDIT_POST_RESTORE=%r (does not change restore result)
-",Audit);
+      Print(L"BOOT_AUDIT_POST_RESTORE=%r (does not change restore result)\n",Audit);
     }
     FreePool(ImgPath);
     (VOID) Root->Close(Root);
@@ -14722,8 +14720,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     if(gNcPostRestoreBootAudit)
     {
       EFI_STATUS Audit=NcBootAuditPresent(DiskHandle,BlockIo,L"NETWORK_POST_RESTORE");
-      Print(L"BOOT_AUDIT_POST_RESTORE=%r (clone status=%r)
-",Audit,Status);
+      Print(L"BOOT_AUDIT_POST_RESTORE=%r (clone status=%r)\n",Audit,Status);
     }
     if (EFI_ERROR(Status))
     {
