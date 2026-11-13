@@ -602,6 +602,8 @@ STATIC VOID NetCloneServerDashboardRender(
         S->FlowKbps, S->Governor.ReportingClients,
         S->Governor.ExpectedClients, S->Governor.PeakBufferPct,
         S->Governor.StaleClients);
+  if(S->McastSends!=0ull && !S->McastSending && EFI_ERROR(S->McastLastStatus))
+    Print(L"STREAM FAILED status=%r; receiver disk writes UNCONFIRMED\n", S->McastLastStatus);
   Print(L"REPAIR rx=%lu hit=%lu miss=%lu retry=%lu drop=%lu\n",
         S->NackRx, S->NackCacheHit, S->NackCacheMiss,
         S->NackRetxTx, S->NackSuppressed);
@@ -681,6 +683,8 @@ STATIC VOID NetCloneServerDashboardRender(
         if (NcProgressIsFlushed(Peer->CommittedBytes, S->FleetImageBytes,
                                 Peer->ProgressFlags))
           Stage = L"FLUSHED*";
+        else if(S->McastSends!=0ull && !S->McastSending && EFI_ERROR(S->McastLastStatus))
+          Stage = L"UNCONFIRMED";
         else if ((UINT32)(TickMs - Peer->LastWriteMs) > 5000u)
           Stage = L"STALE";
         else
@@ -878,6 +882,7 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
   CopyMem(V.Images,S->GuiImages,sizeof(V.Images));
   V.Preflight=S->PreflightActive;
   V.Sending=S->McastSending;
+  V.TransferFailed=(BOOLEAN)(S->McastSends!=0ull && !S->McastSending && EFI_ERROR(S->McastLastStatus));
   V.VerifySource=(BOOLEAN)NcVerifyEnabled(gNcVerification);
   NcGuiAscii(V.ImageName,sizeof(V.ImageName),S->DashImgPath);
   NcGuiAscii(V.EventText,sizeof(V.EventText),S->UiEvent);
@@ -935,8 +940,9 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
         D->Stage=(UINT8)(NcProgressIsFlushed(
           P->CommittedBytes,V.ImageBytes,P->ProgressFlags) ?
           NC_GUI_STAGE_FLUSHED :
-          ((UINT32)(Tick-P->LastWriteMs)>5000u ?
-           NC_GUI_STAGE_STALE:NC_GUI_STAGE_WRITING));
+          (V.TransferFailed?NC_GUI_STAGE_UNCONFIRMED:
+           ((UINT32)(Tick-P->LastWriteMs)>5000u ?
+            NC_GUI_STAGE_STALE:NC_GUI_STAGE_WRITING)));
         break;
       }
     }
@@ -5034,6 +5040,22 @@ EndStreamSend:
 
   if (MarkedSending)
   {
+    if(EFI_ERROR(Status))
+    {
+      EFI_UDP4_CONFIG_DATA LinkCfg;
+      EFI_STATUS LinkStatus;
+      ZeroMem(&LinkCfg,sizeof(LinkCfg));
+      LinkStatus=Udp4!=NULL?
+          Udp4->GetModeData(Udp4,&LinkCfg,NULL,NULL,NULL):EFI_NOT_READY;
+      Print(L"STREAM_ABORT_FORENSICS status=%r seq=%lu logicalSent=%lu expected=%lu wire=%lu zeros=%lu nack=%lu miss=%lu linkQuery=%r ip=%u.%u.%u.%u mask=%u.%u.%u.%u\n",
+            Status,Seq,SentBytes,ExpandedImageBytes,Stats->McastBytesSent,
+            Stats->McastZeroBytesElided,Stats->NackRx,Stats->NackCacheMiss,
+            LinkStatus,LinkCfg.StationAddress.Addr[0],LinkCfg.StationAddress.Addr[1],
+            LinkCfg.StationAddress.Addr[2],LinkCfg.StationAddress.Addr[3],
+            LinkCfg.SubnetMask.Addr[0],LinkCfg.SubnetMask.Addr[1],
+            LinkCfg.SubnetMask.Addr[2],LinkCfg.SubnetMask.Addr[3]);
+      Print(L"STREAM_INCOMPLETE: no fleet success / no readback attestation\n");
+    }
     Stats->McastSending = FALSE;
     Stats->McastLastStatus = Status;
   }
@@ -14210,6 +14232,7 @@ ExitRun:
           }
         }
         Print(L"DISK_FLUSHED bytes=%lu (SHA verification independent)\n", BytesWritten);
+        Print(L"LOCAL_FLUSH_ONLY: server receipt is one-way UDP; no server acknowledgement was confirmed\n");
       }
       if (NcVerifyEnabled(gNcVerification))
       {
@@ -14229,7 +14252,7 @@ ExitRun:
       }
       if (!EFI_ERROR(Status))
       {
-        Print(L"\nCLONING COMPLETE. Total written: %lu MiB; VERIFY=%s\n",
+        Print(L"\nCLONING COMPLETE LOCALLY (not a boot validation; server ACK unconfirmed). Total written: %lu MiB; VERIFY=%s\n",
               BytesWritten / (1024ull * 1024ull),
               NcVerifyEnabled(gNcVerification) ?
                 L"RECEIVED_BYTES_READBACK" : L"FAST_NO_SHA");

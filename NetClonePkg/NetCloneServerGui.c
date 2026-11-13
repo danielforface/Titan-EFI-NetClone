@@ -682,16 +682,20 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
     }
   }
   NcText(G,22,H-162,1,"SYSTEM",NC_MUTED,10);
-  NcStatusDot(G,28,H-136,S->Sending?NC_CYAN:(S->Ready>=S->Required?NC_GREEN:NC_AMBER));
-  NcText(G,41,H-140,1,S->Sending?"STREAMING":
+  NcStatusDot(G,28,H-136,S->TransferFailed?NC_RED:
+              S->Sending?NC_CYAN:(S->Ready>=S->Required?NC_GREEN:NC_AMBER));
+  NcText(G,41,H-140,1,S->TransferFailed?"TX FAILED":
+           S->Sending?"STREAMING":
            (S->Ready>=S->Required?"READY":"AWAITING READY"),
            NC_TEXT,22);
   NcText(G,BX,22,2,"SERVER OPERATIONS",NC_TEXT,32);
   NcTextFit(G,BX,52,2,"UEFI NATIVE  /  ISOLATED LAN  /  PXE",
             NC_MUTED,BW-178);
   NcRoundRect(G,W-178,21,154,26,9,
-              S->Sending?NC_CYAN:(S->Preflight?NC_AMBER:NC_SURFACE2));
-  NcText(G,W-167,29,1,S->Sending?"STREAMING":S->Preflight?"HASHING":"STANDBY",S->Sending||S->Preflight?NC_BG:NC_TEXT,20);
+              S->TransferFailed?NC_RED:S->Sending?NC_CYAN:(S->Preflight?NC_AMBER:NC_SURFACE2));
+  NcText(G,W-167,29,1,S->TransferFailed?"TX FAILED":
+          S->Sending?"STREAMING":S->Preflight?"HASHING":"STANDBY",
+          S->TransferFailed||S->Sending||S->Preflight?NC_BG:NC_TEXT,20);
   NcMetric(G,BX,88,CardW,S->Sending?"NEXT WAVE":"RECEIVERS READY",
             S->Sending?S->WaitingCount:S->Ready,"NODES",NC_CYAN);
   NcMetric(G,BX+CardW+12,88,CardW,"PACING EST.",S->FlowKbps,"KBPS",NC_GREEN);
@@ -729,6 +733,7 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
       NcIpString(Ip,sizeof(Ip),P->Ipv4);
       Percent=NcGuiBoundPercent(P->Percent);
       Accent=P->Stage==NC_GUI_STAGE_FLUSHED?NC_GREEN:
+             P->Stage==NC_GUI_STAGE_UNCONFIRMED?NC_RED:
              P->Stage==NC_GUI_STAGE_STALE?NC_RED:
              P->Stage==NC_GUI_STAGE_WRITING?NC_CYAN:NC_AMBER;
       NcText(G,BX+15,Y,1,Ip,NC_TEXT,19);
@@ -738,7 +743,8 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
       NcNumber(Num,sizeof(Num),Percent);
       NcText(G,BarX+89,Y,1,Num,Accent,3);
       NcText(G,BX+15,Y+8,1,P->Stage==NC_GUI_STAGE_FLUSHED?"FLUSHED":
-            P->Stage==NC_GUI_STAGE_STALE?"STALE":
+            P->Stage==NC_GUI_STAGE_UNCONFIRMED?"UNCONFIRMED":
+             P->Stage==NC_GUI_STAGE_STALE?"STALE":
             P->Stage==NC_GUI_STAGE_WRITING?"WRITING":"WAITING",NC_MUTED,12);
     }
     TX=BX+TableW+12;

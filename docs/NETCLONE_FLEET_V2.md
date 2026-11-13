@@ -608,3 +608,25 @@ fails, only the unsplit source with confirmed UEFI file position may perform
 exactly two independent read-only rereads at that same offset. Both must match
 the valid footer; otherwise the session fails without emitting a final EOF.
 No multipart data can be skipped or repaired by an arbitrary seek.
+
+## 2026-11-13 physical BCD error + server No mapping incident
+
+After a lab restore of an approximately 488386MiB Windows image the server
+showed S finished status=No mapping, ~111998MiB wire, ~69360MiB zero-elided,
+576828 NACKs, 4907 repair cache misses and one receiver at 50% STALE.
+This does NOT attest full fleet completion. The receiver can print local
+completion after exact-byte count and local disk Flush, but it merely sends
+three UDP completion messages: it has no server-confirmed ACK protocol.
+Windows Boot Manager subsequently displayed \\BCD 0xc0000034. Before any
+BCD/GreenGuard repair or image repeat, inspect source vs. destination GPT,
+ESP, BCD and target-disk readback *non-destructively*; the photos alone do
+not establish whether the image was bad or the PXE transfer corrupted it.
+
+Forensics change: aborts now print STREAM_ABORT_FORENSICS with EFI status,
+sequence, logical source bytes, declared bytes, useful wire bytes, elided
+zeros, NACK/cache misses and live UDP4 IP/mask query. GUI renders TX FAILED
+rather than STANDBY, and an interrupted cohort station is UNCONFIRMED
+rather than merely STALE. The client prints LOCAL_FLUSH_ONLY and explains
+that local completion is not a server ACK or a Windows bootability check.
+No destructive writes or network state machine changes are made by these
+UI/diagnostic fixes. A session-specific completion ACK remains future work.

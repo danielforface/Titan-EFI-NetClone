@@ -15,6 +15,7 @@
 #define NC_GUI_STAGE_WRITING 1u
 #define NC_GUI_STAGE_STALE 2u
 #define NC_GUI_STAGE_FLUSHED 3u
+#define NC_GUI_STAGE_UNCONFIRMED 4u
 #define NC_GUI_IMAGE_MAX 16u
 #define NC_GUI_IMAGE_NAME 64u
 
@@ -65,6 +66,7 @@ typedef struct {
   NC_GUI_IMAGE Images[NC_GUI_IMAGE_MAX];
   BOOLEAN Preflight;
   BOOLEAN Sending;
+  BOOLEAN TransferFailed;
   BOOLEAN VerifySource;
   CHAR8 ImageName[72];
   CHAR8 EventText[86];
