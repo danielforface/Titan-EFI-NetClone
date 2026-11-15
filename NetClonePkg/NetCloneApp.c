@@ -14475,6 +14475,89 @@ STATIC EFI_STATUS NcBootAuditPresent(
       Items,10u,0ull,0ull,EFI_ERROR(A)||EFI_ERROR(DeepStatus));
   return A;
 }
+
+/* SHA-256 over all physical LBAs, by operator request only. */
+STATIC VOID EFIAPI NcFullDiskHashProgress(UINT64 Done,UINT64 Total,
+    UINT64 RangeStartLba,UINT64 RangeLength,
+    CONST UINT8 RangeHash[32],VOID *Ctx)
+{
+  NC_GUI_FLOW_ITEM Rows[2];
+  UINT32 Pct=Total >= 1024ull ?
+      (UINT32)(((Done/1024ull)*100ull)/(Total/1024ull)) :
+      (Total ? (UINT32)((Done*100ull)/Total) : 0u);
+  (VOID)Ctx;
+  if(RangeHash!=NULL)
+  {
+    CHAR8 RangeHex[65];
+    NcFPrintHex(RangeHash,RangeHex);
+    Print(L"BOOT_FORENSIC_FULL_RANGE startLba=%lu bytes=%lu sha256=%a\n",
+      RangeStartLba,RangeLength,RangeHex);
+  }
+  Print(L"BOOT_FORENSIC_FULL_PROGRESS bytes=%lu total=%lu percent=%u\n",
+    Done,Total,Pct);
+  ZeroMem(Rows,sizeof(Rows));
+  AsciiSPrint(Rows[0].Title,sizeof(Rows[0].Title),"PHYSICAL DISK SHA256 / %u PERCENT",Pct);
+  AsciiSPrint(Rows[0].Description,sizeof(Rows[0].Description),
+      "%lu of %lu MiB read (no writes)",Done/1048576ull,Total/1048576ull);
+  AsciiSPrint(Rows[1].Title,sizeof(Rows[1].Title),"RANGE SHA256 PER 4 GiB");
+  AsciiSPrint(Rows[1].Description,sizeof(Rows[1].Description),
+      "No final digest until all sectors read; ESC cancels");
+  NcGuiPresentOperator(NcGuiScopeClientResult,"FULL DISK HASH / READ ONLY",
+      "UNINTERRUPTED PHYSICAL SCAN / NO BOOT REPAIR",
+      "COMPARE SOURCE AND TARGET CAPACITY + FULL SHA256",
+      Rows,2u,Done,Total,FALSE);
+}
+STATIC EFI_STATUS NcFullDiskHashPrompt(EFI_BLOCK_IO_PROTOCOL *Disk)
+{
+  NC_GUI_FLOW_ITEM Rows[2];
+  EFI_INPUT_KEY Key;
+  EFI_STATUS St;
+  UINT8 Digest[32];
+  CHAR8 Hex[65];
+  if(Disk==NULL || Disk->Media==NULL) return EFI_INVALID_PARAMETER;
+  ZeroMem(Rows,sizeof(Rows));
+  Print(L"BOOT_FORENSIC_FULL_DISK_PROMPT: [H] HASH ALL SECTORS [S] SKIP (read only)\n");
+  AsciiSPrint(Rows[0].Title,sizeof(Rows[0].Title),"S / SKIP FULL PHYSICAL HASH");
+  AsciiSPrint(Rows[0].Description,sizeof(Rows[0].Description),"Keep sample/EFI diagnostics only");
+  AsciiSPrint(Rows[1].Title,sizeof(Rows[1].Title),"H / HASH EVERY PHYSICAL SECTOR");
+  AsciiSPrint(Rows[1].Description,sizeof(Rows[1].Description),"Full SHA256 + per-4GiB localization, can be slow");
+  NcGuiPresentOperator(NcGuiScopeVerification,"COMPLETE PHYSICAL HASH?",
+       "LONG READ OF EVERY LBA / ESC TO CANCEL",
+       "READ ONLY; NO GPT, BCD, NVRAM OR VENDOR MODIFICATION",
+       Rows,2u,0ull,0ull,FALSE);
+  Key=NetCloneReadKey();
+  if(Key.UnicodeChar==L's' || Key.UnicodeChar==L'S')
+  { Print(L"BOOT_FORENSIC_FULL_DISK_SKIPPED_BY_OPERATOR\n"); return EFI_SUCCESS; }
+  if(Key.UnicodeChar!=L'h' && Key.UnicodeChar!=L'H') return EFI_ABORTED;
+  Print(L"BOOT_FORENSIC_FULL_DISK_START logicalBytes=%lu mediaId=%u\n",
+       (Disk->Media->LastBlock+1ull)*Disk->Media->BlockSize,
+       Disk->Media->MediaId);
+  St=NcBootForensicsFullDiskHashReadOnly(Disk,Digest,NcFullDiskHashProgress,NULL);
+  if(EFI_ERROR(St))
+  {
+    Print(L"BOOT_FORENSIC_FULL_DISK_FAILED=%r; NO FINAL DIGEST\n",St);
+    NcGuiPresentOperator(NcGuiScopeClientResult,"PHYSICAL HASH FAILED",
+       "INCOMPLETE READ; FULL HASH INVALID",
+       "DO NOT USE PARTIAL DIGEST AS SOURCE/TARGET PROOF",
+       NULL,0u,0ull,0ull,TRUE);
+    return St;
+  }
+  NcFPrintHex(Digest,Hex);
+  Print(L"BOOT_FORENSIC_FULL_DISK_SHA256=%a bytes=%lu success=1\n",
+       Hex,(Disk->Media->LastBlock+1ull)*Disk->Media->BlockSize);
+  ZeroMem(Rows,sizeof(Rows));
+  AsciiSPrint(Rows[0].Title,sizeof(Rows[0].Title),"COMPLETE PHYSICAL SHA256");
+  AsciiSPrint(Rows[0].Description,sizeof(Rows[0].Description),"%a",Hex);
+  AsciiSPrint(Rows[1].Title,sizeof(Rows[1].Title),"COMPARE SEPARATELY WITH SOURCE");
+  AsciiSPrint(Rows[1].Description,sizeof(Rows[1].Description),
+       "Require equal physical sizes and hashes");
+  NcGuiPresentOperator(NcGuiScopeClientResult,"FULL SHA256 COMPLETE",
+       "100 PERCENT DISK SECTORS READ / NO WRITES",
+       "DOES NOT CERTIFY WINDOWS OR GREEN GUARD BOOT",
+       Rows,2u,0ull,0ull,FALSE);
+  return EFI_SUCCESS;
+}
+
 STATIC EFI_STATUS NcBootAuditOptIn(VOID)
 {
   EFI_INPUT_KEY K;
@@ -14626,7 +14709,9 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     {
       Print(L"BOOT_AUDIT_STANDALONE: no disk or NVRAM writes\n");
       NetClonePrintDiskInfo(DiskHandle,BlockIo);
-      Status=NcBootAuditPresent(DiskHandle,BlockIo,L"STANDALONE");
+      EFI_STATUS AuditStatus=NcBootAuditPresent(DiskHandle,BlockIo,L"STANDALONE");
+      EFI_STATUS FullStatus=NcFullDiskHashPrompt(BlockIo);
+      Status=EFI_ERROR(AuditStatus)?AuditStatus:FullStatus;
     }
   }
   else if (Key.UnicodeChar == L'1')
@@ -14810,6 +14895,8 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     {
       EFI_STATUS Audit=NcBootAuditPresent(DiskHandle,BlockIo,L"LOCAL_POST_RESTORE");
       Print(L"BOOT_AUDIT_POST_RESTORE=%r (does not change restore result)\n",Audit);
+      EFI_STATUS FullStatus=NcFullDiskHashPrompt(BlockIo);
+      Print(L"BOOT_FORENSIC_POST_RESTORE_FULL=%r (restore status unchanged)\n",FullStatus);
     }
     FreePool(ImgPath);
     (VOID) Root->Close(Root);
@@ -14851,6 +14938,8 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     {
       EFI_STATUS Audit=NcBootAuditPresent(DiskHandle,BlockIo,L"NETWORK_POST_RESTORE");
       Print(L"BOOT_AUDIT_POST_RESTORE=%r (clone status=%r)\n",Audit,Status);
+      EFI_STATUS FullStatus=NcFullDiskHashPrompt(BlockIo);
+      Print(L"BOOT_FORENSIC_POST_RESTORE_FULL=%r (clone status remains %r)\n",FullStatus,Status);
     }
     if (EFI_ERROR(Status))
     {

@@ -380,11 +380,14 @@ EFI_STATUS NcBootForensicsReadOnly(
     NC_BOOT_FORENSIC_REPORT *Out)
 {
  UINT64 Blocks;
- UINTN A;
+ UINTN A,I;
  EFI_STATUS St;
  if(DiskHandle==NULL || Disk==NULL || Disk->Media==NULL || Out==NULL)
    return EFI_INVALID_PARAMETER;
  ZeroMem(Out,sizeof(*Out));
+ /* An unchecked file is UNKNOWN/NOT_FOUND, never report Success. */
+ for(I=0u;I<NC_FORENSIC_FILE_SLOTS;I++)
+   Out->Files[I].Status=EFI_NOT_FOUND;
  Out->BlockBytes=Disk->Media->BlockSize;
  Out->LastBlock=Disk->Media->LastBlock;
  A=NcFAlign(Disk);
@@ -412,4 +415,103 @@ EFI_STATUS NcBootForensicsReadOnly(
  NcFBootVariables(Out);
  Out->Status=EFI_SUCCESS;
  return EFI_SUCCESS;
+}
+
+
+#define NC_FORENSIC_RANGE_BYTES (4ull * 1024ull * 1024ull * 1024ull)
+#define NC_FORENSIC_FULL_SCAN_BUFFER (1024u * 1024u)
+/* The operator explicitly requested a complete read of physical bytes.
+ * This does not interpret GreenGuard's snapshot chains or prove Windows can
+ * boot; it proves a bitwise comparison of source/target at observation time
+ * only when the capacity AND complete SHA match independently.
+ */
+EFI_STATUS NcBootForensicsFullDiskHashReadOnly(
+    EFI_BLOCK_IO_PROTOCOL *Disk,
+    UINT8 Digest[32],
+    NC_FORENSIC_HASH_PROGRESS Progress,
+    VOID *Context)
+{
+  EFI_STATUS St=EFI_INVALID_PARAMETER;
+  NC_SHA256_CONTEXT All,Range;
+  UINT64 TotalBlocks,TotalBytes,Lba,Remaining,RangeBytes,RangeStartLba;
+  UINTN Bs,A;
+  UINT32 OriginalMediaId;
+  UINT8 *Buffer;
+  if(Disk==NULL || Disk->Media==NULL || Digest==NULL)
+    return EFI_INVALID_PARAMETER;
+  if(!Disk->Media->MediaPresent || Disk->Media->LogicalPartition ||
+     Disk->Media->LastBlock==~(UINT64)0)
+    return EFI_UNSUPPORTED;
+  Bs=Disk->Media->BlockSize;
+  A=NcFAlign(Disk);
+  if(A==0u || Bs<512u || Bs>65536u ||
+     (Bs&(Bs-1u))!=0u || NC_FORENSIC_FULL_SCAN_BUFFER%Bs!=0u)
+    return EFI_UNSUPPORTED;
+  TotalBlocks=Disk->Media->LastBlock+1ull;
+  if(TotalBlocks==0ull || TotalBlocks>NC_SHA256_MAX_INPUT_BYTES/Bs)
+    return EFI_BAD_BUFFER_SIZE;
+  TotalBytes=TotalBlocks*Bs;
+  OriginalMediaId=Disk->Media->MediaId;
+  Buffer=NcFAlloc(NC_FORENSIC_FULL_SCAN_BUFFER,A);
+  if(Buffer==NULL) return EFI_OUT_OF_RESOURCES;
+  NcSha256Init(&All);
+  NcSha256Init(&Range);
+  RangeBytes=0ull;
+  RangeStartLba=0ull;
+  Lba=0ull;
+  Remaining=TotalBlocks;
+  if(Progress!=NULL) Progress(0ull,TotalBytes,0ull,0ull,NULL,Context);
+  St=EFI_SUCCESS;
+  while(Remaining!=0ull)
+  {
+    UINT64 Chunk=Remaining;
+    UINTN NumBytes;
+    UINT64 RangeAvailable=(NC_FORENSIC_RANGE_BYTES-RangeBytes)/Bs;
+    if(Chunk>NC_FORENSIC_FULL_SCAN_BUFFER/Bs)
+      Chunk=NC_FORENSIC_FULL_SCAN_BUFFER/Bs;
+    if(Chunk>RangeAvailable) Chunk=RangeAvailable;
+    if(Chunk==0ull) { St=EFI_COMPROMISED_DATA; break; }
+    NumBytes=(UINTN)(Chunk*Bs);
+    if(!Disk->Media->MediaPresent ||
+       Disk->Media->MediaId!=OriginalMediaId ||
+       Disk->Media->LastBlock+1ull!=TotalBlocks)
+    { St=EFI_MEDIA_CHANGED; break; }
+    St=Disk->ReadBlocks(Disk,OriginalMediaId,Lba,NumBytes,Buffer);
+    if(EFI_ERROR(St)) break;
+    NcSha256Update(&All,Buffer,NumBytes);
+    NcSha256Update(&Range,Buffer,NumBytes);
+    Lba+=Chunk;
+    Remaining-=Chunk;
+    RangeBytes+=NumBytes;
+    if(RangeBytes==NC_FORENSIC_RANGE_BYTES || Remaining==0ull)
+    {
+      UINT8 PartDigest[32];
+      NcSha256Final(&Range,PartDigest);
+      if(Progress!=NULL)
+        Progress(Lba*Bs,TotalBytes,RangeStartLba,RangeBytes,
+                 PartDigest,Context);
+      NcSha256Init(&Range);
+      RangeStartLba=Lba;
+      RangeBytes=0ull;
+    }
+    /* ESC cancels only this diagnostic, not any cloning operation. */
+    if((Lba*Bs)%(64ull*1024ull*1024ull)==0ull &&
+       gST!=NULL && gST->ConIn!=NULL)
+    {
+      EFI_INPUT_KEY K;
+      if(!EFI_ERROR(gST->ConIn->ReadKeyStroke(gST->ConIn,&K)) &&
+         K.ScanCode==SCAN_ESC)
+      { St=EFI_ABORTED; break; }
+    }
+  }
+  if(!EFI_ERROR(St))
+  {
+    if(!Disk->Media->MediaPresent || Disk->Media->MediaId!=OriginalMediaId ||
+       Disk->Media->LastBlock+1ull!=TotalBlocks)
+      St=EFI_MEDIA_CHANGED;
+    else
+      NcSha256Final(&All,Digest);
+  }
+  NcFFree(Buffer,NC_FORENSIC_FULL_SCAN_BUFFER);
+  return St;
 }

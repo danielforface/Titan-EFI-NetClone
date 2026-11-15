@@ -72,4 +72,20 @@ EFI_STATUS NcBootForensicsReadOnly(
     EFI_HANDLE PhysicalDiskHandle,
     EFI_BLOCK_IO_PROTOCOL *PhysicalDisk,
     NC_BOOT_FORENSIC_REPORT *Out);
+
+typedef VOID (EFIAPI *NC_FORENSIC_HASH_PROGRESS)(
+    UINT64 ScannedBytes, UINT64 TotalBytes, UINT64 RangeStartLba,
+    UINT64 RangeBytes, CONST UINT8 RangeSha256[32], VOID *Context);
+
+/* Deliberate, potentially long physical scan. SHA covers EVERY logical
+ * sector on selected physical disk, in LBA order; never only allocated
+ * files, sparse data, or the first/last windows.
+ * Reported range digests allow narrowing a mismatch to a 4GiB interval.
+ * Return EFI_ABORTED on ESC; never publish a digest for incomplete input.
+ */
+EFI_STATUS NcBootForensicsFullDiskHashReadOnly(
+    EFI_BLOCK_IO_PROTOCOL *Disk,
+    UINT8 Digest[32],
+    NC_FORENSIC_HASH_PROGRESS Progress,
+    VOID *Context);
 #endif

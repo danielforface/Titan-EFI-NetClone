@@ -141,6 +141,10 @@ jobs:
           cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_raw.txt
           cp virtual_lab/logs/client_log.txt virtual_lab/logs/client_raw.txt
           cp virtual_lab/logs/client2_log.txt virtual_lab/logs/client2_raw.txt
+          # Regenerate disposable QEMU FAT staging and OVMF VARS between
+          # scenarios. QEMU #204: an old VVFAT boot attempt returned Load Error
+          # then fell through to PXE before TITAN's main() even ran.
+          python setup_env.py --source-mb 24 --dest-mb 24
           python test_runner.py --no-build --clients 2 --timeout 180 --sparse-image --async-client1
           cp virtual_lab/report.json virtual_lab/report_sparse.json
           python setup_env.py --source-mb 24 --dest-mb 24

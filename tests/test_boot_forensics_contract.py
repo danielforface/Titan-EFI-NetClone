@@ -12,6 +12,9 @@ class BootForensics(unittest.TestCase):
         self.assertIn("EFI_FILE_MODE_READ",CODE)
         self.assertIn("gRT->GetVariable(",CODE)
         self.assertIn("NcSha256Final(",CODE)
+        self.assertIn("NcBootForensicsFullDiskHashReadOnly(",CODE)
+        self.assertIn("NC_FORENSIC_RANGE_BYTES",CODE)
+        self.assertNotIn("->WriteBlocks(",CODE)
     def test_never_confuse_sample_hash_with_full_disk_proof(self):
         self.assertIn("BOOT_AUDIT_IS_NOT_CLONE_VERIFICATION",APP)
         self.assertIn("BOOT_FORENSIC_V2_AUDIT_STATUS=",APP)
@@ -24,6 +27,8 @@ class BootForensics(unittest.TestCase):
     def test_post_restore_and_standalone_unchanged(self):
         self.assertIn("BOOT_AUDIT_STANDALONE",APP)
         self.assertIn("BOOT_AUDIT_POST_RESTORE",APP)
+        self.assertIn("BOOT_FORENSIC_FULL_DISK_PROMPT",APP)
+        self.assertIn("BOOT_FORENSIC_FULL_DISK_SHA256=",APP)
         self.assertIn("BOOT_REPAIR_DISABLED",APP)
         self.assertIn("POST_RESTORE_AUDIT=",APP)
 if __name__ == "__main__":

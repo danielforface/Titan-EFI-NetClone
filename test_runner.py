@@ -852,6 +852,21 @@ def main() -> int:
             mem_mb=args.mem_mb,
         )
 
+    # Verify guest boot media is exact for this scenario BEFORE powering on.
+    # A prior case may have left mutable QEMU VVFAT staging inconsistent.
+    staged_expected = _sha256(Path("NetCloneApp.efi"))
+    for boot_dir in [VMFS_SERVER, VMFS_CLIENT] + ([VMFS_CLIENT2] if args.clients == 2 else []):
+        staged = boot_dir / "NetCloneApp.efi"
+        if not staged.is_file() or _sha256(staged) != staged_expected:
+            raise RuntimeError(f"Guest UEFI staging mismatch: {staged}")
+        # If BOOTX64.EFI is the native app (no Shell), require exact equality.
+        fallback = boot_dir / "EFI" / "BOOT" / "BOOTX64.EFI"
+        if not fallback.is_file():
+            raise RuntimeError(f"Missing firmware bootstrap: {fallback}")
+        if fallback.stat().st_size == Path("NetCloneApp.efi").stat().st_size and _sha256(fallback) != staged_expected:
+            raise RuntimeError(f"Unexpected EFI bootstrap binary: {fallback}")
+    print("[qemu] scenario boot staging SHA256 verified", flush=True)
+
     print("[qemu] server:")
     print(" ", " ".join(map(str, server_cmd)))
     print("[qemu] client1:")
@@ -1194,9 +1209,18 @@ def main() -> int:
             # expanded byte count, FlushBlocks, and publish receiver progress.
             # Even when earlier disk writes happen, require final FlushBlocks
             # and receiver-confirmed exact bytes before accepting success.
+            full_hash_key_sent = False
             while time.time() - start_ts < args.timeout:
+                if (client2_sock is not None and not full_hash_key_sent
+                        and _tail_has(client2_stats, "BOOT_FORENSIC_FULL_DISK_PROMPT:")):
+                    _send_keys(client2_sock, "h")  # Read-only full 24 MiB hashing
+                    full_hash_key_sent = True
                 c1_done = _tail_has(client1_stats, "CLONING COMPLETE.") and _tail_has(client1_stats, "NETWORK_READBACK_MATCH_RECEIVED_BYTES")
-                c2_done = True if args.clients == 1 else (_tail_has(client2_stats, "CLONING COMPLETE.") and _tail_has(client2_stats,"BOOT_AUDIT_POST_RESTORE="))
+                c2_done = True if args.clients == 1 else (
+                    _tail_has(client2_stats, "CLONING COMPLETE.")
+                    and _tail_has(client2_stats, "BOOT_AUDIT_POST_RESTORE=")
+                    and _tail_has(client2_stats, "BOOT_FORENSIC_FULL_DISK_SHA256=")
+                )
                 if c1_done and c2_done:
                     server_log_text = server_log.read_text(encoding="utf-8", errors="ignore")
                     enrolled = list(dict.fromkeys(re.findall(
@@ -1266,6 +1290,12 @@ def main() -> int:
     dst2_hash = _sha256(dest2_img) if args.clients == 2 else ""
 
     integrity_ok = (src_hash == dst1_hash) and (True if args.clients == 1 else src_hash == dst2_hash)
+    forensic_full_digest = ""
+    if args.clients == 2:
+        forensic_logs = client2_log.read_text(encoding="utf-8", errors="ignore")
+        matches = re.findall(r"BOOT_FORENSIC_FULL_DISK_SHA256=([0-9a-f]{64})", forensic_logs)
+        forensic_full_digest = matches[-1] if matches else ""
+    forensic_full_ok = (args.clients == 1 or forensic_full_digest == src_hash)
 
     # The native UEFI client must not accept an unqualified EOF.
     # This test uses a raw image; its expanded byte count is its file length.
@@ -1354,7 +1384,7 @@ def main() -> int:
         ) for ip in fleet_ui["clients"])
     )
     success = (
-        (run_error is None) and integrity_ok and logs_ok
+        (run_error is None) and integrity_ok and forensic_full_ok and logs_ok
         and stream_length_announced and firmware_source_digest_ok and zero_marker_ok
         and midstream_disk_writes_ok and async_ok
         and fleet_ui["has_progress"]
@@ -1404,6 +1434,8 @@ def main() -> int:
             "client1_dest_sha256": dst1_hash,
             "client2_dest_sha256": dst2_hash,
             "match_all": integrity_ok,
+            "client2_full_disk_audit_sha256": forensic_full_digest,
+            "read_only_full_disk_sha_matches_source": forensic_full_ok,
         },
         "counters": {
             "server": {k: v for k, v in server_stats.items() if k != "tail"},
