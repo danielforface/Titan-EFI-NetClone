@@ -1335,6 +1335,17 @@ def main() -> int:
         matches = re.findall(r"BOOT_FORENSIC_FULL_DISK_SHA256=([0-9a-f]{64})", forensic_logs)
         forensic_full_digest = matches[-1] if matches else ""
     forensic_full_ok = (args.clients == 1 or forensic_full_digest == src_hash)
+    # The 24MiB QEMU fixture is synthetic RAW, not a GPT disk.  Its
+    # post-restore GPT failure is expected; the deep ESP walker must fail
+    # closed instead of dereferencing stale firmware partition handles.
+    with source_img.open("rb") as image_fp:
+        image_fp.seek(512)
+        raw_fixture_without_gpt = image_fp.read(8) != b"EFI PART"
+    forensic_preflight_safe = (
+        args.clients == 1
+        or not raw_fixture_without_gpt
+        or "BOOT_FORENSIC_DEEP_SKIPPED_INVALID_GPT" in forensic_logs
+    )
 
     # The native UEFI client must not accept an unqualified EOF.
     # This test uses a raw image; its expanded byte count is its file length.
@@ -1412,7 +1423,8 @@ def main() -> int:
         and all(station["flushed"] for station in fleet_ui["clients"].values())
     )
     success = (
-        (run_error is None) and integrity_ok and forensic_full_ok and logs_ok
+        (run_error is None) and integrity_ok and forensic_full_ok
+        and forensic_preflight_safe and logs_ok
         and stream_length_announced and firmware_source_digest_ok and zero_marker_ok
         and midstream_disk_writes_ok and async_ok
         and fleet_ui["has_progress"]
@@ -1464,6 +1476,7 @@ def main() -> int:
             "match_all": integrity_ok,
             "client2_full_disk_audit_sha256": forensic_full_digest,
             "read_only_full_disk_sha_matches_source": forensic_full_ok,
+            "read_only_non_gpt_preflight_failed_closed": forensic_preflight_safe,
         },
         "counters": {
             "server": {k: v for k, v in server_stats.items() if k != "tail"},

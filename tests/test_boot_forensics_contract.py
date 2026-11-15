@@ -19,6 +19,11 @@ class BootForensics(unittest.TestCase):
         self.assertIn("BOOT_AUDIT_IS_NOT_CLONE_VERIFICATION",APP)
         self.assertIn("BOOT_FORENSIC_V2_AUDIT_STATUS=",APP)
         self.assertIn("NcBootForensicsReadOnly(Handle,Disk,&F)",APP)
+        # A non-GPT physical image must never send stale firmware handles
+        # to the ESP forensic walker. Preserve a diagnostic, not a crash.
+        self.assertIn("BOOT_FORENSIC_DEEP_SKIPPED_INVALID_GPT",APP)
+        self.assertIn("if(!EFI_ERROR(A))",APP)
+        self.assertIn("Items,EFI_ERROR(A)?4u:10u",APP)
         self.assertIn("BOOT_FORENSIC_FILE_%a_SHA256=",APP)
         self.assertIn("BOOT_FORENSIC_RAW_FIRST_1M_SHA256=",APP)
         self.assertIn("BOOT_FORENSIC_RAW_LAST_1M_SHA256=",APP)

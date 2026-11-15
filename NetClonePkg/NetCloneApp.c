@@ -14686,8 +14686,23 @@ STATIC EFI_STATUS NcBootAuditPresent(
   Print(L"BOOT_REPAIR_DISABLED: cannot rewrite GPT, BCD, vendor EFI or NVRAM on inference.\n");
   Print(L"BOOT_AUDIT_IS_NOT_CLONE_VERIFICATION: physical readback required.\n");
   ZeroMem(&F,sizeof(F));
-  DeepStatus=NcBootForensicsReadOnly(Handle,Disk,&F);
-  Print(L"BOOT_FORENSIC_V2_AUDIT_STATUS=%r; fingerprints are NOT full-disk proof\n",DeepStatus);
+  /* The structural GPT preflight is a prerequisite for walking firmware
+   * partition/ESP handles.  After restoring a synthetic RAW image the
+   * existing UEFI partition mapping can be stale or invalid.  Deep
+   * inspection of that mapping caused an OVMF #GP in CI #216.  Do not
+   * dereference the stale mapping; preserve the original GPT failure.
+   * The independent full physical disk SHA256 remains available. */
+  if(!EFI_ERROR(A))
+  {
+    DeepStatus=NcBootForensicsReadOnly(Handle,Disk,&F);
+    Print(L"BOOT_FORENSIC_V2_AUDIT_STATUS=%r; fingerprints are NOT full-disk proof\n",DeepStatus);
+  }
+  else
+  {
+    DeepStatus=EFI_UNSUPPORTED;
+    Print(L"BOOT_FORENSIC_DEEP_SKIPPED_INVALID_GPT preflight=%r; "
+          L"no stale ESP/partition handle inspection; full readback still available\n",A);
+  }
   if(R.EspPresent && !R.EspMounted)
     Print(L"ESP_NOT_MOUNTED: firmware partition re-enumeration may be required after restore.\n");
   ZeroMem(Items,sizeof(Items));
@@ -14706,14 +14721,15 @@ STATIC EFI_STATUS NcBootAuditPresent(
       "bootmgfw %a | BCD %a | fallback EFI %a",
       R.WindowsBootManagerFound?"YES":"NO",R.WindowsBcdFound?"YES":"NO",
       R.FallbackEfiFound?"YES":"NO");
-  NcFShowEvidence(&F,&Items[4]);
+  if(!EFI_ERROR(A)) NcFShowEvidence(&F,&Items[4]);
   AsciiSPrint(Items[3].Title,sizeof(Items[3].Title),"NO AUTOMATIC BOOT REPAIR");
   AsciiSPrint(Items[3].Description,sizeof(Items[3].Description),
       "Read-only: no changes to disks or firmware variables");
   NcGuiPresentOperator(NcGuiScopeClientResult,"BOOT INTEGRITY AUDIT",
       "READ-ONLY / NOT CLONE OR WINDOWS BOOT PROOF",
       "NO GPT, BCD OR VENDOR LOADER MODIFICATION",
-      Items,10u,0ull,0ull,EFI_ERROR(A)||EFI_ERROR(DeepStatus));
+      Items,EFI_ERROR(A)?4u:10u,0ull,0ull,
+      EFI_ERROR(A)||EFI_ERROR(DeepStatus));
   return A;
 }
 
