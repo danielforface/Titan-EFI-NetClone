@@ -24,6 +24,7 @@
 #include "NetCloneServerGui.h"
 #include "NetCloneBootAudit.h"
 #include "NetCloneBootForensics.h"
+#include "NetCloneProvision.h"
 #include "NetCloneSparseEofGuard.h"
 #include <Protocol/Ip4Config2.h>
 #include <Protocol/Dhcp4.h>
@@ -212,7 +213,7 @@ STATIC BOOLEAN gNcAsyncRequested = FALSE;
 #include "NetCloneRestoreGuard.h"
 #include "NetCloneVerificationPolicy.h"
 #include "NetClonePxeBootFilter.h"
-#include "NetCloneProvision.h"
+
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -13743,8 +13744,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         EFI_STATUS NameStatus=NetCloneClientSendName(Udp4);
         if(EFI_ERROR(NameStatus))
         {
-          Print(L"PROVISION_NAME_TX_FAILED=%r
-",NameStatus);
+          Print(L"PROVISION_NAME_TX_FAILED=%r\n",NameStatus);
           ReadySendLastStatus=NameStatus;
         }
       }
@@ -15279,8 +15279,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       EFI_STATUS JobStatus=NcProvisionStageJob();
       if(EFI_ERROR(JobStatus))
       {
-        Print(L"CLONE_DISK_FLUSHED_BUT_IDENTITY_NOT_STAGED
-");
+        Print(L"CLONE_DISK_FLUSHED_BUT_IDENTITY_NOT_STAGED\n");
         Status=JobStatus; /* do NOT report ready-to-use clone */
       }
     }
