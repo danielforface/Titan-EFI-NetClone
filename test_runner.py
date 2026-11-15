@@ -1112,28 +1112,49 @@ def main() -> int:
             if args.gui_probe:
                 # Opening a REAL EFI framebuffer dashboard must not kill DHCP,
                 # TFTP, READY or the native CLI used for destructive approval.
+                # Synchronize with actual UEFI graphic-mode transition instead
+                # of guessing a 900ms paint time. CI #206 took a screenshot
+                # before the server processed G; its image was a real CLI page.
+                previous_switches = server_stats.get("tail", b"").count(
+                    b"UI_MODE=GRAPHIC_FIRST_G")
                 _send_keys(server_sock, "g")
-                # GUI logger intentionally never writes to the text display.
-                # Screenshot pixels, not hidden Print(), certify rendering.
-                time.sleep(0.9)
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline:
+                    current_switches = server_stats.get("tail", b"").count(
+                        b"UI_MODE=GRAPHIC_FIRST_G")
+                    if current_switches > previous_switches:
+                        break
+                    time.sleep(0.08)
+                else:
+                    raise RuntimeError(
+                        "UEFI server never acknowledged G -> graphic mode; "
+                        "test refuses to interpret a CLI screenshot as GOP")
+                # Keep a strict pixel-level GOP gate, but permit a bounded
+                # framebuffer redraw after UEFI acknowledges the mode switch.
                 screenshot = LOGS_DIR / "server_gui.ppm"
-                if screenshot.exists():
-                    screenshot.unlink()
-                with socket.create_connection(("127.0.0.1", args.gui_monitor_port), timeout=5) as mon:
-                    mon.settimeout(5)
-                    mon.sendall(f"screendump {screenshot.resolve()}\n".encode("utf-8"))
-                    time.sleep(0.9)
-                    try:
-                        reply=mon.recv(8192).decode("utf-8",errors="replace")
-                        if "Error" in reply or "error" in reply:
-                            raise RuntimeError(f"HMP screendump error: {reply[-250:]}")
-                    except socket.timeout:
-                        pass
-                if not screenshot.is_file() or screenshot.stat().st_size < 100_000:
-                    raise RuntimeError("GOP GUI screenshot absent/too small: no proof that actual pixels rendered")
-                image = screenshot.read_bytes()
-                if not image.startswith(b"P6") or b"\x57\xe0\xd9" not in image:
-                    raise RuntimeError("GOP screenshot lacks TITAN cyan pixels or valid PPM header")
+                image = b""
+                for attempt in range(8):
+                    if screenshot.exists():
+                        screenshot.unlink()
+                    with socket.create_connection(("127.0.0.1", args.gui_monitor_port), timeout=5) as mon:
+                        mon.settimeout(5)
+                        mon.sendall(f"screendump {screenshot.resolve()}\n".encode("utf-8"))
+                        time.sleep(0.30)
+                        try:
+                            reply=mon.recv(8192).decode("utf-8",errors="replace")
+                            if "Error" in reply or "error" in reply:
+                                raise RuntimeError(f"HMP screendump error: {reply[-250:]}")
+                        except socket.timeout:
+                            pass
+                    if screenshot.exists() and screenshot.stat().st_size >= 100_000:
+                        image = screenshot.read_bytes()
+                        if image.startswith(b"P6") and b"\x57\xe0\xd9" in image:
+                            break
+                    time.sleep(0.35)
+                else:
+                    raise RuntimeError(
+                        "GOP mode acknowledged but TITAN cyan pixels never rendered "
+                        "in 8 real QEMU framebuffer snapshots")
                 print(f"[qemu] GOP UI PASS: firmware display screenshot {screenshot.stat().st_size} bytes",flush=True)
                 # Inspect an actual non-default tab: the image library is
                 # generated from EFI_FILE_INFO of the selected source volume.
