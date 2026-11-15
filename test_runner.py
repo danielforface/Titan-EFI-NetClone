@@ -597,6 +597,28 @@ def _send_keys(sock: socket.socket, text: str) -> None:
     sock.sendall(text.encode("utf-8", errors="ignore"))
 
 
+def _fleet_station_progress(server_text: str, ip: str) -> dict:
+    """Accept only named firmware rows matching a registered NCNM identity."""
+    names = set(re.findall(
+        r"(?m)^PROVISION_NAME_REGISTERED ip=" + re.escape(ip)
+        + r" name=([A-Z0-9-]{1,15})\\b", server_text))
+    rows = re.findall(
+        r"(?m)^" + re.escape(ip)
+        + r"\\s+([A-Z0-9-]{1,15})\\s+\\[[#.]+\\]\\s+(\\d{1,3})%\\s+([A-Z*]+)",
+        server_text)
+    valid = [(name, int(percent), state) for name, percent, state in rows
+             if int(percent) <= 100 and name in names]
+    values = [percent for _, percent, _ in valid]
+    return {
+        "samples": len(values),
+        "max_percent": max(values) if values else 0,
+        "monotonic": values == sorted(values),
+        "flushed": any(percent == 100 and state == "FLUSHED*"
+                       for _, percent, state in valid),
+        "registered_name": sorted(names),
+    }
+
+
 def _scan_patterns(path: Path) -> dict:
     res: dict[str, list[str]] = {"errors": [], "success": []}
     if not path.is_file():
@@ -1248,10 +1270,7 @@ def main() -> int:
                     )))
                     flushed = [
                         ip for ip in enrolled[: args.clients]
-                        if re.search(
-                            re.escape(ip) + r"\s+LAB-[0-9]{2}\s+\[[#.]+\]\s+100% FLUSHED\*",
-                            server_log_text,
-                        )
+                        if _fleet_station_progress(server_log_text, ip)["flushed"]
                     ]
                     if len(flushed) == args.clients:
                         break
@@ -1380,28 +1399,17 @@ def main() -> int:
     )))
     fleet_ui: dict[str, object] = {"clients": {}, "has_progress": False}
     for ip in ready_ips[: args.clients]:
-        matches = re.findall(
-            re.escape(ip) + r"\s+\[[#.]+\]\s+(\d{1,3})%",
-            server_text,
-        )
-        values = [int(v) for v in matches if int(v) <= 100]
-        fleet_ui["clients"][ip] = {
-            "samples": len(values),
-            "max_percent": max(values) if values else 0,
-            "monotonic": values == sorted(values),
-        }
+        fleet_ui["clients"][ip] = _fleet_station_progress(server_text, ip)
     fleet_ui["has_progress"] = (
         "FLEET WRITE PROGRESS:" in server_text
         and len(fleet_ui["clients"]) == args.clients
-        and all(c["samples"] > 0 and c["max_percent"] > 0 and c["monotonic"]
-                for c in fleet_ui["clients"].values())
+        and all(station["samples"] > 0 and station["max_percent"] > 0
+                and station["monotonic"] and len(station["registered_name"]) == 1
+                for station in fleet_ui["clients"].values())
     )
     fleet_ui["has_flushed_receipts"] = (
         len(fleet_ui["clients"]) == args.clients
-        and all(re.search(
-            re.escape(ip) + r"\s+\[[#.]+\]\s+100% FLUSHED\*",
-            server_text,
-        ) for ip in fleet_ui["clients"])
+        and all(station["flushed"] for station in fleet_ui["clients"].values())
     )
     success = (
         (run_error is None) and integrity_ok and forensic_full_ok and logs_ok
