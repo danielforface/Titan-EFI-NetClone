@@ -89,7 +89,6 @@ static inline BOOLEAN NcProvParseFrame(const UINT8 *Frame,UINT32 Size,
 static inline BOOLEAN NcProvMakeJob(UINT8 Out[NC_PROV_JOB_SIZE],
                                    const UINT8 Name[NC_PROV_NAME_SIZE])
 {
-  UINT32 I;
   if(Out==NULL || !NcProvMakeFrame(Out,Name))return FALSE;
   NcProvPut32(Out+24u,NcProvCrc32(Out,24u));
   return TRUE;
