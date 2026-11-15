@@ -14558,6 +14558,94 @@ STATIC EFI_STATUS NcFullDiskHashPrompt(EFI_BLOCK_IO_PROTOCOL *Disk)
   return EFI_SUCCESS;
 }
 
+
+/* Image-side authoritative reference without choosing or writing a target
+ * disk. Hashes expanded logical disk bytes, not sparse storage container.
+ * Compare capacity and SHA-256 with the standalone full physical disk scan.
+ */
+STATIC EFI_STATUS NcForensicsImageHashOnly(VOID)
+{
+  EFI_STATUS St;
+  EFI_HANDLE FsHandle=NULL;
+  EFI_FILE_PROTOCOL *Root=NULL;
+  CHAR16 *ImagePath=NULL;
+  NETCLONE_MP_READER Reader;
+  NETCLONE_SPARSE_HEADER Header;
+  UINTN HeaderBytes=sizeof(Header);
+  UINT64 LogicalBytes=0ull;
+  UINT32 SectorBytes=0u;
+  BOOLEAN Sparse=FALSE;
+  UINT8 Digest[NC_SHA256_BYTES];
+  CHAR8 Hex[65];
+  NC_GUI_FLOW_ITEM Rows[2];
+  ZeroMem(&Reader,sizeof(Reader));
+  Print(L"BOOT_FORENSIC_IMAGE_READ_ONLY: select image-containing volume; "
+        L"never select a destination disk\n");
+  St=NetCloneSelectFileSystem(&FsHandle,&Root,FALSE);
+  if(EFI_ERROR(St)) return St;
+  St=NetClonePickImageFileFromRoot(Root,&ImagePath);
+  if(EFI_ERROR(St) || ImagePath==NULL)
+  {
+    if(!EFI_ERROR(St)) St=EFI_NOT_FOUND;
+    goto ImageCleanup;
+  }
+  St=NetCloneProbeLogicalImage(Root,ImagePath,&LogicalBytes);
+  if(EFI_ERROR(St) || LogicalBytes==0ull)
+  {
+    if(!EFI_ERROR(St)) St=EFI_COMPROMISED_DATA;
+    goto ImageCleanup;
+  }
+  St=NetCloneMpReaderInit(&Reader,Root,ImagePath);
+  if(EFI_ERROR(St)) goto ImageCleanup;
+  ZeroMem(&Header,sizeof(Header));
+  St=NetCloneMpReaderRead(&Reader,&HeaderBytes,&Header);
+  if(EFI_ERROR(St)) goto ImageReaderClose;
+  if(HeaderBytes==sizeof(Header) && NetCloneIsSparseMagic(Header.Magic))
+  {
+    Sparse=TRUE;
+    SectorBytes=Header.BlockSize;
+  }
+  Print(L"BOOT_FORENSIC_IMAGE_HASH_START path=%s type=%s "
+        L"expandedBytes=%lu (source reference only)\n",
+        ImagePath,Sparse?L"SPARSE":L"RAW",LogicalBytes);
+  NcGuiPresentOperator(NcGuiScopeClientResult,"HASH ORIGINAL CAPTURE / READ ONLY",
+       "SOURCE IMAGE / EXPANDED LOGICAL DISK SHA256",
+       "NO DISK WRITES; HASH MAY BE SLOW ON LARGE SPARSE IMAGES",
+       NULL,0u,0ull,0ull,FALSE);
+  St=NetCloneHashExpandedImage(&Reader,Sparse,LogicalBytes,
+                                SectorBytes,Digest,NULL);
+  if(EFI_ERROR(St)) goto ImageReaderClose;
+  NcFPrintHex(Digest,Hex);
+  Print(L"BOOT_FORENSIC_IMAGE_EXPANDED_SHA256=%a "
+        L"bytes=%lu type=%s\n",
+        Hex,LogicalBytes,Sparse?L"SPARSE":L"RAW");
+  ZeroMem(Rows,sizeof(Rows));
+  AsciiSPrint(Rows[0].Title,sizeof(Rows[0].Title),"CAPTURED IMAGE / FULL EXPANDED SHA256");
+  AsciiSPrint(Rows[0].Description,sizeof(Rows[0].Description),"%a",Hex);
+  AsciiSPrint(Rows[1].Title,sizeof(Rows[1].Title),"LOGICAL IMAGE LENGTH");
+  AsciiSPrint(Rows[1].Description,sizeof(Rows[1].Description),
+             "%lu bytes / %lu MiB; compare full physical target hash",
+             LogicalBytes,LogicalBytes/1048576ull);
+  NcGuiPresentOperator(NcGuiScopeClientResult,"IMAGE REFERENCE HASH COMPLETE",
+       "COMPARE THIS HASH TO THE TARGET FULL PHYSICAL HASH",
+       "MATCHING HASH DOES NOT CERTIFY WINDOWS OR GREEN GUARD",
+       Rows,2u,0ull,0ull,FALSE);
+ImageReaderClose:
+  NetCloneMpReaderClose(&Reader);
+ImageCleanup:
+  if(ImagePath!=NULL) FreePool(ImagePath);
+  if(Root!=NULL) (VOID)Root->Close(Root);
+  if(EFI_ERROR(St))
+  {
+    Print(L"BOOT_FORENSIC_IMAGE_HASH_FAILED=%r; no reference digest\n",St);
+    NcGuiPresentOperator(NcGuiScopeClientResult,"SOURCE IMAGE HASH FAILED",
+      "NO COMPLETE IMAGE DIGEST IS AVAILABLE",
+      "CHECK IMAGE FORMAT, ALL PARTS AND MEDIA READ ERRORS",
+      NULL,0u,0ull,0ull,TRUE);
+  }
+  return St;
+}
+
 STATIC EFI_STATUS NcBootAuditOptIn(VOID)
 {
   EFI_INPUT_KEY K;
@@ -14621,12 +14709,13 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   Print(L"  [3] Restore disk from network stream (multicast)\n");
   Print(L"  [4] Server mode: PXE (DHCP+TFTP) + multicast image send\n");
   Print(L"  [5] Boot integrity audit existing disk (READ ONLY)\n");
+  Print(L"  [6] Hash existing image (EXPANDED / READ ONLY)\n");
   Print(L"  [G] Enable graphic mode (experimental on PXE firmware)\n");
-  Print(L"Choice (1-5): ");
+  Print(L"Choice (1-6): ");
   /* Snapshot menu state while operating in text. G may opt into the exact
    * state at any subsequent keyboard prompt. */
   {
-    NC_GUI_FLOW_ITEM Modes[5];
+    NC_GUI_FLOW_ITEM Modes[6];
     ZeroMem(Modes,sizeof(Modes));
     AsciiSPrint(Modes[0].Title,sizeof(Modes[0].Title),"CAPTURE DISK TO IMAGE");
     AsciiSPrint(Modes[0].Description,sizeof(Modes[0].Description),"Disk -> separate FAT32/other writable volume");
@@ -14638,16 +14727,18 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     AsciiSPrint(Modes[3].Description,sizeof(Modes[3].Description),"Source image, DHCP/TFTP, READY cohort");
     AsciiSPrint(Modes[4].Title,sizeof(Modes[4].Title),"BOOT AUDIT / READ ONLY");
     AsciiSPrint(Modes[4].Description,sizeof(Modes[4].Description),"Inspect existing disk without changes");
+    AsciiSPrint(Modes[5].Title,sizeof(Modes[5].Title),"HASH CAPTURED IMAGE / READ ONLY");
+    AsciiSPrint(Modes[5].Description,sizeof(Modes[5].Description),"Expanded logical image SHA256 / no disk writes");
     NcGuiPresentOperator(NcGuiScopeLauncher,"CHOOSE YOUR ROLE",
           "CLIENT / CAPTURE / RESTORE   OR   SERVER / DISTRIBUTE",
           "G ENABLES GRAPHICS; G AGAIN RETURNS TO TEXT CONSOLE",
-          Modes,5u,0ull,0ull,FALSE);
+          Modes,6u,0ull,0ull,FALSE);
   }
 
   EFI_INPUT_KEY Key = NetCloneReadKey();
   Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
 
-  if (!(Key.UnicodeChar == L'1' || Key.UnicodeChar == L'2' || Key.UnicodeChar == L'3' || Key.UnicodeChar == L'4' || Key.UnicodeChar == L'5'))
+  if (!(Key.UnicodeChar == L'1' || Key.UnicodeChar == L'2' || Key.UnicodeChar == L'3' || Key.UnicodeChar == L'4' || Key.UnicodeChar == L'5' || Key.UnicodeChar == L'6'))
   {
     Status = EFI_INVALID_PARAMETER;
     NC_LOG_ERR(NC_E_MAIN_INVALID_CHOICE, Status, L"Invalid menu choice");
@@ -14657,7 +14748,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   }
 
   gNcGuiClientRole=(BOOLEAN)(Key.UnicodeChar!=L'4');
-  if(Key.UnicodeChar!=L'5')
+  if(Key.UnicodeChar!=L'5' && Key.UnicodeChar!=L'6')
   {
     Status=NetCloneAskVerificationPolicy(Key.UnicodeChar);
     if(EFI_ERROR(Status)) return Status;
@@ -14713,6 +14804,10 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       EFI_STATUS FullStatus=NcFullDiskHashPrompt(BlockIo);
       Status=EFI_ERROR(AuditStatus)?AuditStatus:FullStatus;
     }
+  }
+  else if (Key.UnicodeChar == L'6')
+  {
+    Status=NcForensicsImageHashOnly();
   }
   else if (Key.UnicodeChar == L'1')
   {

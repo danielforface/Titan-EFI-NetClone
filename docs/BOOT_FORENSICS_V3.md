@@ -15,6 +15,27 @@ an early protection/boot stage executes; it does not prove Windows handoff.
 
 This implementation **will not rewrite BCD, GPT, boot order, or vendor files**.
 
+## Authoritative captured-image reference (new [6])
+
+Main menu **[6] Hash existing image (EXPANDED / READ ONLY)** selects
+the image-containing FAT volume and the image file. It reads every
+logical byte of the image as it would be restored, including ZERO runs
+expanded from sparse/multipart containers. Output:
+
+- `BOOT_FORENSIC_IMAGE_EXPANDED_SHA256=<64 hex> bytes=<...> type=RAW|SPARSE`
+
+No target disk is selected and no file/disk/NVRAM writes occur. Compare
+this value and exact logical byte count against the destination's
+`BOOT_FORENSIC_FULL_DISK_SHA256` from **[5] then [H]**. This is a stronger
+reference than scanning today's live source because GreenGuard-protected
+source contents may have changed since image capture.
+
+A matching captured-image and full-target digest with equal length
+proves a highly reliable bit-for-bit comparison of the logical image
+and its physical destination at scan time. It **does not** prove that the
+captured image was a correctly prepared GreenGuard snapshot or that
+the boot chain is portable between PCs.
+
 ## One independent diagnostic flow
 
 Boot this EFI from separate media, then choose:

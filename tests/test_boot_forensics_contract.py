@@ -29,6 +29,8 @@ class BootForensics(unittest.TestCase):
         self.assertIn("BOOT_AUDIT_POST_RESTORE",APP)
         self.assertIn("BOOT_FORENSIC_FULL_DISK_PROMPT",APP)
         self.assertIn("BOOT_FORENSIC_FULL_DISK_SHA256=",APP)
+        self.assertIn("BOOT_FORENSIC_IMAGE_EXPANDED_SHA256=",APP)
+        self.assertIn("NcForensicsImageHashOnly(",APP)
         self.assertIn("BOOT_REPAIR_DISABLED",APP)
         self.assertIn("POST_RESTORE_AUDIT=",APP)
 if __name__ == "__main__":

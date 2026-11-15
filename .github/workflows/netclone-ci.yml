@@ -154,6 +154,10 @@ jobs:
           grep -q 'TRANSFER_GRANT_RECEIVED' virtual_lab/logs/client_log.txt
           cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_unicast.txt
           cp virtual_lab/logs/client_log.txt virtual_lab/logs/client_unicast.txt
+          # Independent read-only source-image evidence; never selects a
+          # destructive target or triggers a multicast network transfer.
+          python setup_env.py --source-mb 24 --dest-mb 24
+          python virtual_lab/image_hash_probe.py
       - name: Upload QEMU report and text logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -164,6 +168,7 @@ jobs:
             virtual_lab/report_raw.json
             virtual_lab/report_sparse.json
             virtual_lab/report_one_client.json
+            virtual_lab/report_image_hash.json
             virtual_lab/logs/*.txt
             virtual_lab/logs/*.ppm
           if-no-files-found: ignore
