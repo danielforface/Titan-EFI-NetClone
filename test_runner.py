@@ -601,10 +601,10 @@ def _fleet_station_progress(server_text: str, ip: str) -> dict:
     """Accept only named firmware rows matching a registered NCNM identity."""
     names = set(re.findall(
         r"(?m)^PROVISION_NAME_REGISTERED ip=" + re.escape(ip)
-        + r" name=([A-Z0-9-]{1,15})\\b", server_text))
+        + r" name=([A-Z0-9-]{1,15})\b", server_text))
     rows = re.findall(
         r"(?m)^" + re.escape(ip)
-        + r"\\s+([A-Z0-9-]{1,15})\\s+\\[[#.]+\\]\\s+(\\d{1,3})%\\s+([A-Z*]+)",
+        + r"\s+([A-Z0-9-]{1,15})\s+\[[#.]+\]\s+(\d{1,3})%\s+([A-Z*]+)",
         server_text)
     valid = [(name, int(percent), state) for name, percent, state in rows
              if int(percent) <= 100 and name in names]
