@@ -10,14 +10,14 @@ class UdpRxTeardown(unittest.TestCase):
   self.assertIn("RX_TEARDOWN_OK",APP)
   self.assertIn("RX_TEARDOWN_LIFETIME_RETAINED",APP)
  def test_no_early_free_in_success_path(self):
-  exit_body=APP[APP.index(" ExitRun:"):APP.index(" return Status;",APP.index(" ExitRun:"))]
+  exit_body=APP[APP.index("ExitRun:"):APP.index(" return Status;",APP.index("ExitRun:"))]
   self.assertLess(exit_body.index("NetCloneRxRingQuiesce(Udp4,RxRing"),
                   exit_body.index("FreePages(Tank.AllocBase"))
   self.assertLess(exit_body.index("NetCloneRxRingQuiesce(Udp4,RxRing"),
                   exit_body.index("FreePool(RxRing)"))
   self.assertIn("if (RxRing != NULL && RxSafeToFree)",exit_body)
  def test_pump_stop_before_cancel(self):
-  part=APP[APP.index(" ExitRun:"):APP.index("  // Never hide a scheduled-versus-committed discrepancy.",APP.index(" ExitRun:"))]
+  part=APP[APP.index("ExitRun:"):APP.index("  // Never hide a scheduled-versus-committed discrepancy.",APP.index("ExitRun:"))]
   self.assertLess(part.index("SetTimer(PumpEvent, TimerCancel"),
                   part.index("NetCloneRxRingQuiesce(Udp4,RxRing"))
  def test_shared_rx_slot_layout_not_two_local_copies(self):

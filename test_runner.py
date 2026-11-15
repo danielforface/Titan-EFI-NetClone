@@ -1351,9 +1351,6 @@ def main() -> int:
     # fault later in the provisioning or read-only audit path.
     rx_teardown_ok = all(
         "RX_TEARDOWN_OK" in p.read_text(encoding="utf-8", errors="ignore")
-        for p in contract_clients
-    ) if 'contract_clients' in locals() else all(
-        "RX_TEARDOWN_OK" in p.read_text(encoding="utf-8", errors="ignore")
         for p in ([client1_log] + ([client2_log] if args.clients == 2 else []))
     )
 
