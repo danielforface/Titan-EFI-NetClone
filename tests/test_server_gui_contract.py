@@ -113,7 +113,7 @@ class GuiContract(unittest.TestCase):
         self.assertIn('Boot integrity audit existing disk (READ ONLY)',APP)
         self.assertIn("if(!gNcUiAllowGraphics || gNcGuiUnsupported) return;",APP)
         self.assertIn("gNcUiHaveLastScreen=TRUE;",APP)
-        self.assertIn("if(Key.UnicodeChar==L'G'||Key.UnicodeChar==L'g')",APP)
+        self.assertIn("if(!gNcReadingHostname && (Key.UnicodeChar==L'G'||Key.UnicodeChar==L'g'))",APP)
     def test_graphics_never_temporarily_shows_text_console(self):
         self.assertIn("#define Print NcUiPrint",APP)
         self.assertIn("if(gNcGui.Enabled && gNcUiAllowGraphics)",APP)
