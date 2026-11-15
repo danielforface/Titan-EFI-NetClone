@@ -23,6 +23,7 @@
 #include <Protocol/GraphicsOutput.h>
 #include "NetCloneServerGui.h"
 #include "NetCloneBootAudit.h"
+#include "NetCloneBootForensics.h"
 #include "NetCloneSparseEofGuard.h"
 #include <Protocol/Ip4Config2.h>
 #include <Protocol/Dhcp4.h>
@@ -14298,12 +14299,137 @@ ExitRun:
 
 
 /* Read-only diagnostic, separate from copy completion and OS boot proof. */
+
+/* This is a comparative fingerprint, not full-disk content validation. */
+STATIC VOID NcFPrintHex(CONST UINT8 Digest[32], CHAR8 Out[65])
+{
+  STATIC CONST CHAR8 Hex[]="0123456789abcdef";
+  UINTN I;
+  for(I=0u;I<32u;I++)
+  {
+    Out[I*2u]=Hex[Digest[I]>>4u];
+    Out[I*2u+1u]=Hex[Digest[I]&15u];
+  }
+  Out[64]='\0';
+}
+STATIC VOID NcFShowEvidence(CONST NC_BOOT_FORENSIC_REPORT *F,
+                             NC_GUI_FLOW_ITEM *Items)
+{
+  CHAR8 Head[65],Tail[65],Bcd[65],Boot[65],Fallback[65];
+  UINTN I;
+  ZeroMem(Head,sizeof(Head));ZeroMem(Tail,sizeof(Tail));
+  ZeroMem(Bcd,sizeof(Bcd));ZeroMem(Boot,sizeof(Boot));
+  ZeroMem(Fallback,sizeof(Fallback));
+  Print(L"BOOT_FORENSIC_V2 status=%r capacityBlocks=%lu sectorBytes=%u\n",
+        F->Status,F->LastBlock+1ull,F->BlockBytes);
+  Print(L"BOOT_FORENSIC_GPT primary=%u backup=%u primaryAlternate=%lu "
+        L"backupAlternate=%lu primaryTableLba=%lu backupTableLba=%lu "
+        L"primaryTableCrc=%08x backupTableCrc=%08x "
+        L"primaryCount=%u backupCount=%u primaryEntrySize=%u backupEntrySize=%u\n",
+        F->PrimaryHeaderValid,F->BackupHeaderValid,
+        F->PrimaryAlternateLba,F->BackupAlternateLba,
+        F->PrimaryTableLba,F->BackupTableLba,
+        F->PrimaryTableCrc,F->BackupTableCrc,
+        F->PrimaryEntryCount,F->BackupEntryCount,
+        F->PrimaryEntrySize,F->BackupEntrySize);
+  if(F->HeadHasSha256)
+  {
+    NcFPrintHex(F->HeadSha256,Head);
+    Print(L"BOOT_FORENSIC_RAW_FIRST_1M_SHA256=%a\n",Head);
+  }
+  if(F->TailHasSha256)
+  {
+    NcFPrintHex(F->TailSha256,Tail);
+    Print(L"BOOT_FORENSIC_RAW_LAST_1M_SHA256=%a\n",Tail);
+  }
+  Print(L"BOOT_FORENSIC_PARTITIONS entries=%u truncated=%u\n",
+        (UINT32)F->PartCount,F->PartsTruncated);
+  for(I=0u;I<F->PartCount;I++)
+  {
+    CHAR8 ThisHex[65];
+    CONST NC_FORENSIC_PART *P=&F->Parts[I];
+    Print(L"BOOT_FORENSIC_PART[%u] type=%g unique=%g first=%lu last=%lu attrs=%lx\n",
+          (UINT32)I,&P->TypeGuid,&P->UniqueGuid,
+          P->FirstLba,P->LastLba,P->Attributes);
+    if(P->HeadHasSha256)
+    {
+      NcFPrintHex(P->HeadSha256,ThisHex);
+      Print(L"BOOT_FORENSIC_PART[%u]_FIRST_1M_SHA256=%a\n",
+            (UINT32)I,ThisHex);
+    }
+    if(P->TailHasSha256)
+    {
+      NcFPrintHex(P->TailSha256,ThisHex);
+      Print(L"BOOT_FORENSIC_PART[%u]_LAST_1M_SHA256=%a\n",
+            (UINT32)I,ThisHex);
+    }
+  }
+  for(I=0u;I<NC_FORENSIC_FILE_SLOTS;I++)
+  {
+    CHAR8 Dig[65];
+    CONST CHAR8 *Name=(I==NC_FORENSIC_FILE_BCD)?"BCD":
+      (I==NC_FORENSIC_FILE_BOOTMGFW)?"BOOTMGFW":"FALLBACK";
+    CONST NC_FORENSIC_FILE *File=&F->Files[I];
+    if(File->HasSha256)
+    {
+      NcFPrintHex(File->Sha256,Dig);
+      Print(L"BOOT_FORENSIC_FILE_%a_SHA256=%a size=%lu\n",
+             Name,Dig,File->Size);
+      if(I==NC_FORENSIC_FILE_BCD) CopyMem(Bcd,Dig,sizeof(Bcd));
+      if(I==NC_FORENSIC_FILE_BOOTMGFW) CopyMem(Boot,Dig,sizeof(Boot));
+      if(I==NC_FORENSIC_FILE_FALLBACK) CopyMem(Fallback,Dig,sizeof(Fallback));
+    }
+    else
+      Print(L"BOOT_FORENSIC_FILE_%a_UNAVAILABLE status=%r present=%u size=%lu\n",
+            Name,File->Status,File->Seen,File->Size);
+  }
+  Print(L"BOOT_FORENSIC_EFI_DIRS count=%u truncated=%u\n",
+        (UINT32)F->VendorDirCount,F->VendorDirsTruncated);
+  for(I=0u;I<F->VendorDirCount;I++)
+    Print(L"BOOT_FORENSIC_EFI_DIR[%u]=\\EFI\\%s\n",
+          (UINT32)I,F->VendorDirs[I]);
+  Print(L"BOOT_FORENSIC_BOOTORDER readable=%u count=%u truncated=%u\n",
+        F->BootOrderReadable,(UINT32)F->BootCount,F->BootTruncated);
+  for(I=0u;I<F->BootCount;I++)
+  {
+    CONST NC_FORENSIC_BOOT_OPTION *O=&F->Boot[I];
+    if(O->Present)
+    {
+      CHAR8 Dig[65];
+      NcFPrintHex(O->Sha256,Dig);
+      Print(L"BOOT_FORENSIC_BOOT%04x size=%u sha256=%a (FIRMWARE_LOCAL)\n",
+             (UINT32)O->Number,(UINT32)O->Bytes,Dig);
+    }
+    else Print(L"BOOT_FORENSIC_BOOT%04x MISSING\n",(UINT32)O->Number);
+  }
+  AsciiSPrint(Items[0].Title,sizeof(Items[0].Title),"RAW DISK / FIRST 1 MIB SHA256");
+  AsciiSPrint(Items[0].Description,sizeof(Items[0].Description),
+             "%a",F->HeadHasSha256?Head:"READ FAILED");
+  AsciiSPrint(Items[1].Title,sizeof(Items[1].Title),"RAW DISK / LAST 1 MIB SHA256");
+  AsciiSPrint(Items[1].Description,sizeof(Items[1].Description),
+             "%a",F->TailHasSha256?Tail:"READ FAILED");
+  AsciiSPrint(Items[2].Title,sizeof(Items[2].Title),"WINDOWS BCD / SHA256");
+  AsciiSPrint(Items[2].Description,sizeof(Items[2].Description),
+             "%a",F->Files[NC_FORENSIC_FILE_BCD].HasSha256?Bcd:"UNAVAILABLE");
+  AsciiSPrint(Items[3].Title,sizeof(Items[3].Title),"WINDOWS BOOTMGFW.EFI / SHA256");
+  AsciiSPrint(Items[3].Description,sizeof(Items[3].Description),
+             "%a",F->Files[NC_FORENSIC_FILE_BOOTMGFW].HasSha256?Boot:"UNAVAILABLE");
+  AsciiSPrint(Items[4].Title,sizeof(Items[4].Title),"FALLBACK BOOTX64.EFI / SHA256");
+  AsciiSPrint(Items[4].Description,sizeof(Items[4].Description),
+             "%a",F->Files[NC_FORENSIC_FILE_FALLBACK].HasSha256?Fallback:"UNAVAILABLE");
+  AsciiSPrint(Items[5].Title,sizeof(Items[5].Title),"PER-PARTITION + EFI VENDOR INVENTORY");
+  AsciiSPrint(Items[5].Description,sizeof(Items[5].Description),
+             "%u partition windows / %u EFI dirs / %u firmware boots",
+             (UINT32)F->PartCount,(UINT32)F->VendorDirCount,(UINT32)F->BootCount);
+}
+
 STATIC EFI_STATUS NcBootAuditPresent(
     EFI_HANDLE Handle,EFI_BLOCK_IO_PROTOCOL *Disk,CONST CHAR16 *Context)
 {
   NC_BOOT_AUDIT_REPORT R;
-  NC_GUI_FLOW_ITEM Items[4];
-  EFI_STATUS A;
+  NC_BOOT_FORENSIC_REPORT F;
+  NC_GUI_FLOW_ITEM Items[10];
+  EFI_STATUS A,DeepStatus;
   if(Handle==NULL || Disk==NULL) return EFI_INVALID_PARAMETER;
   ZeroMem(&R,sizeof(R));
   A=NcBootAuditDiskReadOnly(Handle,Disk,&R);
@@ -14318,6 +14444,9 @@ STATIC EFI_STATUS NcBootAuditPresent(
       R.BootOrderReadable,R.BootOrderEntries);
   Print(L"BOOT_REPAIR_DISABLED: cannot rewrite GPT, BCD, vendor EFI or NVRAM on inference.\n");
   Print(L"BOOT_AUDIT_IS_NOT_CLONE_VERIFICATION: physical readback required.\n");
+  ZeroMem(&F,sizeof(F));
+  DeepStatus=NcBootForensicsReadOnly(Handle,Disk,&F);
+  Print(L"BOOT_FORENSIC_V2_AUDIT_STATUS=%r; fingerprints are NOT full-disk proof\n",DeepStatus);
   if(R.EspPresent && !R.EspMounted)
     Print(L"ESP_NOT_MOUNTED: firmware partition re-enumeration may be required after restore.\n");
   ZeroMem(Items,sizeof(Items));
@@ -14336,13 +14465,14 @@ STATIC EFI_STATUS NcBootAuditPresent(
       "bootmgfw %a | BCD %a | fallback EFI %a",
       R.WindowsBootManagerFound?"YES":"NO",R.WindowsBcdFound?"YES":"NO",
       R.FallbackEfiFound?"YES":"NO");
+  NcFShowEvidence(&F,&Items[4]);
   AsciiSPrint(Items[3].Title,sizeof(Items[3].Title),"NO AUTOMATIC BOOT REPAIR");
   AsciiSPrint(Items[3].Description,sizeof(Items[3].Description),
       "Read-only: no changes to disks or firmware variables");
   NcGuiPresentOperator(NcGuiScopeClientResult,"BOOT INTEGRITY AUDIT",
       "READ-ONLY / NOT CLONE OR WINDOWS BOOT PROOF",
       "NO GPT, BCD OR VENDOR LOADER MODIFICATION",
-      Items,4u,0ull,0ull,EFI_ERROR(A));
+      Items,10u,0ull,0ull,EFI_ERROR(A)||EFI_ERROR(DeepStatus));
   return A;
 }
 STATIC EFI_STATUS NcBootAuditOptIn(VOID)

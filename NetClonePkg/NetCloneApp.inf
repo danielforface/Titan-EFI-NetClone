@@ -10,6 +10,7 @@
   NetCloneApp.c
   NetCloneServerGui.c
   NetCloneBootAudit.c
+  NetCloneBootForensics.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -19,6 +20,7 @@
   BaseMemoryLib
   CompilerIntrinsicsLib
   UefiApplicationEntryPoint
+  PrintLib
   UefiLib
   UefiBootServicesTableLib
   UefiRuntimeServicesTableLib
