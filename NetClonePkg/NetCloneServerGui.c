@@ -742,9 +742,10 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
         NcRoundRect(G,BarX,Y+1,(INT32)(82u*Percent/100u),9,4,Accent);
       NcNumber(Num,sizeof(Num),Percent);
       NcText(G,BarX+89,Y,1,Num,Accent,3);
-      NcText(G,BX+15,Y+8,1,P->Stage==NC_GUI_STAGE_FLUSHED?"FLUSHED":
+      NcText(G,BX+15,Y+8,1,P->Name[0]?P->Name:"UNNAMED",NC_CYAN,15);
+      NcText(G,BX+114,Y+8,1,P->Stage==NC_GUI_STAGE_FLUSHED?"FLUSHED":
             P->Stage==NC_GUI_STAGE_UNCONFIRMED?"UNCONFIRMED":
-             P->Stage==NC_GUI_STAGE_STALE?"STALE":
+            P->Stage==NC_GUI_STAGE_STALE?"STALE":
             P->Stage==NC_GUI_STAGE_WRITING?"WRITING":"WAITING",NC_MUTED,12);
     }
     TX=BX+TableW+12;

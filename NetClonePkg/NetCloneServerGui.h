@@ -20,6 +20,7 @@
 #define NC_GUI_IMAGE_NAME 64u
 
 typedef struct {
+  CHAR8 Name[16]; /* validated per-client hostname */
   UINT32 Ipv4;            /* network-order bit presentation: a.b.c.d */
   UINT32 Percent;         /* 0..100, from committed bytes */
   UINT32 WriteKiBps;

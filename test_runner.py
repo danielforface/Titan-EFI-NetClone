@@ -1010,6 +1010,16 @@ def main() -> int:
                 _wait_tail(client2_stats, "Network receiver storage engine:", timeout_s=45)
                 _send_keys(client2_sock, "1")
 
+            # Each named PXE receiver explicitly enters identity BEFORE
+            # authorizing any destructive target disk. No automatic hostname.
+            _wait_tail(client1_stats, "Client hostname (for example LAB-01)", timeout_s=45)
+            _send_keys(client1_sock, "LAB-01\r")
+            _wait_tail(client1_stats, "CLIENT_NAME_SELECTED=LAB-01", timeout_s=45)
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Client hostname (for example LAB-01)", timeout_s=45)
+                _send_keys(client2_sock, "LAB-02\r")
+                _wait_tail(client2_stats, "CLIENT_NAME_SELECTED=LAB-02", timeout_s=45)
+
             # Client(s): choose target disk.
             _wait_tail(client1_stats, "Choice (press 0-", timeout_s=45)
             _send_keys(client1_sock, _match_unique_virtual_disk(client1_stats, dest1_img.stat().st_size))
@@ -1209,6 +1219,7 @@ def main() -> int:
 
             print("[qemu] DHCP active and all UEFI READY clients registered; sending", flush=True)
             _send_keys(server_sock, "s")
+            _wait_tail(server_stats, "PROVISION_NAME_REGISTERED", timeout_s=20)
             _wait_tail(server_stats, "READY_QUORUM_OK=", timeout_s=15)
 
             # Do not terminate the virtual machines at EOF. The firmware
@@ -1222,9 +1233,11 @@ def main() -> int:
                         and _tail_has(client2_stats, "BOOT_FORENSIC_FULL_DISK_PROMPT:")):
                     _send_keys(client2_sock, "h")  # Read-only full 24 MiB hashing
                     full_hash_key_sent = True
-                c1_done = _tail_has(client1_stats, "CLONING COMPLETE.") and _tail_has(client1_stats, "NETWORK_READBACK_MATCH_RECEIVED_BYTES")
+                c1_done = (_tail_has(client1_stats, "CLONING COMPLETE.")
+                           and _tail_has(client1_stats, "PROVISION_JOB_STAGED name=LAB-01")) and _tail_has(client1_stats, "NETWORK_READBACK_MATCH_RECEIVED_BYTES")
                 c2_done = True if args.clients == 1 else (
                     _tail_has(client2_stats, "CLONING COMPLETE.")
+                    and _tail_has(client2_stats, "PROVISION_JOB_STAGED name=LAB-02")
                     and _tail_has(client2_stats, "BOOT_AUDIT_POST_RESTORE=")
                     and _tail_has(client2_stats, "BOOT_FORENSIC_FULL_DISK_SHA256=")
                 )
@@ -1236,7 +1249,7 @@ def main() -> int:
                     flushed = [
                         ip for ip in enrolled[: args.clients]
                         if re.search(
-                            re.escape(ip) + r"\s+\[[#.]+\]\s+100% FLUSHED\*",
+                            re.escape(ip) + r"\s+LAB-[0-9]{2}\s+\[[#.]+\]\s+100% FLUSHED\*",
                             server_log_text,
                         )
                     ]

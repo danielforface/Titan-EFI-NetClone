@@ -196,6 +196,11 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 #define NETCLONE_READY_TTL_MS 15000u
 #define NETCLONE_MAX_CLIENTS 128u
 STATIC UINT32 gNcVerification = 1u;
+STATIC UINT8 gNcClientHostname[NC_PROV_NAME_SIZE];
+STATIC BOOLEAN gNcReadingHostname=FALSE;
+STATIC EFI_GUID gNcProvisionGuid={0xE0FA8D33,0x7B2A,0x4A9F,
+  {0x9E,0x63,0xED,0x21,0x3A,0x6A,0x5F,0x16}};
+STATIC CONST CHAR16 *gNcProvisionVar=L"TitanNetCloneJob";
 STATIC BOOLEAN gNcAsyncRequested = FALSE;
 #define NETCLONE_MAX_CONCURRENT_TFTP 64u
 #include "NetCloneGovernor.h"
@@ -207,6 +212,7 @@ STATIC BOOLEAN gNcAsyncRequested = FALSE;
 #include "NetCloneRestoreGuard.h"
 #include "NetCloneVerificationPolicy.h"
 #include "NetClonePxeBootFilter.h"
+#include "NetCloneProvision.h"
 
 // NACK message: [Magic32BE][Seq64BE]
 #define NETCLONE_NACK_MAGIC 0x4E434E4Bu // 'NCNK'
@@ -302,6 +308,7 @@ typedef struct
   BOOLEAN InUse;
   EFI_IPv4_ADDRESS Ip;
   UINT32 LastSeenMs;
+  UINT8 Hostname[NC_PROV_NAME_SIZE];
 } NETCLONE_READY_CLIENT;
 
 typedef struct
@@ -315,6 +322,7 @@ typedef struct
   UINT64 NackSeen;
   BOOLEAN ReadySeen;
   UINT32 ReadyLastSeenMs;
+  UINT8 Hostname[NC_PROV_NAME_SIZE];
 } NETCLONE_SERVER_CLIENT;
 
 typedef struct
@@ -638,6 +646,7 @@ STATIC VOID NetCloneServerDashboardRender(
       UINTN J;
       BOOLEAN AlreadyInCohort = FALSE;
       if (!S->Clients[i].Active || !S->Clients[i].ReadySeen ||
+          !NcProvValidName(S->Clients[i].Hostname) ||
           (UINT32)(TickMs - S->Clients[i].ReadyLastSeenMs) > NETCLONE_READY_TTL_MS)
         continue;
       Key = ((UINT32)S->Clients[i].Ip.Addr[0] << 24) |
@@ -695,10 +704,21 @@ STATIC VOID NetCloneServerDashboardRender(
       for (p = 0; p < 16u; p++)
         Bar[p] = p < Percent / 6u ? L'#' : L'.';
       Bar[16] = 0;
-      Print(L"%u.%u.%u.%u [%s] %3u%% %-8s %u KiB/s\n",
-            (Key >> 24) & 255u, (Key >> 16) & 255u,
-            (Key >> 8) & 255u, Key & 255u, Bar,
-            Percent, Stage, Rate);
+      {
+        CONST CHAR8 *Name="UNNAMED";
+        for(p=0u;p<NETCLONE_MAX_CLIENTS;p++)
+        {
+          CONST EFI_IPv4_ADDRESS *Ip=&S->Clients[p].Ip;
+          UINT32 K=((UINT32)Ip->Addr[0]<<24)|((UINT32)Ip->Addr[1]<<16)|
+                 ((UINT32)Ip->Addr[2]<<8)|(UINT32)Ip->Addr[3];
+          if(S->Clients[p].Active && K==Key &&
+             NcProvValidName(S->Clients[p].Hostname))
+          { Name=(CONST CHAR8 *)S->Clients[p].Hostname;break; }
+        }
+        Print(L"%u.%u.%u.%u %-15a [%.8s] %3u%% %-8s %u KiB/s\n",
+            (Key >> 24)&255u,(Key>>16)&255u,(Key>>8)&255u,Key&255u,
+            Name,Bar,Percent,Stage,Rate);
+      }
     }
     Print(L"FLUSHED* means disk flush; NOT SHA-verified by read-back.\n");
   }
@@ -898,7 +918,7 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
     for(I=0u;I<NETCLONE_MAX_CLIENTS && Count<NC_GUI_MAX_STATIONS;I++)
     {
       CONST NETCLONE_SERVER_CLIENT *C=&S->Clients[I];
-      if(C->Active && C->ReadySeen &&
+      if(C->Active && C->ReadySeen && NcProvValidName(C->Hostname) &&
          (UINT32)(S->DashServerTickMs-C->ReadyLastSeenMs)<=NETCLONE_READY_TTL_MS)
         V.Fleet[Count++].Ipv4=NcGuiIp(C->Ip);
     }
@@ -911,7 +931,7 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
       CONST NETCLONE_SERVER_CLIENT *C=&S->Clients[I];
       UINT32 IpKey;
       BOOLEAN AlreadyAdmitted=FALSE;
-      if(!C->Active || !C->ReadySeen ||
+      if(!C->Active || !C->ReadySeen || !NcProvValidName(C->Hostname) ||
          (UINT32)(Tick-C->ReadyLastSeenMs)>NETCLONE_READY_TTL_MS)
         continue;
       IpKey=NcGuiIp(C->Ip);
@@ -930,6 +950,10 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
   for(I=0u;I<Count;I++)
   {
     NC_GUI_STATION *D=&V.Fleet[I];
+    for(J=0u;J<NETCLONE_MAX_CLIENTS;J++)
+      if(S->Clients[J].Active && NcGuiIp(S->Clients[J].Ip)==D->Ipv4 &&
+         NcProvValidName(S->Clients[J].Hostname))
+      { CopyMem(D->Name,S->Clients[J].Hostname,NC_PROV_NAME_SIZE);break; }
     if(S->AuthorizedCount!=0u && I>=S->AuthorizedCount) continue;
     for(J=0u;J<NC_GOV_MAX_PEERS;J++)
     {
@@ -1345,7 +1369,8 @@ STATIC UINTN NetCloneReadyActiveCount(IN CONST NETCLONE_READY_CLIENT *Clients, I
 {
   UINTN i, Active = 0;
   for (i = 0; i < Count; i++)
-    if (Clients[i].InUse && (UINT32)(NowMs - Clients[i].LastSeenMs) <= NETCLONE_READY_TTL_MS)
+    if (Clients[i].InUse && NcProvValidName(Clients[i].Hostname) &&
+        (UINT32)(NowMs - Clients[i].LastSeenMs) <= NETCLONE_READY_TTL_MS)
       Active++;
   return Active;
 }
@@ -1358,6 +1383,15 @@ STATIC BOOLEAN NetCloneReadyTouch(IN OUT NETCLONE_READY_CLIENT *Clients, IN UINT
   {
     if (Clients[i].InUse && CompareMem(&Clients[i].Ip, &Ip, sizeof(Ip)) == 0)
     {
+      /* DHCP may recycle an address for a newly booted PC. Never inherit
+       * a previous station's hostname after its READY lease expired. */
+      if((UINT32)(NowMs-Clients[i].LastSeenMs)>NETCLONE_READY_TTL_MS)
+      {
+        ZeroMem(&Clients[i],sizeof(Clients[i]));
+        Clients[i].InUse=TRUE;Clients[i].Ip=Ip;
+        Clients[i].LastSeenMs=NowMs;
+        return TRUE;
+      }
       Clients[i].LastSeenMs = NowMs;
       return FALSE;
     }
@@ -1366,6 +1400,7 @@ STATIC BOOLEAN NetCloneReadyTouch(IN OUT NETCLONE_READY_CLIENT *Clients, IN UINT
   }
   if (FreeSlot == Count)
     return FALSE;
+  ZeroMem(&Clients[FreeSlot],sizeof(Clients[FreeSlot]));
   Clients[FreeSlot].Ip = Ip;
   Clients[FreeSlot].InUse = TRUE;
   Clients[FreeSlot].LastSeenMs = NowMs;
@@ -1388,7 +1423,7 @@ STATIC VOID NetCloneFreezeCohort(IN OUT NETCLONE_SERVER_STATS *Stats,
   ZeroMem(Stats->AuthorizedClientKeys, sizeof(Stats->AuthorizedClientKeys));
   for (Index = 0; Index < Count && Stats->AuthorizedCount < NETCLONE_MAX_CLIENTS; Index++)
   {
-    if (Clients[Index].InUse &&
+    if (Clients[Index].InUse && NcProvValidName(Clients[Index].Hostname) &&
         (UINT32)(NowMs - Clients[Index].LastSeenMs) <= NETCLONE_READY_TTL_MS)
       Stats->AuthorizedClientKeys[Stats->AuthorizedCount++] =
           NetCloneClientIpv4Key(Clients[Index].Ip);
@@ -6077,7 +6112,7 @@ STATIC EFI_INPUT_KEY NetCloneReadKey(VOID)
       return Key;
     }
     /* G only changes presentation mode; no disk or send authorization. */
-    if(Key.UnicodeChar==L'G'||Key.UnicodeChar==L'g')
+    if(!gNcReadingHostname && (Key.UnicodeChar==L'G'||Key.UnicodeChar==L'g'))
      {
        NcUiToggleGraphics();
        ZeroMem(&Key,sizeof(Key));
@@ -6105,6 +6140,24 @@ STATIC BOOLEAN NetCloneTryReadKey(OUT EFI_INPUT_KEY *OutKey)
   return (BOOLEAN)!EFI_ERROR(Status);
 }
 
+
+STATIC VOID NcProvisionShowTyping(IN CONST CHAR16 *Buffer)
+{
+  NC_GUI_FLOW_ITEM Row;
+  CHAR8 Name[NC_PROV_NAME_SIZE];
+  UINTN I;
+  ZeroMem(&Row,sizeof(Row));
+  ZeroMem(Name,sizeof(Name));
+  for(I=0u;I+1u<NC_PROV_NAME_SIZE && Buffer[I]!=0u;I++)
+    Name[I]=(CHAR8)((Buffer[I]>=32u && Buffer[I]<=126u)?Buffer[I]:'?');
+  AsciiSPrint(Row.Title,sizeof(Row.Title),"STATION: %a",Name[0]!=0?Name:"(TYPE NAME)");
+  AsciiSPrint(Row.Description,sizeof(Row.Description),
+      "15 characters max, ENTER confirms");
+  NcGuiPresentOperator(NcGuiScopeVerification,"TARGET COMPUTER NAME",
+      "LAB-01 ... LAB-14 / EACH CLIENT UNIQUE",
+      "THE WINDOWS TASK APPLIES THIS AFTER PHYSICAL RESTORE",
+      &Row,1u,0ull,0ull,FALSE);
+}
 STATIC EFI_STATUS NetCloneReadLine(OUT CHAR16 *Buf, IN UINTN MaxChars)
 {
   UINTN Len;
@@ -6137,6 +6190,7 @@ STATIC EFI_STATUS NetCloneReadLine(OUT CHAR16 *Buf, IN UINTN MaxChars)
         Buf[Len] = L'\0';
         // Erase last char on screen.
         Print(L"\b \b");
+        if(gNcReadingHostname)NcProvisionShowTyping(Buf);
       }
       continue;
     }
@@ -6149,11 +6203,81 @@ STATIC EFI_STATUS NetCloneReadLine(OUT CHAR16 *Buf, IN UINTN MaxChars)
         Buf[Len++] = Ch;
         Buf[Len] = L'\0';
         Print(L"%c", Ch);
+        if(gNcReadingHostname)NcProvisionShowTyping(Buf);
       }
     }
   }
 }
 
+
+/* Identical source images can carry one fixed Windows SYSTEM agent. The
+ * per-machine hostname is staged only in local firmware variable storage
+ * following a successful EFI disk Flush. No arbitrary remote commands. */
+STATIC EFI_STATUS NcProvisionClearOldJob(VOID)
+{
+  EFI_STATUS S=gRT->SetVariable((CHAR16 *)gNcProvisionVar,
+                    &gNcProvisionGuid,0u,0u,NULL);
+  if(S==EFI_SUCCESS || S==EFI_NOT_FOUND) return EFI_SUCCESS;
+  Print(L"PROVISION_STALE_JOB_CLEAR_FAILED=%r; no destructive write authorized\n",S);
+  return S;
+}
+STATIC EFI_STATUS NcProvisionStageJob(VOID)
+{
+  EFI_STATUS S;
+  UINT8 Data[NC_PROV_JOB_SIZE];
+  if(!NcProvMakeJob(Data,gNcClientHostname)) return EFI_INVALID_PARAMETER;
+  S=gRT->SetVariable((CHAR16 *)gNcProvisionVar,&gNcProvisionGuid,
+       EFI_VARIABLE_NON_VOLATILE|EFI_VARIABLE_BOOTSERVICE_ACCESS|
+       EFI_VARIABLE_RUNTIME_ACCESS,NC_PROV_JOB_SIZE,Data);
+  if(EFI_ERROR(S))
+    Print(L"PROVISION_STAGING_FAILED=%r name=%a (clone content unchanged)\n",
+          S,gNcClientHostname);
+  else
+    Print(L"PROVISION_JOB_STAGED name=%a Windows rename NOT YET confirmed\n",
+          gNcClientHostname);
+  return S;
+}
+STATIC EFI_STATUS NcProvisionAskName(VOID)
+{
+  EFI_STATUS S;
+  CHAR16 Input[NC_PROV_NAME_SIZE];
+  UINT8 Name[NC_PROV_NAME_SIZE];
+  UINTN I;
+  NC_GUI_FLOW_ITEM Rows[2];
+  ZeroMem(Input,sizeof(Input));ZeroMem(Name,sizeof(Name));
+  ZeroMem(Rows,sizeof(Rows));
+  AsciiSPrint(Rows[0].Title,sizeof(Rows[0].Title),"ENTER UNIQUE WINDOWS HOSTNAME");
+  AsciiSPrint(Rows[0].Description,sizeof(Rows[0].Description),
+      "LAB-01 ... LAB-14; one per physical station");
+  AsciiSPrint(Rows[1].Title,sizeof(Rows[1].Title),"FIRST BOOT PROVISIONING");
+  AsciiSPrint(Rows[1].Description,sizeof(Rows[1].Description),
+      "Windows agent MUST be installed in source image");
+  NcGuiPresentOperator(NcGuiScopeVerification,"WINDOWS STATION IDENTITY",
+      "TYPE A-Z / 0-9 / DASH; ENTER CONFIRMS",
+      "NAME STAGED AFTER RESTORE; RENAME HAPPENS ON WINDOWS START",
+      Rows,2u,0ull,0ull,FALSE);
+  Print(L"\nClient hostname (for example LAB-01), then Enter: ");
+  gNcReadingHostname=TRUE;
+  S=NetCloneReadLine(Input,NC_PROV_NAME_SIZE);
+  gNcReadingHostname=FALSE;
+  if(EFI_ERROR(S))return S;
+  for(I=0u;I<NC_PROV_NAME_SIZE && Input[I]!=0u;I++)
+  {
+    CHAR16 Ch=Input[I];
+    if(Ch>=L'a' && Ch<=L'z')Ch=(CHAR16)(Ch-L'a'+L'A');
+    if(Ch>127u) return EFI_INVALID_PARAMETER;
+    Name[I]=(UINT8)Ch;
+  }
+  if(!NcProvValidName(Name))
+  {
+    Print(L"INVALID_HOSTNAME; 1-15 uppercase letters/digits/hyphens, "
+          L"at least one letter, no edge hyphen\n");
+    return EFI_INVALID_PARAMETER;
+  }
+  CopyMem(gNcClientHostname,Name,sizeof(Name));
+  Print(L"CLIENT_NAME_SELECTED=%a (not yet server-approved)\n",gNcClientHostname);
+  return EFI_SUCCESS;
+}
 STATIC BOOLEAN NetCloneParseU32Dec(IN CONST CHAR16 *Str, OUT UINT32 *OutVal)
 {
   UINT64 Val;
@@ -7573,6 +7697,101 @@ STATIC EFI_STATUS NetCloneServicePxeOnce(IN OUT NETCLONE_PXE_SERVICE_CONTEXT *Ct
                     Rx->UdpSession.SourceAddress.Addr[3],
                     (UINT32)NetCloneReadyActiveCount(
                         Ctx->ReadyClients, Ctx->ReadyCount, NowMs));
+            }
+          }
+        }
+      }
+      /* Separate strict NCNM name frame. READY v3 stays exactly 8 bytes;
+       * a station is admitted to a send cohort only after valid identity.
+       * This isolated LAN control protocol is NOT authenticated. */
+      if(!EFI_ERROR((*Ctx->ReadyListen).RxToken.Status) &&
+         Rx!=NULL && Rx->DataLength==NC_PROV_FRAME_SIZE)
+      {
+        UINT8 Frame[NC_PROV_FRAME_SIZE],Name[NC_PROV_NAME_SIZE];
+        UINTN Copied=0u,Frag,Slot=Ctx->ReadyCount,J;
+        UINT32 Source=NetCloneIpv4ToU32(Rx->UdpSession.SourceAddress);
+        UINT32 Subnet=NetCloneIpv4ToU32(Ctx->Mask);
+        BOOLEAN Collision=FALSE;
+        for(Frag=0u;Frag<Rx->FragmentCount && Copied<sizeof(Frame);Frag++)
+        {
+          UINTN Size=(UINTN)Rx->FragmentTable[Frag].FragmentLength;
+          VOID *Ptr=Rx->FragmentTable[Frag].FragmentBuffer;
+          if(Ptr==NULL || Size>sizeof(Frame)-Copied)break;
+          CopyMem(Frame+Copied,Ptr,Size);Copied+=Size;
+        }
+        if(Copied==sizeof(Frame) &&
+           NcProvParseFrame(Frame,(UINT32)Copied,Name) &&
+           (Source&Subnet)==(NetCloneIpv4ToU32(Ctx->ServerIp)&Subnet) &&
+           Source!=NetCloneIpv4ToU32(Ctx->ServerIp))
+        {
+          for(J=0u;J<Ctx->ReadyCount;J++)
+          {
+            NETCLONE_READY_CLIENT *Client=&Ctx->ReadyClients[J];
+            if(Client->InUse &&
+               CompareMem(&Client->Ip,&Rx->UdpSession.SourceAddress,
+                          sizeof(Client->Ip))==0 &&
+               (UINT32)(NowMs-Client->LastSeenMs)<=NETCLONE_READY_TTL_MS)
+            { Slot=J;break; }
+          }
+          if(Slot!=Ctx->ReadyCount)
+          {
+            for(J=0u;J<Ctx->ReadyCount;J++)
+            {
+              NETCLONE_READY_CLIENT *Other=&Ctx->ReadyClients[J];
+              if(J!=Slot && Other->InUse &&
+                 (UINT32)(NowMs-Other->LastSeenMs)<=NETCLONE_READY_TTL_MS &&
+                 CompareMem(Other->Hostname,Name,NC_PROV_NAME_SIZE)==0)
+              { Collision=TRUE;break; }
+            }
+            if(Ctx->ReadyClients[Slot].Hostname[0]!=0u &&
+               CompareMem(Ctx->ReadyClients[Slot].Hostname,Name,
+                          NC_PROV_NAME_SIZE)!=0)
+              Collision=TRUE; /* no silent rename while client READY */
+            if(Collision)
+            {
+              if(gServerStats!=NULL)
+              {
+                UnicodeSPrint(gServerStats->UiEvent,sizeof(gServerStats->UiEvent),
+                    L"REJECT DUPLICATE HOSTNAME: %a",Name);
+                gServerStats->ProgressRevision++;
+              }
+              Print(L"PROVISION_NAME_CONFLICT name=%a source=%u.%u.%u.%u "
+                    L"(not admitted, choose another name)\n",
+                    Name,Rx->UdpSession.SourceAddress.Addr[0],
+                    Rx->UdpSession.SourceAddress.Addr[1],
+                    Rx->UdpSession.SourceAddress.Addr[2],
+                    Rx->UdpSession.SourceAddress.Addr[3]);
+            }
+            else if(Ctx->ReadyClients[Slot].Hostname[0]==0u)
+            {
+              CopyMem(Ctx->ReadyClients[Slot].Hostname,Name,NC_PROV_NAME_SIZE);
+              NetCloneServerStatsTouchClient(Rx->UdpSession.SourceAddress,
+                                           NowMs,FALSE,FALSE,FALSE,FALSE);
+              if(gServerStats!=NULL)
+                for(J=0u;J<NETCLONE_MAX_CLIENTS;J++)
+                {
+                  NETCLONE_SERVER_CLIENT *C=&gServerStats->Clients[J];
+                  if(C->Active && CompareMem(&C->Ip,
+                      &Rx->UdpSession.SourceAddress,sizeof(C->Ip))==0)
+                  {
+                    CopyMem(C->Hostname,Name,NC_PROV_NAME_SIZE);
+                    gServerStats->DashReadyActive=(UINT32)NetCloneReadyActiveCount(
+                         Ctx->ReadyClients,Ctx->ReadyCount,NowMs);
+                    gServerStats->ProgressRevision++;
+                    UnicodeSPrint(gServerStats->UiEvent,
+                         sizeof(gServerStats->UiEvent),
+                         L"CLIENT NAME ACCEPTED: %a",Name);
+                    break;
+                  }
+                }
+              Print(L"PROVISION_NAME_REGISTERED ip=%u.%u.%u.%u name=%a "
+                    L"readyNamed=%u\n",
+                    Rx->UdpSession.SourceAddress.Addr[0],
+                    Rx->UdpSession.SourceAddress.Addr[1],
+                    Rx->UdpSession.SourceAddress.Addr[2],
+                    Rx->UdpSession.SourceAddress.Addr[3],
+                    Name,(UINT32)NetCloneReadyActiveCount(Ctx->ReadyClients,
+                                                      Ctx->ReadyCount,NowMs));
             }
           }
         }
@@ -12912,6 +13131,18 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
     gNetCloneNackLastBurstUs = NowUs;
 }
 
+STATIC EFI_STATUS NetCloneClientSendName(IN EFI_UDP4_PROTOCOL *Udp4)
+{
+  EFI_IPv4_ADDRESS ServerIp;
+  UINT8 Frame[NC_PROV_FRAME_SIZE];
+  if(!NcProvMakeFrame(Frame,gNcClientHostname))
+    return EFI_INVALID_PARAMETER;
+  ZeroMem(&ServerIp,sizeof(ServerIp));
+  ServerIp.Addr[0]=192;ServerIp.Addr[1]=168;
+  ServerIp.Addr[2]=10;ServerIp.Addr[3]=1;
+  return NetCloneUdp4SendBlockingFrom(Udp4,(UINT16)NETCLONE_UDP_PORT,
+          ServerIp,(UINT16)NETCLONE_READY_PORT,Frame,sizeof(Frame));
+}
 STATIC EFI_STATUS NetCloneClientSendReady(IN EFI_UDP4_PROTOCOL *Udp4)
 {
   EFI_IPv4_ADDRESS ServerIp;
@@ -13507,6 +13738,16 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     {
       LastReadySentUs = NetCloneGetTimeUs();
       ReadySendLastStatus = NetCloneClientSendReady(Udp4);
+      if(!EFI_ERROR(ReadySendLastStatus))
+      {
+        EFI_STATUS NameStatus=NetCloneClientSendName(Udp4);
+        if(EFI_ERROR(NameStatus))
+        {
+          Print(L"PROVISION_NAME_TX_FAILED=%r
+",NameStatus);
+          ReadySendLastStatus=NameStatus;
+        }
+      }
       if (EFI_ERROR(ReadySendLastStatus))
       {
         ReadySendFailures++;
@@ -15002,6 +15243,10 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     EFI_BLOCK_IO_PROTOCOL *BlockIo;
     DiskHandle = NULL;
     BlockIo = NULL;
+    Status=NcProvisionAskName();
+    if(EFI_ERROR(Status))return Status;
+    Status=NcProvisionClearOldJob();
+    if(EFI_ERROR(Status))return Status;
     Status = NetCloneSelectTargetDisk(TRUE, &DiskHandle, &BlockIo);
     if (EFI_ERROR(Status))
     {
@@ -15029,6 +15274,16 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     gNcGuiClientLastDrawUs=0ull;
     NcGuiClientProgress("RECEIVING NETWORK IMAGE",0ull,0ull,TRUE,FALSE);
     Status = NetCloneRun(DiskHandle, BlockIo, Udp4);
+    if(!EFI_ERROR(Status))
+    {
+      EFI_STATUS JobStatus=NcProvisionStageJob();
+      if(EFI_ERROR(JobStatus))
+      {
+        Print(L"CLONE_DISK_FLUSHED_BUT_IDENTITY_NOT_STAGED
+");
+        Status=JobStatus; /* do NOT report ready-to-use clone */
+      }
+    }
     if(gNcPostRestoreBootAudit)
     {
       EFI_STATUS Audit=NcBootAuditPresent(DiskHandle,BlockIo,L"NETWORK_POST_RESTORE");
