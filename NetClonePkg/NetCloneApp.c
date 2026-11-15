@@ -3270,6 +3270,13 @@ STATIC VOID NetCloneTankConsumeCurrent(IN OUT NETCLONE_TANK *T, IN CONST NETCLON
   gBS->RestoreTPL(OldTpl);
 }
 
+typedef struct
+{
+  EFI_EVENT Event;
+  EFI_UDP4_COMPLETION_TOKEN Token;
+  NETCLONE_RX_CONTEXT Ctx;
+} NETCLONE_RX_SLOT;
+
 STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context)
 {
   NETCLONE_PUMP_CONTEXT *P;
@@ -3291,14 +3298,7 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
     UINTN i;
     for (i = 0; i < P->RxRingCount; i++)
     {
-      typedef struct
-      {
-        EFI_EVENT Event;
-        EFI_UDP4_COMPLETION_TOKEN Token;
-        NETCLONE_RX_CONTEXT Ctx;
-      } NETCLONE_RX_SLOT_LOCAL;
-
-      NETCLONE_RX_SLOT_LOCAL *Slot = &((NETCLONE_RX_SLOT_LOCAL *)P->RxRing)[i];
+      NETCLONE_RX_SLOT *Slot = &((NETCLONE_RX_SLOT *)P->RxRing)[i];
       EFI_UDP4_RECEIVE_DATA *RxData;
       UINT8 Header[NETCLONE_HEADER_SIZE];
       UINTN HeaderFilled;
@@ -3431,6 +3431,75 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
       (VOID) PushOk;
     }
   }
+}
+
+/* A posted UDP4 Receive owns its token and completion context until
+ * Cancel has completed and the callback has been dispatched. Closing the
+ * event or FreePool(RxRing) first is a firmware use-after-free.
+ * The timer pump MUST be stopped before entering this function: canceled
+ * receive tokens must not be automatically reposted by the pump.
+ */
+STATIC EFI_STATUS NetCloneRxRingQuiesce(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT NETCLONE_RX_SLOT *RxRing,
+    IN UINTN RxRingCount)
+{
+  BOOLEAN AwaitSignal[NETCLONE_RX_RING];
+  UINTN I,Attempt;
+  EFI_STATUS FirstFailure=EFI_SUCCESS;
+  BOOLEAN AllSignaled=FALSE;
+  if(Udp4==NULL || RxRing==NULL || RxRingCount>NETCLONE_RX_RING)
+    return EFI_INVALID_PARAMETER;
+  ZeroMem(AwaitSignal,sizeof(AwaitSignal));
+  for(I=0u;I<RxRingCount;I++)
+  {
+    EFI_STATUS S;
+    if(RxRing[I].Event==NULL) continue;
+    S=Udp4->Cancel(Udp4,&RxRing[I].Token);
+    if(S==EFI_SUCCESS) AwaitSignal[I]=TRUE;
+    else if(S!=EFI_NOT_FOUND && !EFI_ERROR(FirstFailure))
+      FirstFailure=S;
+  }
+  /* Cancellation signals EVT_NOTIFY_SIGNAL callbacks. Wait a bounded
+   * interval at application TPL while keeping all token memory intact.
+   * EFI_NOT_FOUND means the token is not queued; its completion must
+   * have occurred or Receive() must have failed before submission.
+   */
+  for(Attempt=0u;Attempt<120u;Attempt++)
+  {
+    AllSignaled=TRUE;
+    for(I=0u;I<RxRingCount;I++)
+    {
+      if(AwaitSignal[I] && !RxRing[I].Ctx.Done)
+      { AllSignaled=FALSE; break; }
+    }
+    if(AllSignaled) break;
+    (VOID)Udp4->Poll(Udp4);
+    gBS->Stall(1000u);
+  }
+  if(!AllSignaled && !EFI_ERROR(FirstFailure))
+    FirstFailure=EFI_TIMEOUT;
+  if(EFI_ERROR(FirstFailure))
+  {
+    Print(L"RX_TEARDOWN_UNCONFIRMED status=%r; keeping RX token storage alive\n",
+          FirstFailure);
+    return FirstFailure;
+  }
+  /* A completed packet not yet consumed by the pump still holds one
+   * UEFI receive-data allocation. Return its RecycleSignal just once. */
+  for(I=0u;I<RxRingCount;I++)
+  {
+    EFI_UDP4_RECEIVE_DATA *Data=RxRing[I].Token.Packet.RxData;
+    if(RxRing[I].Ctx.Done &&
+       RxRing[I].Token.Status==EFI_SUCCESS &&
+       Data!=NULL && Data->RecycleSignal!=NULL)
+    {
+      gBS->SignalEvent(Data->RecycleSignal);
+      RxRing[I].Token.Packet.RxData=NULL;
+    }
+  }
+  Print(L"RX_TEARDOWN_OK slots=%u cancelAndSignal=1\n",(UINT32)RxRingCount);
+  return EFI_SUCCESS;
 }
 
 STATIC EFI_STATUS NetCloneInitPump(
@@ -13339,13 +13408,6 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   NC_SHA256_CONTEXT ReceivedSha;
   UINT8 ReceivedDigest[NC_SHA256_BYTES];
   UINT64 ExpectedSeq;
-  typedef struct
-  {
-    EFI_EVENT Event;
-    EFI_UDP4_COMPLETION_TOKEN Token;
-    NETCLONE_RX_CONTEXT Ctx;
-  } NETCLONE_RX_SLOT;
-
   NETCLONE_RX_SLOT *RxRing;
   UINTN RxRingCount;
   UINTN RxRingIndex;
@@ -13392,6 +13454,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   NETCLONE_PUMP_CONTEXT Pump;
   EFI_EVENT PumpEvent;
   BOOLEAN OverflowAborted;
+  BOOLEAN RxSafeToFree;
 
   if ((DiskHandle == NULL) || (BlockIo == NULL) || (BlockIo->Media == NULL) || (Udp4 == NULL))
   {
@@ -13460,6 +13523,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   ZeroMem(&Pump, sizeof(Pump));
   PumpEvent = NULL;
   OverflowAborted = FALSE;
+  RxSafeToFree = FALSE;
 
   ReorderPayload = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * (UINTN)NETCLONE_MAX_PAYLOAD);
   ReorderSeq = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(UINT64));
@@ -13516,14 +13580,17 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   {
     if (RxRing != NULL)
     {
-      for (RxRingIndex = 0; RxRingIndex < RxRingCount; RxRingIndex++)
+      EFI_STATUS Quiesce=NetCloneRxRingQuiesce(Udp4,RxRing,RxRingCount);
+      if(!EFI_ERROR(Quiesce))
       {
-        if (RxRing[RxRingIndex].Event != NULL)
-        {
-          gBS->CloseEvent(RxRing[RxRingIndex].Event);
-        }
+        /* Include the last created event even if its Receive failed. */
+        for(RxRingIndex=0u;RxRingIndex<NETCLONE_RX_RING;RxRingIndex++)
+          if(RxRing[RxRingIndex].Event!=NULL)
+            gBS->CloseEvent(RxRing[RxRingIndex].Event);
+        FreePool(RxRing);
       }
-      FreePool(RxRing);
+      else
+        Print(L"RX_INIT_FAILURE_STORAGE_RETAINED=%r (no use-after-free)\n",Quiesce);
     }
     FreePool(ReorderValid);
     FreePool(ReorderSize);
@@ -14378,7 +14445,16 @@ ExitRun:
     gBS->CloseEvent(PumpEvent);
     PumpEvent = NULL;
   }
-  if (Tank.AllocBase != 0 && Tank.AllocPages != 0)
+  /* The timer no longer reposts packets. Explicitly cancel outstanding
+   * UDP4 RX before destroying event callbacks, ring storage, or RAM tank. */
+  if(RxRing!=NULL)
+  {
+    EFI_STATUS RxStop=NetCloneRxRingQuiesce(Udp4,RxRing,RxRingCount);
+    RxSafeToFree=!EFI_ERROR(RxStop);
+    if(EFI_ERROR(RxStop)) Status=RxStop;
+  }
+  else RxSafeToFree=TRUE;
+  if (RxSafeToFree && Tank.AllocBase != 0 && Tank.AllocPages != 0)
   {
     (VOID) gBS->FreePages(Tank.AllocBase, Tank.AllocPages);
     ZeroMem(&Tank, sizeof(Tank));
@@ -14515,18 +14591,18 @@ ExitRun:
     FastNvmeClose(&gFastNvme);
     gFastNvmeReady = FALSE;
   }
-  if (RxRing != NULL)
+  if (RxRing != NULL && RxSafeToFree)
   {
     UINTN I;
-    for (I = 0; I < RxRingCount; I++)
+    for (I = 0; I < NETCLONE_RX_RING; I++)
     {
       if (RxRing[I].Event != NULL)
-      {
         gBS->CloseEvent(RxRing[I].Event);
-      }
     }
     FreePool(RxRing);
   }
+  else if(RxRing != NULL)
+    Print(L"RX_TEARDOWN_LIFETIME_RETAINED: firmware owns pending token(s)\n");
   if (ReorderValid != NULL)
     FreePool(ReorderValid);
   if (ReorderSize != NULL)

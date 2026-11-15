@@ -1346,6 +1346,16 @@ def main() -> int:
         or not raw_fixture_without_gpt
         or "BOOT_FORENSIC_DEEP_SKIPPED_INVALID_GPT" in forensic_logs
     )
+    # A firmware-owned UDP4 receive token must be canceled before the
+    # application frees its event notification context, otherwise OVMF can
+    # fault later in the provisioning or read-only audit path.
+    rx_teardown_ok = all(
+        "RX_TEARDOWN_OK" in p.read_text(encoding="utf-8", errors="ignore")
+        for p in contract_clients
+    ) if 'contract_clients' in locals() else all(
+        "RX_TEARDOWN_OK" in p.read_text(encoding="utf-8", errors="ignore")
+        for p in ([client1_log] + ([client2_log] if args.clients == 2 else []))
+    )
 
     # The native UEFI client must not accept an unqualified EOF.
     # This test uses a raw image; its expanded byte count is its file length.
@@ -1424,7 +1434,7 @@ def main() -> int:
     )
     success = (
         (run_error is None) and integrity_ok and forensic_full_ok
-        and forensic_preflight_safe and logs_ok
+        and forensic_preflight_safe and rx_teardown_ok and logs_ok
         and stream_length_announced and firmware_source_digest_ok and zero_marker_ok
         and midstream_disk_writes_ok and async_ok
         and fleet_ui["has_progress"]
@@ -1477,6 +1487,7 @@ def main() -> int:
             "client2_full_disk_audit_sha256": forensic_full_digest,
             "read_only_full_disk_sha_matches_source": forensic_full_ok,
             "read_only_non_gpt_preflight_failed_closed": forensic_preflight_safe,
+            "all_receivers_udp_rx_quiesced": rx_teardown_ok,
         },
         "counters": {
             "server": {k: v for k, v in server_stats.items() if k != "tail"},
