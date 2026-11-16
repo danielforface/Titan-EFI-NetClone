@@ -118,7 +118,6 @@ STATIC EFI_STATUS NcTxPipeWaitRoom(NC_TX_PIPE *Q)
 STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
                                  CONST VOID *Payload,UINT32 Bytes)
 {
-  UINTN Attempt;
   UINT32 Index;
   UINT64 Gen;
   NC_TX_PIPE_SLOT *P;
@@ -153,7 +152,7 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
   P->Token.Packet.TxData=&P->Data;
   P->Token.Status=EFI_NOT_READY;
   Start=NetCloneGetTimeUs();
-  for(Attempt=0u;;Attempt++)
+  for(;;)
   {
     S=Q->Udp4->Transmit(Q->Udp4,&P->Token);
     if(S!=EFI_NOT_READY) break;
