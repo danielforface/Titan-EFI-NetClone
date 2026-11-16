@@ -84,7 +84,9 @@ static UINT32 PendingExpected[32];
 static UINT32 Count,PollCount,CancelCount,FailSubmit;
 static UINT8 Expected[128][NETCLONE_HEADER_SIZE+NETCLONE_SEND_CHUNK_BYTES];
 static UINT32 ExpectedLen[128];
-static UINT32 Accepted;
+static UINT32 Accepted, BusyOnce;
+static BOOLEAN HoldNotify;
+static EFI_UDP4_COMPLETION_TOKEN *DeferredToken;
 static EFI_STATUS MockCreate(UINT32 Type,UINT32 Tpl,void(*Fn)(EFI_EVENT,VOID *),
                               VOID *Ctx,EFI_EVENT *Out) {
   MOCK_EVENT *E=(MOCK_EVENT *)calloc(1,sizeof(*E));
@@ -110,6 +112,7 @@ static VOID EFIAPI NetCloneOnTxComplete(EFI_EVENT Event,VOID *Ctx){
 static EFI_STATUS MockTransmit(EFI_UDP4_PROTOCOL *U,EFI_UDP4_COMPLETION_TOKEN *T){
   UINT32 Length; (void)U;
   if(FailSubmit){FailSubmit=0;return EFI_DEVICE_ERROR;}
+  if(BusyOnce){BusyOnce--;return EFI_NOT_READY;}
   if(Count>=32)return EFI_NOT_READY;
   Length=T->Packet.TxData->DataLength;
   assert(T->Packet.TxData->FragmentCount==1);
@@ -133,7 +136,8 @@ static EFI_STATUS MockPoll(EFI_UDP4_PROTOCOL *U){
   assert(memcmp(T->Packet.TxData->FragmentTable[0].FragmentBuffer,
                 Expected[PendingExpected[Count]],ExpectedLen[PendingExpected[Count]])==0);
   T->Status=EFI_SUCCESS;
-  Ev->Cb(T->Event,Ev->Ctx);
+  if(HoldNotify)DeferredToken=T;
+  else Ev->Cb(T->Event,Ev->Ctx);
   return EFI_SUCCESS;
 }
 static EFI_STATUS MockCancel(EFI_UDP4_PROTOCOL *U,EFI_UDP4_COMPLETION_TOKEN *T){
@@ -153,7 +157,8 @@ static EFI_STATUS NetCloneUdp4CancelAndDrain(EFI_UDP4_PROTOCOL *U,
 }
 #include "../NetClonePkg/NetCloneUdpTxPipeline.h"
 static void Reset(void){memset(&Stats,0,sizeof(Stats));Stats.McastSending=TRUE;
-  Count=PollCount=CancelCount=FailSubmit=Accepted=0;}
+  Count=PollCount=CancelCount=FailSubmit=Accepted=BusyOnce=0;
+  HoldNotify=FALSE;DeferredToken=NULL;}
 int main(void){
   MOCK_BS BS={MockCreate,MockClose,MockStall};
   EFI_UDP4_PROTOCOL U={MockTransmit,MockPoll,MockCancel};
@@ -190,6 +195,23 @@ int main(void){
   assert(NcTxPipeSubmit(Q,&Seq,Payload,sizeof(Payload))==EFI_SUCCESS);
   assert(NcTxPipeClose(&Q,TRUE)!=EFI_SUCCESS);
   assert(CancelCount>=1);
-  puts("TX pipeline native mock: 40 packets, immutable buffers, backpressure, OOO, zero-run, cancel PASS");
+  Reset();Seq=0;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  BusyOnce=1;
+  assert(NcTxPipeSubmit(Q,&Seq,Payload,16u)==EFI_SUCCESS);
+  assert(BusyOnce==0 && Seq==1 && NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
+  Reset();Seq=0;HoldNotify=TRUE;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  assert(NcTxPipeSubmit(Q,&Seq,Payload,16u)==EFI_SUCCESS);
+  (void)NcTxPipePump(Q); (void)NcTxPipePump(Q);
+  assert(DeferredToken!=NULL);
+  assert(Q->Ledger.Active==1u); /* terminal status alone must NOT free memory */
+  {
+    MOCK_EVENT *Ev=(MOCK_EVENT *)DeferredToken->Event;
+    Ev->Cb(DeferredToken->Event,Ev->Ctx);
+  }
+  HoldNotify=FALSE;
+  assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
+  puts("TX pipeline native mock: 40 packets, immutable buffers, OOO, EFI_NOT_READY, deferred callback, cancel PASS");
   return 0;
 }
