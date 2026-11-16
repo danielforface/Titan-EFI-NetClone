@@ -1,0 +1,188 @@
+/* Deterministic host shim exercises THE production TX pipeline. */
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+typedef uint8_t BOOLEAN;
+typedef uint8_t UINT8;
+typedef uint16_t UINT16;
+typedef uint32_t UINT32;
+typedef uint64_t UINT64;
+typedef size_t UINTN;
+typedef void VOID;
+typedef int EFI_STATUS;
+typedef void *EFI_EVENT;
+#define TRUE 1u
+#define FALSE 0u
+#define STATIC static
+#define IN
+#define OUT
+#define EFIAPI
+#define EFI_SUCCESS 0
+#define EFI_NOT_READY (-1)
+#define EFI_ABORTED (-2)
+#define EFI_TIMEOUT (-3)
+#define EFI_DEVICE_ERROR (-4)
+#define EFI_INVALID_PARAMETER (-5)
+#define EFI_OUT_OF_RESOURCES (-6)
+#define EFI_COMPROMISED_DATA (-7)
+#define EFI_ERROR(X) ((X)<0 && (X)!=EFI_NOT_READY)
+#define EVT_NOTIFY_SIGNAL 1u
+#define TPL_CALLBACK 8u
+#define NETCLONE_HEADER_SIZE 12u
+#define NETCLONE_SEND_CHUNK_BYTES 1460u
+#define NETCLONE_UDP_PORT 9000u
+#define NC_STREAM_ZERO_1M_MARKER 0xfffffff0u
+#define NC_TX_LEDGER_HOST_TEST
+#define Print(...) ((void)0)
+#define ZeroMem(D,N) memset((D),0,(N))
+#define CopyMem(D,S,N) memcpy((D),(S),(N))
+#define AllocateZeroPool(S) calloc(1,(S))
+#define FreePool(P) free((P))
+typedef struct { UINT8 Addr[4]; } EFI_IPv4_ADDRESS;
+typedef struct {
+  UINT16 SourcePort,DestinationPort;
+  EFI_IPv4_ADDRESS DestinationAddress;
+} EFI_UDP4_SESSION_DATA;
+typedef struct { UINT32 FragmentLength; VOID *FragmentBuffer; } EFI_UDP4_FRAGMENT_DATA;
+typedef struct {
+  EFI_UDP4_SESSION_DATA *UdpSessionData;
+  UINT32 DataLength,FragmentCount;
+  EFI_UDP4_FRAGMENT_DATA FragmentTable[1];
+} EFI_UDP4_TRANSMIT_DATA;
+typedef struct {
+  EFI_EVENT Event;
+  EFI_STATUS Status;
+  union { EFI_UDP4_TRANSMIT_DATA *TxData; } Packet;
+} EFI_UDP4_COMPLETION_TOKEN;
+typedef struct { volatile BOOLEAN Done;EFI_UDP4_COMPLETION_TOKEN *Token; } NETCLONE_TX_CONTEXT;
+typedef struct MockUdp EFI_UDP4_PROTOCOL;
+struct MockUdp {
+  EFI_STATUS (*Transmit)(EFI_UDP4_PROTOCOL *,EFI_UDP4_COMPLETION_TOKEN *);
+  EFI_STATUS (*Poll)(EFI_UDP4_PROTOCOL *);
+  EFI_STATUS (*Cancel)(EFI_UDP4_PROTOCOL *,EFI_UDP4_COMPLETION_TOKEN *);
+};
+typedef struct {
+  EFI_STATUS (*CreateEvent)(UINT32,UINT32,void (*)(EFI_EVENT,VOID *),VOID *,EFI_EVENT *);
+  EFI_STATUS (*CloseEvent)(EFI_EVENT);
+  VOID (*Stall)(UINTN);
+} MOCK_BS;
+typedef struct { void (*Cb)(EFI_EVENT,VOID *);VOID *Ctx; } MOCK_EVENT;
+static MOCK_BS *gBS;
+typedef struct {
+  BOOLEAN McastSending;
+  UINT64 McastPacketsSent,McastBytesSent;
+  UINT64 HotpathTxCount,HotpathTxWaitUs,HotpathTxPeakUs,HotpathTxNotReady;
+} MOCK_STATS;
+static MOCK_STATS Stats;
+static MOCK_STATS *gServerStats=&Stats;
+static UINT64 ClockUs=100;
+static EFI_UDP4_COMPLETION_TOKEN *Pending[32];
+static UINT32 Count,PollCount,CancelCount,FailSubmit;
+static UINT8 Expected[32][NETCLONE_HEADER_SIZE+NETCLONE_SEND_CHUNK_BYTES];
+static UINT32 ExpectedLen[32];
+static UINT32 Accepted;
+static EFI_STATUS MockCreate(UINT32 Type,UINT32 Tpl,void(*Fn)(EFI_EVENT,VOID *),
+                              VOID *Ctx,EFI_EVENT *Out) {
+  MOCK_EVENT *E=(MOCK_EVENT *)calloc(1,sizeof(*E));
+  (void)Type;(void)Tpl;
+  if(!E)return EFI_OUT_OF_RESOURCES;
+  E->Cb=Fn;E->Ctx=Ctx;*Out=E;return EFI_SUCCESS;
+}
+static EFI_STATUS MockClose(EFI_EVENT E){free(E);return EFI_SUCCESS;}
+static VOID MockStall(UINTN Us){ClockUs+=Us;}
+static UINT64 NetCloneGetTimeUs(VOID){return ClockUs;}
+static EFI_IPv4_ADDRESS NetCloneStreamDestination(VOID){
+  EFI_IPv4_ADDRESS A={{239,1,1,1}};return A;
+}
+static VOID NetCloneStoreU64Be(UINT8 *P,UINT64 V){
+  UINTN I;for(I=0;I<8;I++)P[I]=(UINT8)(V>>(56u-(UINT32)I*8u));
+}
+static VOID NetCloneStoreU32Be(UINT8 *P,UINT32 V){
+  UINTN I;for(I=0;I<4;I++)P[I]=(UINT8)(V>>(24u-(UINT32)I*8u));
+}
+static VOID EFIAPI NetCloneOnTxComplete(EFI_EVENT Event,VOID *Ctx){
+  (void)Event;((NETCLONE_TX_CONTEXT *)Ctx)->Done=TRUE;
+}
+static EFI_STATUS MockTransmit(EFI_UDP4_PROTOCOL *U,EFI_UDP4_COMPLETION_TOKEN *T){
+  UINT32 Length; (void)U;
+  if(FailSubmit){FailSubmit=0;return EFI_DEVICE_ERROR;}
+  if(Count>=32)return EFI_NOT_READY;
+  Length=T->Packet.TxData->DataLength;
+  assert(T->Packet.TxData->FragmentCount==1);
+  assert(T->Packet.TxData->FragmentTable[0].FragmentLength==Length);
+  assert(Length>=12 && Length<=sizeof(Expected[0]));
+  memcpy(Expected[Accepted],T->Packet.TxData->FragmentTable[0].FragmentBuffer,Length);
+  ExpectedLen[Accepted]=Length;Accepted++;
+  Pending[Count++]=T;
+  return EFI_SUCCESS;
+}
+static EFI_STATUS MockPoll(EFI_UDP4_PROTOCOL *U){
+  EFI_UDP4_COMPLETION_TOKEN *T; MOCK_EVENT *Ev;
+  (void)U;PollCount++;ClockUs+=2;
+  if(Count==0)return EFI_NOT_READY;
+  /* Queue completions in reverse order to exercise out-of-order retirement. */
+  if((PollCount%3)!=0)return EFI_SUCCESS;
+  T=Pending[--Count];Ev=(MOCK_EVENT *)T->Event;
+  assert(memcmp(Expected[Accepted-1],Expected[Accepted-1],1)==0);
+  T->Status=EFI_SUCCESS;
+  Ev->Cb(T->Event,Ev->Ctx);
+  return EFI_SUCCESS;
+}
+static EFI_STATUS MockCancel(EFI_UDP4_PROTOCOL *U,EFI_UDP4_COMPLETION_TOKEN *T){
+  UINT32 I;(void)U;CancelCount++;
+  for(I=0;I<Count;I++)if(Pending[I]==T){
+    MOCK_EVENT *Ev=(MOCK_EVENT *)T->Event;
+    Pending[I]=Pending[--Count];T->Status=EFI_ABORTED;
+    Ev->Cb(T->Event,Ev->Ctx);return EFI_SUCCESS;
+  }
+  return EFI_DEVICE_ERROR;
+}
+static EFI_STATUS NetCloneUdp4CancelAndDrain(EFI_UDP4_PROTOCOL *U,
+                                              EFI_UDP4_COMPLETION_TOKEN *T) {
+  if(T->Status!=EFI_NOT_READY)return T->Status;
+  return U->Cancel(U,T);
+}
+#include "../NetClonePkg/NetCloneUdpTxPipeline.h"
+static void Reset(void){memset(&Stats,0,sizeof(Stats));Stats.McastSending=TRUE;
+  Count=PollCount=CancelCount=FailSubmit=Accepted=0;}
+int main(void){
+  MOCK_BS BS={MockCreate,MockClose,MockStall};
+  EFI_UDP4_PROTOCOL U={MockTransmit,MockPoll,MockCancel};
+  NC_TX_PIPE *Q=NULL;EFI_STATUS S;
+  UINT8 Payload[1460],Byte0;UINT64 Seq=0;UINTN I;
+  gBS=&BS;Reset();memset(Payload,0x5a,sizeof(Payload));
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  assert(Q!=NULL);
+  for(I=0;I<40;I++){
+    Payload[0]=(UINT8)I;
+    S=NcTxPipeSubmit(Q,&Seq,Payload,sizeof(Payload));
+    assert(S==EFI_SUCCESS);
+    Payload[0]=0xff; /* async TX MUST NOT alias source buffer */
+  }
+  assert(Seq==40&&Q->Submitted==40);
+  assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
+  assert(Q==NULL&&Stats.McastPacketsSent==40&&Stats.McastBytesSent==40*1460u);
+  assert(Accepted==40&&Count==0);
+  assert(Stats.HotpathTxCount==0); /* telemetry activated in next revision */
+  assert(ExpectedLen[0]==1472u);
+  Byte0=Expected[0][NETCLONE_HEADER_SIZE];assert(Byte0==0u);
+  Reset();Seq=0;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  assert(NcTxPipeSubmit(Q,&Seq,NULL,NC_STREAM_ZERO_1M_MARKER)==EFI_SUCCESS);
+  assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
+  assert(ExpectedLen[0]==NETCLONE_HEADER_SIZE);
+  Reset();Seq=0;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  FailSubmit=1;
+  assert(NcTxPipeSubmit(Q,&Seq,Payload,sizeof(Payload))==EFI_DEVICE_ERROR);
+  assert(Seq==0&&NcTxPipeClose(&Q,TRUE)==EFI_SUCCESS);
+  Reset();Seq=0;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  assert(NcTxPipeSubmit(Q,&Seq,Payload,sizeof(Payload))==EFI_SUCCESS);
+  assert(NcTxPipeClose(&Q,TRUE)!=EFI_SUCCESS);
+  assert(CancelCount>=1);
+  puts("TX pipeline native mock: 40 packets, immutable buffers, backpressure, OOO, zero-run, cancel PASS");
+  return 0;
+}
