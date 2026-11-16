@@ -1,0 +1,52 @@
+/** @file
+ * TITAN transfer hot-path policy and read-only performance arithmetic.
+ * Do not confuse modeled pacing with measured Ethernet link speed.
+ */
+#ifndef NETCLONE_FAST_PATH_H
+#define NETCLONE_FAST_PATH_H
+#ifdef NC_FASTPATH_HOST_TEST
+#include <stdint.h>
+typedef uint32_t UINT32;
+typedef uint64_t UINT64;
+typedef unsigned char BOOLEAN;
+#ifndef TRUE
+#define TRUE 1
+#define FALSE 0
+#endif
+#endif
+#define NC_FASTPATH_CTRL_INTERVAL_PKTS 8ull
+/* Always poll immediately on a signaled RX callback or high RAM pressure.
+ * Otherwise avoid an expensive firmware control UDP4 poll on every data
+ * packet. At ~100MB/s this is still >8k control opportunities/second;
+ * intentional pacing loops continue to service control independently.
+ */
+static inline BOOLEAN NcFastpathControlDue(UINT64 PacketCount,
+                                             BOOLEAN RxPending,
+                                             UINT32 UsedPct)
+{
+  return (BOOLEAN)(RxPending || UsedPct>=75u ||
+                    (PacketCount % NC_FASTPATH_CTRL_INTERVAL_PKTS)==0ull);
+}
+/* Nominal application-payload rate, excluding UDP4 overhead, firmware
+ * scheduling, network link negotiation, retransmissions and storage.
+ * Zero delay is unbounded by the explicit pacer, not an infinite NIC.
+ */
+static inline UINT32 NcFastpathNominalKiBps(UINT32 Payload,
+                                             UINT32 Burst,
+                                             UINT32 PauseUs)
+{
+  UINT64 N;
+  if(PauseUs==0u || Burst==0u || Payload==0u) return 0u;
+  N=((UINT64)Payload*(UINT64)Burst*1000000ull)/(UINT64)PauseUs;
+  N/=1024ull;
+  return N>0xFFFFFFFFull?0xFFFFFFFFu:(UINT32)N;
+}
+static inline UINT32 NcFastpathMeasuredKiBps(UINT64 Bytes,UINT64 TimeUs)
+{
+  UINT64 N;
+  if(TimeUs==0ull) return 0u;
+  /* Divide before multiplication: huge disk images must not overflow. */
+  N=(Bytes/1024ull)*1000000ull/TimeUs;
+  return N>0xFFFFFFFFull?0xFFFFFFFFu:(UINT32)N;
+}
+#endif

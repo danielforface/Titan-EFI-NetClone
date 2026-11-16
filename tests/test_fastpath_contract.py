@@ -1,0 +1,22 @@
+"""Static regression: measured fast path and control-service fairness."""
+from pathlib import Path
+import unittest
+R=Path(__file__).resolve().parents[1]
+S=(R/"NetClonePkg/NetCloneApp.c").read_text(encoding="utf-8")
+P=(R/"NetClonePkg/NetCloneFastPath.h").read_text(encoding="utf-8")
+class Fastpath(unittest.TestCase):
+ def test_measure_and_report_real_stream_phases(self):
+  for text in ("NET_PATH_5S","NET_PHY_INFO negotiatedMbps=UNKNOWN",
+               "HotpathTxWaitUs+=Us","HotpathCtrlUs+=NetCloneGetTimeUs()-ProfileEnterUs",
+               "Stats->HotpathGuiUs+=PaintUs","HotpathPrevSourceUs"):
+   self.assertIn(text,S)
+  self.assertEqual(S.count("Stats->HotpathPaceUs+=(UINT64)EffDelayUs;"),3)
+ def test_rx_fairness_across_three_forward_loops(self):
+  self.assertEqual(S.count("NcFastpathControlDue(PktCounter,CtrlSock->RxDone"),3)
+  self.assertIn("CtrlSock->RxDone",S)
+  self.assertIn("NetCloneUdp4CancelAndDrain",S)
+  self.assertIn("NC_FASTPATH_CTRL_INTERVAL_PKTS 8ull",P)
+ def test_never_fake_phy_speed(self):
+  self.assertIn("UNKNOWN_IN_UEFI_SNP",S)
+  self.assertNotIn("negotiatedMbps=1000",S)
+if __name__=="__main__":unittest.main()

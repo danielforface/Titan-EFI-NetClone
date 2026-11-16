@@ -205,6 +205,7 @@ STATIC CONST CHAR16 *gNcProvisionVar=L"TitanNetCloneJob";
 STATIC BOOLEAN gNcAsyncRequested = FALSE;
 #define NETCLONE_MAX_CONCURRENT_TFTP 64u
 #include "NetCloneGovernor.h"
+#include "NetCloneFastPath.h"
 #include "NetClonePerfTelemetry.h"
 #include "NetCloneProgress.h"
 #include "NetCloneStreamContract.h"
@@ -382,6 +383,10 @@ typedef struct
   UINT64 SourceReadCalls;
   UINT64 SourceReadUs;
   UINT64 SourceReadMaxUs;
+  UINT64 HotpathEpochUs,HotpathTxCount,HotpathTxWaitUs,HotpathTxPeakUs,HotpathTxNotReady;
+  UINT64 HotpathCtrlCount,HotpathCtrlUs,HotpathGuiUs,HotpathPaceUs;
+  UINT64 HotpathPrevTxCount,HotpathPrevTxUs,HotpathPrevCtrlCount,HotpathPrevCtrlUs;
+  UINT64 HotpathPrevGuiUs,HotpathPrevPaceUs,HotpathPrevSourceUs;
   UINT32 McastLastDelayUs;
   UINT32 McastLastBurst;
   EFI_STATUS McastLastStatus;
@@ -1011,7 +1016,9 @@ STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Sta
     {
       UINT64 PaintStart=NetCloneGetTimeUs();
       EFI_STATUS P=NcGuiRenderServer(Stats);
-      if(NetCloneGetTimeUs()-PaintStart>50000ull)
+      UINT64 PaintUs=NetCloneGetTimeUs()-PaintStart;
+      if(Stats->McastSending) Stats->HotpathGuiUs+=PaintUs;
+      if(PaintUs>50000ull)
       {
         gNcGui.ReducedMotion=TRUE;
         gNcGui.NavAnimating=FALSE;
@@ -1612,6 +1619,7 @@ STATIC VOID NetCloneServerServeNacks(
   STATIC UINT64 LastDbgMiss = 0;
   STATIC UINT64 LastDbgRetxTx = 0;
   STATIC UINT64 LastDbgRetxFail = 0;
+  UINT64 ProfileEnterUs=0ull;
 
   if ((TxUdp4 == NULL) || (CtrlSock == NULL) || (CtrlSock->Udp4 == NULL) || (Cache == NULL))
   {
@@ -1619,7 +1627,8 @@ STATIC VOID NetCloneServerServeNacks(
   }
 
   // Keep a real-time-ish tick even while inside long send loops.
-  gServerTickMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
+  ProfileEnterUs=NetCloneGetTimeUs();
+  gServerTickMs = (UINT32)(ProfileEnterUs / 1000ull);
   NetCloneServerPumpBootDuringSend();
   if (Stats != NULL && Stats->McastSending)
   {
@@ -1651,6 +1660,39 @@ STATIC VOID NetCloneServerServeNacks(
             Stats->Governor.WorstLossPermille, Stats->McastLastDelayUs,
             Stats->McastLastBurst, MinDiskKiBps, DiskReports,
             Stats->SourceReadCalls, Stats->SourceReadMaxUs);
+
+      /* Timers measure independent phases; nested calls may overlap.
+       * Measured NIC link speed is not exposed by standard UEFI SNP. */
+      if(Stats->HotpathEpochUs!=0ull)
+      {
+        UINT64 Elapsed=NetCloneGetTimeUs()-Stats->HotpathEpochUs;
+        UINT64 Ntx=Stats->HotpathTxCount-Stats->HotpathPrevTxCount;
+        UINT64 TxUs=Stats->HotpathTxWaitUs-Stats->HotpathPrevTxUs;
+        UINT64 Nc=Stats->HotpathCtrlCount-Stats->HotpathPrevCtrlCount;
+        UINT64 CUs=Stats->HotpathCtrlUs-Stats->HotpathPrevCtrlUs;
+        UINT64 GUs=Stats->HotpathGuiUs-Stats->HotpathPrevGuiUs;
+        UINT64 PUs=Stats->HotpathPaceUs-Stats->HotpathPrevPaceUs;
+        UINT64 RUs=Stats->SourceReadUs-Stats->HotpathPrevSourceUs;
+        Print(L"NET_PATH_5S wallMs=%lu wireKiBs=%u nominalPacerKiBs=%u "
+              L"txPackets=%lu txAvgUs=%lu txPeakUs=%lu txBusyMs=%lu "
+              L"ctrlCalls=%lu ctrlAvgUs=%lu ctrlMs=%lu "
+              L"paceBudgetMs=%lu sourceReadMs=%lu guiPaintMs=%lu "
+              L"txNotReady=%lu phySpeed=UNKNOWN_IN_UEFI_SNP\n",
+              Elapsed/1000ull,Perf.NewDataKiBps,
+              NcFastpathNominalKiBps(NETCLONE_SEND_CHUNK_BYTES,
+                   Stats->McastLastBurst,Stats->McastLastDelayUs),
+              Ntx,Ntx?TxUs/Ntx:0ull,Stats->HotpathTxPeakUs,TxUs/1000ull,
+              Nc,Nc?CUs/Nc:0ull,CUs/1000ull,PUs/1000ull,RUs/1000ull,
+              GUs/1000ull,Stats->HotpathTxNotReady);
+        Stats->HotpathEpochUs=NetCloneGetTimeUs();
+        Stats->HotpathPrevTxCount=Stats->HotpathTxCount;
+        Stats->HotpathPrevTxUs=Stats->HotpathTxWaitUs;
+        Stats->HotpathPrevCtrlCount=Stats->HotpathCtrlCount;
+        Stats->HotpathPrevCtrlUs=Stats->HotpathCtrlUs;
+        Stats->HotpathPrevGuiUs=Stats->HotpathGuiUs;
+        Stats->HotpathPrevPaceUs=Stats->HotpathPaceUs;
+        Stats->HotpathPrevSourceUs=Stats->SourceReadUs;
+      }
     }
   }
 
@@ -1896,6 +1938,11 @@ STATIC VOID NetCloneServerServeNacks(
 
     (VOID) NetCloneCtrlArmReceive(CtrlSock);
     (VOID) CtrlSock->Udp4->Poll(CtrlSock->Udp4);
+  }
+  if(Stats!=NULL && Stats->McastSending)
+  {
+    Stats->HotpathCtrlCount++;
+    Stats->HotpathCtrlUs+=NetCloneGetTimeUs()-ProfileEnterUs;
   }
 }
 
@@ -4095,7 +4142,7 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
   }
   for (Attempt = 0u; Attempt < NC_STREAM_TX_ATTEMPTS; Attempt++)
   {
-    UINT64 BeginUs;
+    UINT64 BeginUs,SubmitStartUs;
     UINTN Spin = 0u;
     EFI_STATUS PollStatus = EFI_NOT_READY;
     ZeroMem(&Token, sizeof(Token));
@@ -4104,9 +4151,12 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
     Token.Packet.TxData = TxData;
     Token.Status = EFI_NOT_READY;
     TxCtx->Token = &Token;
+    SubmitStartUs=NetCloneGetTimeUs();
     Status = Udp4->Transmit(Udp4, &Token);
     if (Status == EFI_NOT_READY)
     {
+      if(gServerStats!=NULL && gServerStats->McastSending)
+        gServerStats->HotpathTxNotReady++;
       gBS->Stall(500u); /* token never queued, safe to retry same sequence */
       continue;
     }
@@ -4126,6 +4176,13 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
     }
     if (Token.Status == EFI_SUCCESS)
     {
+      if(gServerStats!=NULL && gServerStats->McastSending && !Magic)
+      {
+        UINT64 Us=NetCloneGetTimeUs()-SubmitStartUs;
+        gServerStats->HotpathTxCount++;
+        gServerStats->HotpathTxWaitUs+=Us;
+        if(Us>gServerStats->HotpathTxPeakUs) gServerStats->HotpathTxPeakUs=Us;
+      }
       if (gServerStats != NULL && gServerStats->McastSending && !Magic)
       {
         gServerStats->McastPacketsSent++;
@@ -4681,6 +4738,14 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->SourceReadCalls=0ull;
     Stats->SourceReadUs=0ull;
     Stats->SourceReadMaxUs=0ull;
+    Stats->HotpathEpochUs=NetCloneGetTimeUs();
+    Stats->HotpathTxCount=Stats->HotpathTxWaitUs=Stats->HotpathTxPeakUs=0ull;
+    Stats->HotpathTxNotReady=0ull;
+    Stats->HotpathCtrlCount=Stats->HotpathCtrlUs=0ull;
+    Stats->HotpathGuiUs=Stats->HotpathPaceUs=0ull;
+    Stats->HotpathPrevTxCount=Stats->HotpathPrevTxUs=0ull;
+    Stats->HotpathPrevCtrlCount=Stats->HotpathPrevCtrlUs=0ull;
+    Stats->HotpathPrevGuiUs=Stats->HotpathPrevPaceUs=Stats->HotpathPrevSourceUs=0ull;
     MarkedSending = TRUE;
     Print(L"STREAM_TRANSPORT=%s ready_cohort=%u\n",
           Stats->AuthorizedCount == 1u ? L"UNICAST_SINGLE" : L"MULTICAST_FLEET",
@@ -4779,11 +4844,14 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
         if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, Ptr + Offset, This);
         NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
-        NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
-        NetCloneServerMaybeRenderDashboard(Stats);
+        PktCounter++;
+        if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
+              Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
+          NetCloneServerServeNacks(Udp4,CtrlSock,&Retx,Stats);
+        if((PktCounter & 31ull)==0ull)
+          NetCloneServerMaybeRenderDashboard(Stats);
 
         // Adaptive pacing window: adjust early (before a storm grows) based on NACK pressure.
-        PktCounter++;
         if (Stats != NULL && (PktCounter % 256ull) == 0)
         {
           UINT32 NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
@@ -4800,6 +4868,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         // Periodic pause (but keep servicing NACKs during the pause).
         if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
         {
+          if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)EffDelayUs;
           UINTN Pause = EffDelayUs;
           while (Pause != 0)
           {
@@ -4937,9 +5006,10 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
               NetCloneServerMaybeRenderDashboard(Stats);
             }
           }
-          NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
-
           PktCounter++;
+          if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
+                Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
+            NetCloneServerServeNacks(Udp4,CtrlSock,&Retx,Stats);
           if (Stats != NULL && (PktCounter % 256ull) == 0)
           {
             UINT32 NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
@@ -4955,6 +5025,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
           if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
           {
+            if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)EffDelayUs;
             UINTN Pause = EffDelayUs;
             while (Pause != 0)
             {
@@ -5003,9 +5074,10 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
             if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, Ptr + Offset, This);
             NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
-            NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
-
             PktCounter++;
+            if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
+                  Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
+              NetCloneServerServeNacks(Udp4,CtrlSock,&Retx,Stats);
             if (Stats != NULL && (PktCounter % 256ull) == 0)
             {
               UINT32 NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
@@ -5021,6 +5093,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
             if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
             {
+              if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)EffDelayUs;
               UINTN Pause = EffDelayUs;
               while (Pause != 0)
               {
@@ -8458,6 +8531,21 @@ STATIC VOID NetCloneServerPumpBootDuringSend(VOID)
   (VOID)NetCloneServicePxeOnce(Ctx, NowMs);
 }
 
+
+STATIC VOID NcServerPrintNicLinkInfo(IN EFI_HANDLE Controller)
+{
+  EFI_SIMPLE_NETWORK_PROTOCOL *Nic=NULL;
+  EFI_STATUS St=gBS->HandleProtocol(Controller,&gEfiSimpleNetworkProtocolGuid,
+                                   (VOID **)&Nic);
+  if(EFI_ERROR(St)||Nic==NULL||Nic->Mode==NULL)
+    Print(L"NET_PHY_INFO negotiatedMbps=UNKNOWN SNP=UNAVAILABLE_ON_SELECTED_HANDLE\n");
+  else
+    Print(L"NET_PHY_INFO negotiatedMbps=UNKNOWN mediaPresent=%u "
+          L"maxPacketBytes=%u multipleTxSupported=%u "
+          L"(check physical switch port for 100/1000 Mbps)\n",
+          (UINT32)Nic->Mode->MediaPresent,Nic->Mode->MaxPacketSize,
+          (UINT32)Nic->Mode->MultipleTxSupported);
+}
 STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *ImgPath)
 {
   EFI_STATUS Status;
@@ -8564,6 +8652,7 @@ STATIC EFI_STATUS NetCloneRunServerMode(IN EFI_HANDLE ImageHandle, IN EFI_FILE_P
   }
   Controller = Handles[0];
   FreePool(Handles);
+  NcServerPrintNicLinkInfo(Controller);
 
   Status = NetCloneGetLoadedImageBytes(ImageHandle, &BootBase, &BootSize);
   if (EFI_ERROR(Status))

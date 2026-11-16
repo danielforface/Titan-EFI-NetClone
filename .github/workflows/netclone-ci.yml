@@ -51,6 +51,8 @@ jobs:
           /tmp/netclone-governor
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/perf_telemetry_native.c -o /tmp/netclone-perf
           /tmp/netclone-perf
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/fastpath_native.c -o /tmp/netclone-fastpath
+          /tmp/netclone-fastpath
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/stream_contract_native.c -o /tmp/netclone-stream-contract
           /tmp/netclone-stream-contract
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/sparse_eof_native.c -o /tmp/netclone-sparse-eof
