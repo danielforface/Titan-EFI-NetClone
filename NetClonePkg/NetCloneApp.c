@@ -4612,8 +4612,27 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   // This is a content-integrity prerequisite, not sender authentication.
   if (Stats != NULL) { Stats->PreflightHashedBytes = 0ull; Stats->PreflightActive = (BOOLEAN)NcVerifyEnabled(gNcVerification); Stats->ProgressRevision++; }
   if (NcVerifyEnabled(gNcVerification))
-    Status = NetCloneHashExpandedImage(&Mp, IsSparse, ExpandedImageBytes,
-                                       IsSparse ? Hdr.BlockSize : 0u, ExpandedDigest, Stats);
+  {
+    /* QEMU VVFAT and some firmware FAT drivers can return a transient,
+     * internally inconsistent sparse EOF during long sequential reads.
+     * Retry the WHOLE source preflight from a freshly reopened reader,
+     * never just the footer and never by accepting an invalid record.
+     * Streaming performs an independent second SHA pass before EOF. */
+    UINTN PreflightAttempt;
+    for(PreflightAttempt=0u;PreflightAttempt<(IsSparse?2u:1u);PreflightAttempt++)
+    {
+      Status=NetCloneHashExpandedImage(&Mp,IsSparse,ExpandedImageBytes,
+                                      IsSparse?Hdr.BlockSize:0u,ExpandedDigest,Stats);
+      if(!EFI_ERROR(Status))break;
+      if(!IsSparse || Status!=EFI_COMPROMISED_DATA || PreflightAttempt!=0u)
+        break;
+      Print(L"SPARSE_PREFLIGHT_REOPEN_RETRY: first full pass invalid; no data sent\\n");
+      NetCloneServerPumpBootDuringSend();
+      gBS->Stall(100000u);
+    }
+    if(!EFI_ERROR(Status) && PreflightAttempt>0u)
+      Print(L"SPARSE_PREFLIGHT_RECHECK_SUCCESS: clean full pass; send-time SHA remains mandatory\\n");
+  }
   else
   {
     Status = EFI_SUCCESS;
