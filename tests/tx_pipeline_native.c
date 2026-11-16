@@ -80,8 +80,8 @@ static MOCK_STATS *gServerStats=&Stats;
 static UINT64 ClockUs=100;
 static EFI_UDP4_COMPLETION_TOKEN *Pending[32];
 static UINT32 Count,PollCount,CancelCount,FailSubmit;
-static UINT8 Expected[32][NETCLONE_HEADER_SIZE+NETCLONE_SEND_CHUNK_BYTES];
-static UINT32 ExpectedLen[32];
+static UINT8 Expected[128][NETCLONE_HEADER_SIZE+NETCLONE_SEND_CHUNK_BYTES];
+static UINT32 ExpectedLen[128];
 static UINT32 Accepted;
 static EFI_STATUS MockCreate(UINT32 Type,UINT32 Tpl,void(*Fn)(EFI_EVENT,VOID *),
                               VOID *Ctx,EFI_EVENT *Out) {
@@ -125,7 +125,6 @@ static EFI_STATUS MockPoll(EFI_UDP4_PROTOCOL *U){
   /* Queue completions in reverse order to exercise out-of-order retirement. */
   if((PollCount%3)!=0)return EFI_SUCCESS;
   T=Pending[--Count];Ev=(MOCK_EVENT *)T->Event;
-  assert(memcmp(Expected[Accepted-1],Expected[Accepted-1],1)==0);
   T->Status=EFI_SUCCESS;
   Ev->Cb(T->Event,Ev->Ctx);
   return EFI_SUCCESS;
