@@ -183,7 +183,7 @@ jobs:
           for name in ("server_raw.txt", "server_sparse.txt", "server_unicast.txt"):
               text = (pathlib.Path("virtual_lab/logs") / name).read_text(errors="replace")
               assert "TX_PIPE_ACTIVE depth=16" in text, (name, "pipeline not active")
-              m = re.search(r"TX_PIPE_RESULT submitted=(\\d+) completed=(\\d+) maxActive=(\\d+)", text)
+              m = re.search(r"TX_PIPE_RESULT submitted=(\d+) completed=(\d+) maxActive=(\d+)", text)
               assert m, (name, "no terminal TX ledger evidence")
               sent, done, max_active = map(int, m.groups())
               # QEMU Virtio UDP4 may mark TX terminal synchronously inside Transmit.
