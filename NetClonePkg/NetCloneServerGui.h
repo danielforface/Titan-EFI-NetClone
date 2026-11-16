@@ -43,7 +43,8 @@ typedef struct {
   UINT32 ProposedCount;
   UINT32 TftpActive;
   UINT32 FleetCount;
-  UINT32 FlowKbps;
+  UINT32 FlowKbps; /* modeled kilobits/second, not measured */
+  UINT32 RealWireKiBps; /* measured fresh-data KiB/s, sampled every 5 seconds */
   UINT32 PeakBufferPct;
   UINT32 StaleClients;
   UINT32 GovReporting;

@@ -15,7 +15,7 @@ class Fastpath(unittest.TestCase):
   self.assertEqual(S.count("NcFastpathControlDue(PktCounter,CtrlSock->RxDone"),3)
   self.assertIn("CtrlSock->RxDone",S)
   self.assertIn("NetCloneUdp4CancelAndDrain",S)
-  self.assertIn("NC_FASTPATH_CTRL_INTERVAL_PKTS 8ull",P)
+  self.assertIn("NC_FASTPATH_CTRL_INTERVAL_PKTS 1ull",P)
  def test_never_fake_phy_speed(self):
   self.assertIn("UNKNOWN_IN_UEFI_SNP",S)
   self.assertNotIn("negotiatedMbps=1000",S)

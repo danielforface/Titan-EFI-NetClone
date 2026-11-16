@@ -14,11 +14,11 @@ typedef unsigned char BOOLEAN;
 #define FALSE 0
 #endif
 #endif
-#define NC_FASTPATH_CTRL_INTERVAL_PKTS 8ull
+#define NC_FASTPATH_CTRL_INTERVAL_PKTS 1ull /* fail-safe serial control polling */
 /* Always poll immediately on a signaled RX callback or high RAM pressure.
- * Otherwise avoid an expensive firmware control UDP4 poll on every data
- * packet. At ~100MB/s this is still >8k control opportunities/second;
- * intentional pacing loops continue to service control independently.
+ * Control is currently invoked on every data packet. An 8-packet
+ * optimization was rejected after QEMU #220 returned EFI_DEVICE_ERROR;
+ * any future reduction requires independent firmware qualification.
  */
 static inline BOOLEAN NcFastpathControlDue(UINT64 PacketCount,
                                              BOOLEAN RxPending,

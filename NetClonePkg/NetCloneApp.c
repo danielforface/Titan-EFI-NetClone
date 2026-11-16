@@ -400,6 +400,8 @@ typedef struct
   UINT64 NackSuppressed;
   UINT64 FlowFeedbackReports;
   UINT32 FlowKbps;
+  UINT32 MeasuredWireKiBps;
+  UINT32 MeasuredLogicalKiBps;
   UINT64 FleetImageBytes;   // exact expanded source image bytes
   UINT32 ProgressRevision;  // increment on whole-percent station change
   UINT32 LastProgressDrawRevision;
@@ -887,6 +889,7 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
   V.ProposedCount=S->GuiEnteredCount;
   V.TftpActive=(UINT32)S->DashActiveTftp;
   V.FlowKbps=S->FlowKbps;
+  V.RealWireKiBps=S->MeasuredWireKiBps;
   V.PeakBufferPct=S->Governor.PeakBufferPct;
   V.StaleClients=S->Governor.StaleClients;
   V.GovReporting=S->Governor.ReportingClients;
@@ -1640,6 +1643,8 @@ STATIC VOID NetCloneServerServeNacks(
       UINTN PeerSlot;
       UINT32 MinDiskKiBps = 0xFFFFFFFFu;
       UINT32 DiskReports = 0u;
+      Stats->MeasuredWireKiBps=Perf.NewDataKiBps;
+      Stats->MeasuredLogicalKiBps=Perf.LogicalKiBps;
       for (PeerSlot = 0u; PeerSlot < NC_GOV_MAX_PEERS; PeerSlot++)
       {
         NC_GOV_PEER *Peer = &Stats->Governor.Peers[PeerSlot];
@@ -4735,6 +4740,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->McastSends++;
     Stats->McastSending = TRUE;
     NcPerfReset(&Stats->Perf);
+    Stats->MeasuredWireKiBps=0u;
+    Stats->MeasuredLogicalKiBps=0u;
     Stats->SourceReadCalls=0ull;
     Stats->SourceReadUs=0ull;
     Stats->SourceReadMaxUs=0ull;

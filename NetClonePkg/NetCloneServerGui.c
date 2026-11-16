@@ -497,6 +497,8 @@ STATIC VOID NcGuiNetworkPanel(NC_SERVER_GUI *G, CONST NC_GUI_SNAPSHOT *S,
   NcGuiValue(G,X+W/2,Y+75,"TFTP ERRORS",S->TftpErrors,NC_AMBER);
   NcGuiValue(G,X+W/2,Y+99,"NACK RX",S->NackRequests,NC_AMBER);
   NcGuiValue(G,X+W/2,Y+123,"CACHE MISS",S->NackCacheMiss,NC_RED);
+  NcGuiValue(G,X+20,Y+147,"REAL TX KIB/S",S->RealWireKiBps,NC_GREEN);
+  NcGuiValue(G,X+W/2,Y+147,"PACER KBPS",S->FlowKbps,NC_AMBER);
   NcText(G,X+20,Y+H-25,1,"PXE SERVICES CONTINUE WHILE UI IS OPEN",NC_MUTED,58);
 }
 STATIC VOID NcGuiOperationsPanel(NC_SERVER_GUI *G, CONST NC_GUI_SNAPSHOT *S,
@@ -698,7 +700,7 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
           S->TransferFailed||S->Sending||S->Preflight?NC_BG:NC_TEXT,20);
   NcMetric(G,BX,88,CardW,S->Sending?"NEXT WAVE":"RECEIVERS READY",
             S->Sending?S->WaitingCount:S->Ready,"NODES",NC_CYAN);
-  NcMetric(G,BX+CardW+12,88,CardW,"PACING EST.",S->FlowKbps,"KBPS",NC_GREEN);
+  NcMetric(G,BX+CardW+12,88,CardW,"REAL TX",S->RealWireKiBps,"KIB/S",NC_GREEN);
   NcMetric(G,BX+2*(CardW+12),88,CardW,"DATA TX",S->WireBytes>>20,"MIB",NC_AMBER);
   NcRoundRect(G,BX,198,BW,30,8,NC_SURFACE);
   NcText(G,BX+12,208,1,"IMAGE",NC_CYAN,8);

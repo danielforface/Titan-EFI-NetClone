@@ -6,7 +6,7 @@ int main(void)
 {
   UINT64 i;
   for(i=1ull;i<=8000ull;i++)
-    assert(NcFastpathControlDue(i,FALSE,0u)==(i%8ull==0ull));
+    assert(NcFastpathControlDue(i,FALSE,0u));
   assert(NcFastpathControlDue(1ull,TRUE,0u));
   assert(NcFastpathControlDue(3ull,FALSE,95u));
   assert(!NcFastpathControlDue(7ull,FALSE,40u));

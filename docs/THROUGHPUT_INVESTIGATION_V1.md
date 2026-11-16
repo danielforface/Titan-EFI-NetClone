@@ -61,3 +61,9 @@ if iperf3 is available locally.
 
 No claim of higher physical throughput without measurement.
 UEFI specification: https://uefi.org/specs/UEFI/2.10/30_Network_Protocols_UDP_and_MTFTP.html
+
+## Regression evidence
+QEMU #220: Windows/Ubuntu/EDK II PASS, QEMU FAIL as described.
+The reduced control frequency was rejected. The next stage keeps
+measured profiling but does not claim physical acceleration until new
+CI 4/4 and real 1000BASE-T verification are available.
