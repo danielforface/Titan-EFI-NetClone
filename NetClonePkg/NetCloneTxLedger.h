@@ -54,7 +54,7 @@ static inline int NcTxLedgerReserve(NC_TX_LEDGER *L, UINT64 Seq, UINT32 Bytes,
   UINT32 I;
   if(!L || !Index || !Generation || !L->Capacity ||
      L->Capacity>NC_TX_LEDGER_CAPACITY || L->Active>=L->Capacity ||
-     L->NextGeneration==0ull || L->NextGeneration==UINT64_MAX) return 0;
+     L->NextGeneration==0ull || L->NextGeneration==(UINT64)~(UINT64)0) return 0;
   for(I=0u; I<L->Capacity; ++I) if(L->Slots[I].State==NC_TX_SLOT_FREE) {
     NC_TX_LEDGER_SLOT *S=&L->Slots[I];
     S->State=NC_TX_SLOT_RESERVED; S->Generation=L->NextGeneration++;
