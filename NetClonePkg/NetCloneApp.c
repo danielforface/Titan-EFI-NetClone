@@ -4101,6 +4101,8 @@ STATIC EFI_STATUS NetCloneUdp4CancelAndDrain(
   return Token->Status;
 }
 
+#include "NetCloneUdpTxPipeline.h"
+
 STATIC EFI_STATUS NetCloneUdp4SendPacket(
     IN EFI_UDP4_PROTOCOL *Udp4,
     IN EFI_EVENT TxEvent,
@@ -4122,6 +4124,8 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
                              PayloadSize == NC_STREAM_ZERO_1M_MARKER);
   if (Udp4 == NULL || TxEvent == NULL || TxCtx == NULL || InOutSeq == NULL)
     return EFI_INVALID_PARAMETER;
+  if(gNcActiveTxPipe!=NULL)
+    return NcTxPipeSubmit(gNcActiveTxPipe,InOutSeq,Payload,PayloadSize);
   if (!Magic && (PayloadSize > NETCLONE_MAX_PAYLOAD ||
                  (PayloadSize != 0u && Payload == NULL)))
     return EFI_INVALID_PARAMETER;
@@ -4505,6 +4509,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   EFI_EVENT TxEvent;
   NETCLONE_TX_CONTEXT TxCtx;
   UINT64 Seq;
+  NC_TX_PIPE *TxPipe=NULL;
 
   // --- שינוי: באפר ענק לקריאה (1MB) ---
   NETCLONE_BUFFER MegaBuf;
@@ -4825,6 +4830,20 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     }
   }
 
+  /* Optional pipeline (RAW + sparse). Retain the serial transmitter only
+   * if queue/event initialization fails before submitting any packet. */
+  Status=NcTxPipeOpen(Udp4,&TxPipe);
+  if(EFI_ERROR(Status))
+  {
+    Print(L"TX_PIPE_UNAVAILABLE: serial fallback status=%r\\n",Status);
+    Status=EFI_SUCCESS;
+  }
+  else
+  {
+    gNcActiveTxPipe=TxPipe;
+    Print(L"TX_PIPE_ACTIVE depth=%u\\n",(UINT32)NC_TX_PIPE_DEPTH);
+  }
+
   if (!IsSparse)
   {
     /* RAW: while buffer A is in the packet sender, incrementally refill B
@@ -5132,6 +5151,15 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     }
   }
 
+  /* Drain ALL async TX before evaluating source integrity or emitting EOF. */
+  if(TxPipe!=NULL)
+  {
+    EFI_STATUS DrainStatus;
+    gNcActiveTxPipe=NULL;
+    DrainStatus=NcTxPipeClose(&TxPipe,(BOOLEAN)EFI_ERROR(Status));
+    if(EFI_ERROR(DrainStatus) && !EFI_ERROR(Status))Status=DrainStatus;
+  }
+
   // Before emitting EOF, prove the whole expanded source image was read.
   if (!EFI_ERROR(Status) && SentBytes != ExpandedImageBytes)
   {
@@ -5215,6 +5243,13 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   }
 
 EndStreamSend:
+  if(TxPipe!=NULL)
+  {
+    EFI_STATUS DrainStatus;
+    gNcActiveTxPipe=NULL;
+    DrainStatus=NcTxPipeClose(&TxPipe,TRUE);
+    if(EFI_ERROR(DrainStatus) && !EFI_ERROR(Status))Status=DrainStatus;
+  }
   if (!EFI_ERROR(Status) && ((Stats == NULL) || Stats->Verbose))
     Print(L"Done. Total: %lu MiB\n", SentBytes >> 20);
 
