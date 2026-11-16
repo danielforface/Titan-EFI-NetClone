@@ -123,6 +123,8 @@ static void verify_burst_ramps_only_with_uncongested_cohort(void) {
 }
 
 int main(void) {
+  assert(NC_GOV_MIN_DELAY_US==200u);
+  assert(NcGovRateKbps(NC_GOV_MIN_DELAY_US,16u,1460u)==942080u);
   verify_capacity_and_dedupe();
   verify_worst_receiver_caps_rate();
   verify_slow_start_and_recovery();
