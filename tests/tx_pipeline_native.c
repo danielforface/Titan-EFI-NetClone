@@ -80,6 +80,7 @@ static MOCK_STATS Stats;
 static MOCK_STATS *gServerStats=&Stats;
 static UINT64 ClockUs=100;
 static EFI_UDP4_COMPLETION_TOKEN *Pending[32];
+static UINT32 PendingExpected[32];
 static UINT32 Count,PollCount,CancelCount,FailSubmit;
 static UINT8 Expected[128][NETCLONE_HEADER_SIZE+NETCLONE_SEND_CHUNK_BYTES];
 static UINT32 ExpectedLen[128];
@@ -116,6 +117,7 @@ static EFI_STATUS MockTransmit(EFI_UDP4_PROTOCOL *U,EFI_UDP4_COMPLETION_TOKEN *T
   assert(Length>=12 && Length<=sizeof(Expected[0]));
   memcpy(Expected[Accepted],T->Packet.TxData->FragmentTable[0].FragmentBuffer,Length);
   ExpectedLen[Accepted]=Length;Accepted++;
+  PendingExpected[Count]=Accepted-1;
   Pending[Count++]=T;
   return EFI_SUCCESS;
 }
@@ -125,7 +127,11 @@ static EFI_STATUS MockPoll(EFI_UDP4_PROTOCOL *U){
   if(Count==0)return EFI_NOT_READY;
   /* Queue completions in reverse order to exercise out-of-order retirement. */
   if((PollCount%3)!=0)return EFI_SUCCESS;
-  T=Pending[--Count];Ev=(MOCK_EVENT *)T->Event;
+  Count--;
+  T=Pending[Count];Ev=(MOCK_EVENT *)T->Event;
+  assert(T->Packet.TxData->DataLength==ExpectedLen[PendingExpected[Count]]);
+  assert(memcmp(T->Packet.TxData->FragmentTable[0].FragmentBuffer,
+                Expected[PendingExpected[Count]],ExpectedLen[PendingExpected[Count]])==0);
   T->Status=EFI_SUCCESS;
   Ev->Cb(T->Event,Ev->Ctx);
   return EFI_SUCCESS;
@@ -134,7 +140,8 @@ static EFI_STATUS MockCancel(EFI_UDP4_PROTOCOL *U,EFI_UDP4_COMPLETION_TOKEN *T){
   UINT32 I;(void)U;CancelCount++;
   for(I=0;I<Count;I++)if(Pending[I]==T){
     MOCK_EVENT *Ev=(MOCK_EVENT *)T->Event;
-    Pending[I]=Pending[--Count];T->Status=EFI_ABORTED;
+    Count--;Pending[I]=Pending[Count];PendingExpected[I]=PendingExpected[Count];
+    T->Status=EFI_ABORTED;
     Ev->Cb(T->Event,Ev->Ctx);return EFI_SUCCESS;
   }
   return EFI_DEVICE_ERROR;
@@ -161,7 +168,7 @@ int main(void){
     assert(S==EFI_SUCCESS);
     Payload[0]=0xff; /* async TX MUST NOT alias source buffer */
   }
-  assert(Seq==40&&Q->Submitted==40);
+  assert(Seq==40&&Q->Submitted==40&&Q->MaxInflight>1u);
   assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
   assert(Q==NULL&&Stats.McastPacketsSent==40&&Stats.McastBytesSent==40*1460u);
   assert(Accepted==40&&Count==0);
