@@ -186,7 +186,12 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
   P->InFlight=TRUE;
   Q->Submitted++; (*Seq)++;
   if(Q->Ledger.Active>Q->MaxInflight) Q->MaxInflight=Q->Ledger.Active;
-  return NcTxPipePump(Q);
+  /* IMPORTANT: never immediately Poll after every accepted Submit.
+   * Doing so retires each request before the next is queued and silently
+   * turns the otherwise-correct async engine back into a serial sender.
+   * Progress comes from bounded queue backpressure, explicit pacing polls,
+   * and the mandatory pre-EOF / abort drain. */
+  return EFI_SUCCESS;
 }
 STATIC EFI_STATUS NcTxPipeDrain(NC_TX_PIPE *Q,BOOLEAN Abort)
 {
