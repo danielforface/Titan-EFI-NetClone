@@ -18,6 +18,7 @@ typedef struct {
   UINT64 Generation;
   UINT64 Sequence;
   UINT32 DataBytes;
+  UINT64 SubmittedUs;
   BOOLEAN InFlight;
 } NC_TX_PIPE_SLOT;
 typedef struct {
@@ -86,6 +87,11 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
       Q->Completed++;
       if(gServerStats && gServerStats->McastSending)
       {
+        UINT64 Latency=NetCloneGetTimeUs()-P->SubmittedUs;
+        gServerStats->HotpathTxCount++;
+        gServerStats->HotpathTxWaitUs+=Latency;
+        if(Latency>gServerStats->HotpathTxPeakUs)
+          gServerStats->HotpathTxPeakUs=Latency;
         gServerStats->McastPacketsSent++;
         gServerStats->McastBytesSent+=P->DataBytes;
       }
@@ -103,6 +109,7 @@ STATIC EFI_STATUS NcTxPipeWaitRoom(NC_TX_PIPE *Q)
     if(EFI_ERROR(S)) return S;
     if(NetCloneGetTimeUs()-Start>=NC_TX_PIPE_TIMEOUT_US) return EFI_TIMEOUT;
     Q->BusyPolls++;
+    if(gServerStats && gServerStats->McastSending)gServerStats->HotpathTxNotReady++;
     gBS->Stall(10u);
   }
   Q->BusyWaitUs+=NetCloneGetTimeUs()-Start;
@@ -150,6 +157,7 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
   {
     S=Q->Udp4->Transmit(Q->Udp4,&P->Token);
     if(S!=EFI_NOT_READY) break;
+    if(gServerStats && gServerStats->McastSending)gServerStats->HotpathTxNotReady++;
     if(NetCloneGetTimeUs()-Start>=NC_TX_PIPE_TIMEOUT_US)
     { (VOID)NcTxLedgerRelease(&Q->Ledger,Index,Gen);return EFI_TIMEOUT; }
     S=NcTxPipePump(Q);
@@ -167,6 +175,7 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
     /* Firmware accepted submission, so memory must NEVER be freed. */
     for(;;)gBS->Stall(1000000u);
   }
+  P->SubmittedUs=Start;
   P->InFlight=TRUE;
   Q->Submitted++; (*Seq)++;
   if(Q->Ledger.Active>Q->MaxInflight) Q->MaxInflight=Q->Ledger.Active;
