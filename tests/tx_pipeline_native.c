@@ -18,6 +18,7 @@ typedef void *EFI_EVENT;
 #define STATIC static
 #define IN
 #define OUT
+#define CONST const
 #define EFIAPI
 #define EFI_SUCCESS 0
 #define EFI_NOT_READY (-1)
@@ -151,7 +152,7 @@ int main(void){
   EFI_UDP4_PROTOCOL U={MockTransmit,MockPoll,MockCancel};
   NC_TX_PIPE *Q=NULL;EFI_STATUS S;
   UINT8 Payload[1460],Byte0;UINT64 Seq=0;UINTN I;
-  gBS=&BS;Reset();memset(Payload,0x5a,sizeof(Payload));
+  gBS=&BS;Reset();assert(gNcActiveTxPipe==NULL);memset(Payload,0x5a,sizeof(Payload));
   assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
   assert(Q!=NULL);
   for(I=0;I<40;I++){
