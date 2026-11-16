@@ -164,7 +164,7 @@ int main(void){
   assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
   assert(Q==NULL&&Stats.McastPacketsSent==40&&Stats.McastBytesSent==40*1460u);
   assert(Accepted==40&&Count==0);
-  assert(Stats.HotpathTxCount==0); /* telemetry activated in next revision */
+  assert(Stats.HotpathTxCount==40); /* measured terminal completions */
   assert(ExpectedLen[0]==1472u);
   Byte0=Expected[0][NETCLONE_HEADER_SIZE];assert(Byte0==0u);
   Reset();Seq=0;
