@@ -185,7 +185,17 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
   P->SubmittedUs=Start;
   P->InFlight=TRUE;
   Q->Submitted++; (*Seq)++;
-  if(Q->Ledger.Active>Q->MaxInflight) Q->MaxInflight=Q->Ledger.Active;
+  /* Count only firmware PENDING tokens, not unrecycled terminal slots.
+   * An already-completed token still sitting in the ledger is not real
+   * concurrent outstanding work and must not inflate the performance proof. */
+  {
+    UINTN J;
+    UINT64 Pending=0ull;
+    for(J=0u;J<NC_TX_PIPE_DEPTH;J++)
+      if(Q->Slot[J].InFlight && Q->Slot[J].Token.Status==EFI_NOT_READY)
+        Pending++;
+    if(Pending>Q->MaxInflight)Q->MaxInflight=Pending;
+  }
   /* IMPORTANT: never immediately Poll after every accepted Submit.
    * Doing so retires each request before the next is queued and silently
    * turns the otherwise-correct async engine back into a serial sender.
