@@ -125,6 +125,7 @@ jobs:
           build -a X64 -p NetClonePkg/NetClonePkg.dsc -b RELEASE -t GCC5 -n 2
           cp Build/NetClonePkg/RELEASE_GCC5/X64/NetCloneApp.efi "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
           file "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
+          sha256sum "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
       - uses: actions/upload-artifact@v4
         with:
           name: NetCloneApp-X64-UEFI
@@ -167,6 +168,7 @@ jobs:
           python setup_env.py --source-mb 24 --dest-mb 24
           python test_runner.py --no-build --clients 2 --timeout 180 --sparse-image --async-client1
           cp virtual_lab/report.json virtual_lab/report_sparse.json
+          cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_sparse.txt
           python setup_env.py --source-mb 24 --dest-mb 24
           python test_runner.py --no-build --clients 1 --timeout 180
           cp virtual_lab/report.json virtual_lab/report_one_client.json
@@ -174,6 +176,19 @@ jobs:
           grep -q 'TRANSFER_GRANT_RECEIVED' virtual_lab/logs/client_log.txt
           cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_unicast.txt
           cp virtual_lab/logs/client_log.txt virtual_lab/logs/client_unicast.txt
+          # Prove asynchronous data path really ran; serial fallback alone
+          # must not accidentally qualify a change to the new pipeline.
+          python - <<'PY'
+          import pathlib, re
+          for name in ("server_raw.txt", "server_sparse.txt", "server_unicast.txt"):
+              text = (pathlib.Path("virtual_lab/logs") / name).read_text(errors="replace")
+              assert "TX_PIPE_ACTIVE depth=16" in text, (name, "pipeline not active")
+              m = re.search(r"TX_PIPE_RESULT submitted=(\\d+) completed=(\\d+) maxActive=(\\d+)", text)
+              assert m, (name, "no terminal TX ledger evidence")
+              sent, done, max_active = map(int, m.groups())
+              assert sent > 0 and sent == done and 1 <= max_active <= 16, (name, sent, done, max_active)
+              print("TX_PIPE_QEMU_PASS", name, "submitted", sent, "max_active", max_active)
+          PY
           # Independent read-only source-image evidence; never selects a
           # destructive target or triggers a multicast network transfer.
           python setup_env.py --source-mb 24 --dest-mb 24
