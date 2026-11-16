@@ -173,7 +173,7 @@ int main(void){
     assert(S==EFI_SUCCESS);
     Payload[0]=0xff; /* async TX MUST NOT alias source buffer */
   }
-  assert(Seq==40&&Q->Submitted==40&&Q->MaxInflight>1u);
+  assert(Seq==40&&Q->Submitted==40&&Q->MaxInflight==NC_TX_PIPE_DEPTH);
   assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
   assert(Q==NULL&&Stats.McastPacketsSent==40&&Stats.McastBytesSent==40*1460u);
   assert(Accepted==40&&Count==0);
@@ -203,7 +203,7 @@ int main(void){
   Reset();Seq=0;HoldNotify=TRUE;
   assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
   assert(NcTxPipeSubmit(Q,&Seq,Payload,16u)==EFI_SUCCESS);
-  (void)NcTxPipePump(Q); (void)NcTxPipePump(Q);
+  (void)NcTxPipePump(Q); (void)NcTxPipePump(Q); (void)NcTxPipePump(Q);
   assert(DeferredToken!=NULL);
   assert(Q->Ledger.Active==1u); /* terminal status alone must NOT free memory */
   {
