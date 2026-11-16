@@ -4103,6 +4103,22 @@ STATIC EFI_STATUS NetCloneUdp4CancelAndDrain(
 
 #include "NetCloneUdpTxPipeline.h"
 
+/* Bounded control/boot-plane servicing even when data TX queue is full.
+ * The backing stack context lives until the pipeline is fully drained. */
+typedef struct {
+  EFI_UDP4_PROTOCOL *Udp4;
+  NETCLONE_CTRL_SOCKET *Ctrl;
+  NETCLONE_RETX_CACHE *Cache;
+  NETCLONE_SERVER_STATS *Stats;
+} NC_TX_PIPE_SERVICE_CONTEXT;
+STATIC VOID NcTxPipeServeControl(VOID *Opaque)
+{
+  NC_TX_PIPE_SERVICE_CONTEXT *C=(NC_TX_PIPE_SERVICE_CONTEXT *)Opaque;
+  if(C==NULL)return;
+  NetCloneServerPumpBootDuringSend();
+  NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
+}
+
 STATIC EFI_STATUS NetCloneUdp4SendPacket(
     IN EFI_UDP4_PROTOCOL *Udp4,
     IN EFI_EVENT TxEvent,
@@ -4510,6 +4526,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   NETCLONE_TX_CONTEXT TxCtx;
   UINT64 Seq;
   NC_TX_PIPE *TxPipe=NULL;
+  NC_TX_PIPE_SERVICE_CONTEXT TxService;
 
   // --- שינוי: באפר ענק לקריאה (1MB) ---
   NETCLONE_BUFFER MegaBuf;
@@ -4840,6 +4857,12 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   }
   else
   {
+    TxService.Udp4=Udp4;
+    TxService.Ctrl=CtrlSock;
+    TxService.Cache=&Retx;
+    TxService.Stats=Stats;
+    TxPipe->Service=NcTxPipeServeControl;
+    TxPipe->ServiceContext=&TxService;
     gNcActiveTxPipe=TxPipe;
     Print(L"TX_PIPE_ACTIVE depth=%u\\n",(UINT32)NC_TX_PIPE_DEPTH);
   }
