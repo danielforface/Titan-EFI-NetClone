@@ -9,7 +9,16 @@ int main(void)
     assert(NcFastpathControlDue(i,FALSE,0u));
   assert(NcFastpathControlDue(1ull,TRUE,0u));
   assert(NcFastpathControlDue(3ull,FALSE,95u));
-  assert(!NcFastpathControlDue(7ull,FALSE,40u));
+  /* CI #220 rejected relaxed control servicing: serial packet delivery
+   * must continue polling the RX/NACK control path for EVERY packet,
+   * even when there is no signaled callback and memory pressure is low.
+   * This test must track the fail-safe policy, not the reverted 8-packet
+   * experimental optimization.
+   */
+  assert(NcFastpathControlDue(7ull,FALSE,40u));
+  assert(NcFastpathControlDue(8ull,FALSE,40u));
+  assert(NcFastpathControlDue(127ull,FALSE,0u));
+  assert(NcFastpathControlDue(0ull,FALSE,0u));
   assert(NcFastpathNominalKiBps(1460u,4u,1000u)==5703u);
   assert(NcFastpathNominalKiBps(1460u,16u,250u)==91250u);
   assert(NcFastpathNominalKiBps(1460u,4u,0u)==0u);
