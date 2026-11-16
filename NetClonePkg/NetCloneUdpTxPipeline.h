@@ -117,26 +117,29 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
   NC_TX_PIPE_SLOT *P;
   EFI_STATUS S;
   UINT64 Start;
-  if(!Q || !Seq || Bytes>NETCLONE_SEND_CHUNK_BYTES ||
-     (Bytes && !Payload)) return EFI_INVALID_PARAMETER;
+  if(!Q || !Seq ||
+     (Bytes>NETCLONE_SEND_CHUNK_BYTES && Bytes!=NC_STREAM_ZERO_1M_MARKER) ||
+     (Bytes && Bytes!=NC_STREAM_ZERO_1M_MARKER && !Payload))
+    return EFI_INVALID_PARAMETER;
   S=NcTxPipeWaitRoom(Q);
   if(EFI_ERROR(S)) return S;
   if(!NcTxLedgerReserve(&Q->Ledger,*Seq,Bytes,&Index,&Gen)) return EFI_OUT_OF_RESOURCES;
   P=&Q->Slot[Index];
-  P->Generation=Gen;P->Sequence=*Seq;P->DataBytes=Bytes;
+  P->Generation=Gen;P->Sequence=*Seq;P->DataBytes=(Bytes==NC_STREAM_ZERO_1M_MARKER)?0u:Bytes;
   NetCloneStoreU64Be(P->Packet,*Seq);
   NetCloneStoreU32Be(P->Packet+8u,Bytes);
-  if(Bytes) CopyMem(P->Packet+NETCLONE_HEADER_SIZE,Payload,Bytes);
+  if(Bytes && Bytes!=NC_STREAM_ZERO_1M_MARKER)
+    CopyMem(P->Packet+NETCLONE_HEADER_SIZE,Payload,Bytes);
   ZeroMem(&P->Session,sizeof(P->Session));
   P->Session.SourcePort=NETCLONE_UDP_PORT;
   P->Session.DestinationPort=NETCLONE_UDP_PORT;
   P->Session.DestinationAddress=NetCloneStreamDestination();
   ZeroMem(&P->Data,sizeof(P->Data));
   P->Data.UdpSessionData=&P->Session;
-  P->Data.DataLength=NETCLONE_HEADER_SIZE+Bytes;
+  P->Data.DataLength=NETCLONE_HEADER_SIZE+P->DataBytes;
   P->Data.FragmentCount=1u;
   P->Data.FragmentTable[0].FragmentBuffer=P->Packet;
-  P->Data.FragmentTable[0].FragmentLength=NETCLONE_HEADER_SIZE+Bytes;
+  P->Data.FragmentTable[0].FragmentLength=NETCLONE_HEADER_SIZE+P->DataBytes;
   ZeroMem(&P->Token,sizeof(P->Token));
   P->Callback.Done=FALSE;P->Callback.Token=&P->Token;
   P->Token.Event=P->Event;
