@@ -31,6 +31,9 @@ typedef struct {
   UINT64 MaxInflight;
   UINT64 BusyWaitUs;
   UINT64 BusyPolls;
+  UINT64 PumpCalls;
+  VOID (*Service)(VOID *Context);
+  VOID *ServiceContext;
 } NC_TX_PIPE;
 STATIC NC_TX_PIPE *gNcActiveTxPipe = NULL;
 STATIC EFI_STATUS NcTxPipeOpen(EFI_UDP4_PROTOCOL *Udp4, NC_TX_PIPE **Out)
@@ -65,6 +68,9 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
   EFI_STATUS PollStatus;
   if(!Q) return EFI_INVALID_PARAMETER;
   PollStatus=Q->Udp4->Poll(Q->Udp4);
+  Q->PumpCalls++;
+  if(Q->Service && ((Q->PumpCalls & 63ull)==0ull))
+    Q->Service(Q->ServiceContext);
   if(EFI_ERROR(PollStatus) && PollStatus!=EFI_NOT_READY &&
      !EFI_ERROR(Q->Error)) Q->Error=PollStatus;
   for(I=0u;I<NC_TX_PIPE_DEPTH;I++)
@@ -73,7 +79,9 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
     EFI_STATUS Done;
     if(!P->InFlight) continue;
     Done=P->Token.Status;
-    if(Done==EFI_NOT_READY) continue;
+    /* Terminal status alone does not prove EFI event callback has retired.
+     * Never recycle packet memory until completion notification executed. */
+    if(Done==EFI_NOT_READY || !P->Callback.Done) continue;
     if(!NcTxLedgerComplete(&Q->Ledger,(UINT32)I,P->Generation,
                             (int)!EFI_ERROR(Done)) ||
        !NcTxLedgerRelease(&Q->Ledger,(UINT32)I,P->Generation))
