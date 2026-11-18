@@ -75,6 +75,7 @@ typedef struct {
   BOOLEAN McastSending;
   UINT64 McastPacketsSent,McastBytesSent;
   UINT64 HotpathTxCount,HotpathTxWaitUs,HotpathTxPeakUs,HotpathTxNotReady;
+  UINT64 TxApiSubmitUs,TxApiSubmitCalls,TxApiSubmitPeakUs,TxApiPollUs,TxApiPollCalls;
 } MOCK_STATS;
 static MOCK_STATS Stats;
 static MOCK_STATS *gServerStats=&Stats;
