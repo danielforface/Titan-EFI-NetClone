@@ -196,11 +196,7 @@ jobs:
           PY
           # Explain speed using actual firmware counters, not theoretical PHY.
           # The analysis is observation-only and does not relax integrity gates.
-          python tools/diagnose_bottleneck.py \\
-            virtual_lab/logs/server_raw.txt \\
-            virtual_lab/logs/server_sparse.txt \\
-            virtual_lab/logs/server_unicast.txt \\
-            --output virtual_lab/bottleneck_diagnosis.json
+          python tools/diagnose_bottleneck.py virtual_lab/logs/server_raw.txt virtual_lab/logs/server_sparse.txt virtual_lab/logs/server_unicast.txt --output virtual_lab/bottleneck_diagnosis.json
           # Independent read-only source-image evidence; never selects a
           # destructive target or triggers a multicast network transfer.
           python setup_env.py --source-mb 24 --dest-mb 24
