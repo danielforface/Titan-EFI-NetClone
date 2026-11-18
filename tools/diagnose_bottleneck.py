@@ -79,8 +79,21 @@ def diagnose_sample(sample: dict[str, int]) -> dict[str, object]:
 
 def analyze(text: str) -> dict[str, object]:
     samples = []
-    for match in SAMPLE.finditer(text):
+    cores = list(SAMPLE.finditer(text))
+    for index, match in enumerate(cores):
         values = {key: int(value) for key, value in PAIR.findall(match.group(1))}
+        # Firmware prints two short lines because GOP redraw may interleave
+        # a large console Print. Associate the NEXT detail with this core,
+        # never with a later five-second sample.
+        segment_end = cores[index+1].start() if index+1 < len(cores) else len(text)
+        details = re.search(r"NET_CAUSAL_DETAIL_5S[^\\r\\n]*",
+                            text[match.end():segment_end])
+        if details:
+            values.update({k: int(v) for k, v in PAIR.findall(details.group(0))})
+        if "delayUs" in values:
+            values["configuredDelayUs"] = values["delayUs"]
+        if "burst" in values:
+            values["configuredBurst"] = values["burst"]
         samples.append({"raw": values, "assessment": diagnose_sample(values)})
     return {
         "sampleCount": len(samples),
