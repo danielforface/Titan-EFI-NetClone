@@ -31,6 +31,13 @@ static inline BOOLEAN NcFastpathControlDue(UINT64 PacketCount,
  * scheduling, network link negotiation, retransmissions and storage.
  * Zero delay is unbounded by the explicit pacer, not an infinite NIC.
  */
+/* Budget-based pacer: control-plane work already consumes time.
+ * Remaining delay must never exceed the unspent target; otherwise UEFI
+ * Poll/NACK cost gets added on top and creates an artificial speed ceiling. */
+static inline UINT32 NcFastpathPaceRemainingUs(UINT32 BudgetUs,UINT64 ElapsedUs)
+{
+  return ElapsedUs>=(UINT64)BudgetUs?0u:(UINT32)((UINT64)BudgetUs-ElapsedUs);
+}
 static inline UINT32 NcFastpathNominalKiBps(UINT32 Payload,
                                              UINT32 Burst,
                                              UINT32 PauseUs)
