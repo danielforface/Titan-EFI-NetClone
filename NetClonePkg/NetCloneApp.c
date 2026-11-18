@@ -385,6 +385,8 @@ typedef struct
   UINT64 SourceReadMaxUs;
   UINT64 HotpathEpochUs,HotpathTxCount,HotpathTxWaitUs,HotpathTxPeakUs,HotpathTxNotReady;
   UINT64 HotpathCtrlCount,HotpathCtrlUs,HotpathGuiUs,HotpathPaceUs;
+  UINT64 PaceActualUs,PaceStallUs,PaceControlUs,PacePollUs;
+  UINT64 PacePrevActualUs,PacePrevStallUs,PacePrevControlUs,PacePrevPollUs;
   UINT64 HotpathPrevTxCount,HotpathPrevTxUs,HotpathPrevCtrlCount,HotpathPrevCtrlUs;
   UINT64 HotpathPrevGuiUs,HotpathPrevPaceUs,HotpathPrevSourceUs;
   UINT32 McastLastDelayUs;
@@ -1678,6 +1680,10 @@ STATIC VOID NetCloneServerServeNacks(
         UINT64 GUs=Stats->HotpathGuiUs-Stats->HotpathPrevGuiUs;
         UINT64 PUs=Stats->HotpathPaceUs-Stats->HotpathPrevPaceUs;
         UINT64 RUs=Stats->SourceReadUs-Stats->HotpathPrevSourceUs;
+        UINT64 PaceWall=Stats->PaceActualUs-Stats->PacePrevActualUs;
+        UINT64 PaceSleep=Stats->PaceStallUs-Stats->PacePrevStallUs;
+        UINT64 PaceCtrl=Stats->PaceControlUs-Stats->PacePrevControlUs;
+        UINT64 PacePoll=Stats->PacePollUs-Stats->PacePrevPollUs;
         Print(L"NET_PATH_5S wallMs=%lu wireKiBs=%u nominalPacerKiBs=%u "
               L"txPackets=%lu txAvgUs=%lu txPeakUs=%lu txBusyMs=%lu "
               L"ctrlCalls=%lu ctrlAvgUs=%lu ctrlMs=%lu "
@@ -1697,6 +1703,19 @@ STATIC VOID NetCloneServerServeNacks(
         Stats->HotpathPrevGuiUs=Stats->HotpathGuiUs;
         Stats->HotpathPrevPaceUs=Stats->HotpathPaceUs;
         Stats->HotpathPrevSourceUs=Stats->SourceReadUs;
+        Print(L"NET_CAUSAL_5S paceWallMs=%lu paceStallMs=%lu paceControlMs=%lu pacePollMs=%lu "
+              L"configuredDelayUs=%u configuredBurst=%u freshPeers=%u cohort=%u stalledPeers=%u worstLossPm=%u "
+              L"sourceReadMs=%lu guiMs=%lu ctrlMs=%lu txCompletionSumMs=%lu "
+              L"note=SUMS_OVERLAP_NOT_ADDITIVE\\n",
+              PaceWall/1000ull,PaceSleep/1000ull,PaceCtrl/1000ull,PacePoll/1000ull,
+              Stats->McastLastDelayUs,Stats->McastLastBurst,
+              Stats->Governor.ReportingClients,Stats->Governor.ExpectedClients,
+              Stats->Governor.StaleClients,Stats->Governor.WorstLossPermille,
+              RUs/1000ull,GUs/1000ull,CUs/1000ull,TxUs/1000ull);
+        Stats->PacePrevActualUs=Stats->PaceActualUs;
+        Stats->PacePrevStallUs=Stats->PaceStallUs;
+        Stats->PacePrevControlUs=Stats->PaceControlUs;
+        Stats->PacePrevPollUs=Stats->PacePollUs;
       }
     }
   }
@@ -4791,6 +4810,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->HotpathTxNotReady=0ull;
     Stats->HotpathCtrlCount=Stats->HotpathCtrlUs=0ull;
     Stats->HotpathGuiUs=Stats->HotpathPaceUs=0ull;
+    Stats->PaceActualUs=Stats->PaceStallUs=Stats->PaceControlUs=Stats->PacePollUs=0ull;
+    Stats->PacePrevActualUs=Stats->PacePrevStallUs=Stats->PacePrevControlUs=Stats->PacePrevPollUs=0ull;
     Stats->HotpathPrevTxCount=Stats->HotpathPrevTxUs=0ull;
     Stats->HotpathPrevCtrlCount=Stats->HotpathPrevCtrlUs=0ull;
     Stats->HotpathPrevGuiUs=Stats->HotpathPrevPaceUs=Stats->HotpathPrevSourceUs=0ull;
