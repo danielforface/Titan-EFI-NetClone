@@ -9,7 +9,9 @@ BASE = dict(windowMs=5000, wireKiBs=5200, policyKiBs=5703, freshPeers=28,
             cohort=28, configuredBurst=4, configuredDelayUs=1000,
             paceWallMs=3000, paceStallMs=1400, paceControlMs=900,
             pacePollMs=700, sourceReadMs=100, ctrlMs=1000,
-            guiMs=100, txCompletionSumMs=4000)
+            guiMs=100, txCompletionSumMs=4000, txSubmitMs=300,
+            txSubmitCalls=4000, txSubmitPeakUs=350,
+            txQueuePollMs=150, txQueuePollCalls=250)
 
 class TestCausalDiagnosis(unittest.TestCase):
     def test_missing_one_report_identifies_gate(self):
@@ -28,6 +30,12 @@ class TestCausalDiagnosis(unittest.TestCase):
                              "sourceReadMs": 2250})
         self.assertIn("PACER_UDP_POLL_COST_SIGNIFICANT", x["observations"])
         self.assertIn("SOURCE_READ_COST_SIGNIFICANT", x["observations"])
+
+    def test_firmware_tx_call_attribution(self):
+        x = diagnose_sample({**BASE, "txSubmitMs": 2400,
+                             "txQueuePollMs": 2100})
+        self.assertIn("FIRMWARE_TRANSMIT_CALL_COST_SIGNIFICANT", x["observations"])
+        self.assertIn("FIRMWARE_TX_QUEUE_POLL_COST_SIGNIFICANT", x["observations"])
 
     def test_missing_samples_fail_to_claim_causation(self):
         self.assertEqual(analyze("normal preflight\n")["status"],
