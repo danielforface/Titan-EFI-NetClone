@@ -39,6 +39,26 @@ static void fresh_feedback(UINT32 Fleet) {
   printf("FEEDBACK_HEALTHY fleet=%u delayUs=%u burst=%u nominalPayloadKiBps=%u\n",
          Fleet,d,b,NcFastpathNominalKiBps(1460u,b,d));
 }
+static void one_missing_in_28(void) {
+  UINT32 t,i,b=4u;
+  UINT64 seq=1000ull;
+  NcGovInit(&G,1000u,28u,1000u);
+  /* 27 machines look excellent; ONE missing report keeps global
+   * multicast burst clamped to four under the current safety policy. */
+  for(t=1500u;t<=12000u;t+=250u) {
+    seq+=256ull;
+    for(i=1u;i<=27u;i++)
+      assert(NcGovReport(&G,i,t,seq,5u,0u));
+    (void)NcGovTune(&G,t);
+    b=NcGovTuneBurst(&G,t,b);
+    assert(b==4u);
+  }
+  assert(G.ReportingClients==27u && G.StaleClients==1u);
+  assert(G.DelayUs>1000u);
+  printf("ONE_STALE_OF_28 reports=%u stale=%u delayUs=%u burst=%u nominalKiBps=%u\\n",
+         G.ReportingClients,G.StaleClients,G.DelayUs,b,
+         NcFastpathNominalKiBps(1460u,b,G.DelayUs));
+}
 int main(void) {
   const UINT32 nominal=NcFastpathNominalKiBps(1460u,4u,1000u);
   const UINT32 theoretical=(UINT32)((4ull*1460ull*1000000ull)/(1000ull*1024ull));
@@ -46,6 +66,7 @@ int main(void) {
   /* One multicast stream, irrespective of READY cohort size. */
   printf("PACE_BASELINE payloadBytes=1460 burst=4 delayUs=1000 nominalKiBps=%u\n",nominal);
   absent_feedback(1u);absent_feedback(28u);
+  one_missing_in_28();
   fresh_feedback(1u);fresh_feedback(28u);
   /* A 5s real-world observation of 0.7-7 MiB/s cannot be explained
    * by theoretical PHY capacity alone: we need separate measured time
