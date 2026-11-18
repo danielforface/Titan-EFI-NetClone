@@ -86,7 +86,7 @@ def analyze(text: str) -> dict[str, object]:
         # a large console Print. Associate the NEXT detail with this core,
         # never with a later five-second sample.
         segment_end = cores[index+1].start() if index+1 < len(cores) else len(text)
-        details = re.search(r"NET_CAUSAL_DETAIL_5S[^\\r\\n]*",
+        details = re.search(r"NET_CAUSAL_DETAIL_5S[^\r\n]*",
                             text[match.end():segment_end])
         if details:
             values.update({k: int(v) for k, v in PAIR.findall(details.group(0))})
