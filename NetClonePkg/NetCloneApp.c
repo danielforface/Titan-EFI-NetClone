@@ -14073,7 +14073,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         if(LastPressureLogUs==0ull || Stamp-LastPressureLogUs>=5000000ull)
         {
           LastPressureLogUs=Stamp;
-          Print(L"CLIENT_PRESSURE_5S actualUsedPct=%u tankPct=%u diskStagePct=%u reorderPct=%u blockIo2InFlight=%u committedMiB=%lu\\n",
+          Print(L"CLIENT_PRESSURE_5S actualUsedPct=%u tankPct=%u diskStagePct=%u reorderPct=%u blockIo2InFlight=%u committedMiB=%lu\n",
               NcGovMin(UsedPct,100u),TankPct,DiskBufPct,ReorderPct,
               (UINT32)AsyncDisk.InFlight,BytesWritten>>20);
         }
