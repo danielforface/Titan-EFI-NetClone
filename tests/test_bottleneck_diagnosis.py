@@ -37,6 +37,25 @@ class TestCausalDiagnosis(unittest.TestCase):
         self.assertIn("FIRMWARE_TRANSMIT_CALL_COST_SIGNIFICANT", x["observations"])
         self.assertIn("FIRMWARE_TX_QUEUE_POLL_COST_SIGNIFICANT", x["observations"])
 
+    def test_short_firmware_lines_survive_gop_interleaving(self):
+        core_keys = ("windowMs", "wireKiBs", "policyKiBs",
+                     "paceWallMs", "paceStallMs", "paceControlMs", "pacePollMs",
+                     "freshPeers", "cohort", "stalledPeers")
+        detail_keys = ("sourceReadMs", "guiMs", "ctrlMs", "txCompletionSumMs",
+                       "txSubmitMs", "txSubmitCalls", "txSubmitPeakUs",
+                       "txQueuePollMs", "txQueuePollCalls")
+        core = "NET_CAUSAL_5S " + " ".join(
+            f"{key}={BASE.get(key, 0)}" for key in core_keys
+        )
+        detail = "NET_CAUSAL_DETAIL_5S delayUs=1000 burst=4 worstLossPm=0 " + " ".join(
+            f"{key}={BASE[key]}" for key in detail_keys
+        )
+        sample = analyze(core + "\\n" + "\\x1b[01;01HGRAPHICS\\n" + detail + "\\n")
+        self.assertEqual(sample["sampleCount"], 1)
+        assessment = sample["samples"][0]["assessment"]
+        self.assertNotEqual(assessment["confidence"], "INSUFFICIENT")
+        self.assertEqual(assessment["wireKiBs"], 5200)
+
     def test_missing_samples_fail_to_claim_causation(self):
         self.assertEqual(analyze("normal preflight\n")["status"],
                          "NO_CAUSAL_SAMPLES")
