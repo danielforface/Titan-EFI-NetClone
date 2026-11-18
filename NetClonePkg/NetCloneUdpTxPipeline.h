@@ -67,7 +67,15 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
   UINTN I;
   EFI_STATUS PollStatus;
   if(!Q) return EFI_INVALID_PARAMETER;
-  PollStatus=Q->Udp4->Poll(Q->Udp4);
+  {
+    UINT64 Begin=NetCloneGetTimeUs();
+    PollStatus=Q->Udp4->Poll(Q->Udp4);
+    if(gServerStats && gServerStats->McastSending)
+    {
+      gServerStats->TxApiPollUs+=NetCloneGetTimeUs()-Begin;
+      gServerStats->TxApiPollCalls++;
+    }
+  }
   Q->PumpCalls++;
   if(Q->Service && ((Q->PumpCalls & 63ull)==0ull))
     Q->Service(Q->ServiceContext);
@@ -162,7 +170,18 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
   Start=NetCloneGetTimeUs();
   for(;;)
   {
-    S=Q->Udp4->Transmit(Q->Udp4,&P->Token);
+    {
+      UINT64 Begin=NetCloneGetTimeUs();
+      S=Q->Udp4->Transmit(Q->Udp4,&P->Token);
+      if(gServerStats && gServerStats->McastSending)
+      {
+        UINT64 Cost=NetCloneGetTimeUs()-Begin;
+        gServerStats->TxApiSubmitUs+=Cost;
+        gServerStats->TxApiSubmitCalls++;
+        if(Cost>gServerStats->TxApiSubmitPeakUs)
+          gServerStats->TxApiSubmitPeakUs=Cost;
+      }
+    }
     if(S!=EFI_NOT_READY) break;
     if(gServerStats && gServerStats->McastSending)gServerStats->HotpathTxNotReady++;
     if(NetCloneGetTimeUs()-Start>=NC_TX_PIPE_TIMEOUT_US)
