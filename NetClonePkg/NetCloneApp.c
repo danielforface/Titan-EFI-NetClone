@@ -4527,7 +4527,39 @@ STATIC BOOLEAN NetCloneCohortFullyFlushed(IN CONST NETCLONE_SERVER_STATS *S)
   return TRUE;
 }
 
-// החלף את הפונקציה הקיימת בקוד המשודרג הזה:
+/* Exact wall-time attribution for voluntary pacing. Keep service
+ * frequency and order identical to the certified 28-client implementation:
+ * one NACK service, one UDP Poll, one Stall per 200us pacing quantum.
+ * This is diagnostic only; it does not raise the transmission rate. */
+STATIC VOID NcStreamMeasuredPace(
+    IN EFI_UDP4_PROTOCOL *Udp4,
+    IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
+    IN NETCLONE_RETX_CACHE *Cache,
+    IN OUT NETCLONE_SERVER_STATS *Stats,
+    IN UINTN DelayUs)
+{
+  UINT64 WholeBegin=NetCloneGetTimeUs();
+  UINTN Remaining=DelayUs;
+  if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)DelayUs;
+  while(Remaining!=0u)
+  {
+    UINTN Step=Remaining>200u?200u:Remaining;
+    UINT64 Beg=NetCloneGetTimeUs();
+    NetCloneServerServeNacks(Udp4,CtrlSock,Cache,Stats);
+    if(Stats!=NULL) Stats->PaceControlUs+=NetCloneGetTimeUs()-Beg;
+    Beg=NetCloneGetTimeUs();
+    (VOID)Udp4->Poll(Udp4);
+    if(Stats!=NULL) Stats->PacePollUs+=NetCloneGetTimeUs()-Beg;
+    Beg=NetCloneGetTimeUs();
+    gBS->Stall(Step);
+    if(Stats!=NULL) Stats->PaceStallUs+=NetCloneGetTimeUs()-Beg;
+    Remaining-=Step;
+  }
+  if(Stats!=NULL) Stats->PaceActualUs+=NetCloneGetTimeUs()-WholeBegin;
+}
+
+/* Send-path body is intentionally unchanged; all RAW and sparse
+ * pacing sites now share identical causal instrumentation. */
 STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     IN EFI_UDP4_PROTOCOL *Udp4,
     IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
@@ -4957,18 +4989,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         // Periodic pause (but keep servicing NACKs during the pause).
         if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
         {
-          if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)EffDelayUs;
-          UINTN Pause = EffDelayUs;
-          while (Pause != 0)
-          {
-            NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
-            (VOID) Udp4->Poll(Udp4);
-            {
-              UINTN Step = (Pause > 200u) ? 200u : Pause;
-              gBS->Stall(Step);
-              Pause -= Step;
-            }
-          }
+          NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,EffDelayUs);
         }
 
         /* Cooperative read-ahead: do a small amount of source I/O every
@@ -5114,18 +5135,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
           if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
           {
-            if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)EffDelayUs;
-            UINTN Pause = EffDelayUs;
-            while (Pause != 0)
-            {
-              NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
-              (VOID) Udp4->Poll(Udp4);
-              {
-                UINTN Step = (Pause > 200u) ? 200u : Pause;
-                gBS->Stall(Step);
-                Pause -= Step;
-              }
-            }
+            NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,EffDelayUs);
           }
 
           SentBytes += This;
@@ -5182,18 +5192,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
             if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
             {
-              if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)EffDelayUs;
-              UINTN Pause = EffDelayUs;
-              while (Pause != 0)
-              {
-                NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
-                (VOID) Udp4->Poll(Udp4);
-                {
-                  UINTN Step = (Pause > 200u) ? 200u : Pause;
-                  gBS->Stall(Step);
-                  Pause -= Step;
-                }
-              }
+              NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,EffDelayUs);
             }
 
             SentBytes += This;
