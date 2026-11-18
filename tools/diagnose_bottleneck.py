@@ -29,6 +29,7 @@ def diagnose_sample(sample: dict[str, int]) -> dict[str, object]:
         "configuredBurst", "configuredDelayUs", "paceWallMs",
         "paceStallMs", "paceControlMs", "pacePollMs", "sourceReadMs",
         "ctrlMs", "guiMs", "txCompletionSumMs",
+        "txSubmitMs", "txSubmitCalls", "txSubmitPeakUs", "txQueuePollMs", "txQueuePollCalls",
     )
     missing = sorted(set(required) - sample.keys())
     if missing or width <= 0 or cohort <= 0:
@@ -48,6 +49,10 @@ def diagnose_sample(sample: dict[str, int]) -> dict[str, object]:
         observations.append("PACER_UDP_POLL_COST_SIGNIFICANT")
     if sample["paceControlMs"] * 4 > width:
         observations.append("PACER_CONTROL_COST_SIGNIFICANT")
+    if sample["txSubmitMs"] * 4 > width:
+        observations.append("FIRMWARE_TRANSMIT_CALL_COST_SIGNIFICANT")
+    if sample["txQueuePollMs"] * 4 > width:
+        observations.append("FIRMWARE_TX_QUEUE_POLL_COST_SIGNIFICANT")
     if sample["sourceReadMs"] * 4 > width:
         observations.append("SOURCE_READ_COST_SIGNIFICANT")
     if sample["guiMs"] * 4 > width:
@@ -67,6 +72,8 @@ def diagnose_sample(sample: dict[str, int]) -> dict[str, object]:
         "pacingWallFractionPct": round(sample["paceWallMs"] * 100 / width, 1),
         "pacingControlFractionPct": round(sample["paceControlMs"] * 100 / width, 1),
         "pacingPollFractionPct": round(sample["pacePollMs"] * 100 / width, 1),
+        "firmwareSubmitFractionPct": round(sample["txSubmitMs"] * 100 / width, 1),
+        "firmwareQueuePollFractionPct": round(sample["txQueuePollMs"] * 100 / width, 1),
     }
 
 
