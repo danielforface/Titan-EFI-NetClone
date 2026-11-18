@@ -19,6 +19,14 @@ int main(void)
   assert(NcFastpathControlDue(8ull,FALSE,40u));
   assert(NcFastpathControlDue(127ull,FALSE,0u));
   assert(NcFastpathControlDue(0ull,FALSE,0u));
+  /* Old code slept 1000us plus service work; new budget includes it. */
+  assert(NcFastpathPaceRemainingUs(1000u,0ull)==1000u);
+  assert(NcFastpathPaceRemainingUs(1000u,350ull)==650u);
+  assert(NcFastpathPaceRemainingUs(1000u,1000ull)==0u);
+  assert(NcFastpathPaceRemainingUs(1000u,1300ull)==0u);
+  assert(NcFastpathPaceRemainingUs(200u,250ull)==0u);
+  assert(NcFastpathPaceRemainingUs(20000u,10000ull)==10000u);
+  assert(NcFastpathPaceRemainingUs(0u,0ull)==0u);
   assert(NcFastpathNominalKiBps(1460u,4u,1000u)==5703u);
   assert(NcFastpathNominalKiBps(1460u,16u,250u)==91250u);
   assert(NcFastpathNominalKiBps(1460u,4u,0u)==0u);
