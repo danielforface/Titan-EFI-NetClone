@@ -194,6 +194,13 @@ jobs:
               assert sent > 0 and sent == done and 0 <= max_active <= 16, (name, sent, done, max_active)
               print("TX_PIPE_QEMU_PASS", name, "submitted", sent, "max_active", max_active)
           PY
+          # Explain speed using actual firmware counters, not theoretical PHY.
+          # The analysis is observation-only and does not relax integrity gates.
+          python tools/diagnose_bottleneck.py \\
+            virtual_lab/logs/server_raw.txt \\
+            virtual_lab/logs/server_sparse.txt \\
+            virtual_lab/logs/server_unicast.txt \\
+            --output virtual_lab/bottleneck_diagnosis.json
           # Independent read-only source-image evidence; never selects a
           # destructive target or triggers a multicast network transfer.
           python setup_env.py --source-mb 24 --dest-mb 24
@@ -209,6 +216,7 @@ jobs:
             virtual_lab/report_sparse.json
             virtual_lab/report_one_client.json
             virtual_lab/report_image_hash.json
+            virtual_lab/bottleneck_diagnosis.json
             virtual_lab/logs/*.txt
             virtual_lab/logs/*.ppm
           if-no-files-found: ignore
