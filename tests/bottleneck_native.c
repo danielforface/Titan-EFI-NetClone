@@ -59,6 +59,34 @@ static void one_missing_in_28(void) {
          G.ReportingClients,G.StaleClients,G.DelayUs,b,
          NcFastpathNominalKiBps(1460u,b,G.DelayUs));
 }
+static void fake_async_pressure_destroys_rate(void) {
+  UINT32 t,i,b=4u;
+  UINT64 seq=0ull;
+  NcGovInit(&G,1000u,28u,1000u);
+  for(t=1250u;t<=12000u;t+=250u) {
+    seq+=256ull;
+    for(i=1u;i<=28u;i++)
+      assert(NcGovReport(&G,i,t,seq,65u,0u));
+    (void)NcGovTune(&G,t);
+    b=NcGovTuneBurst(&G,t,b);
+  }
+  assert(G.ReportingClients==28u && G.StaleClients==0u);
+  assert(G.DelayUs==NC_GOV_MAX_DELAY_US && b==4u);
+  printf("BUG_REPRO_BLOCKIO2_FAKE_65PCT delayUs=%u burst=%u nominalPayloadKiBps=%u\\n",
+      G.DelayUs,b,NcFastpathNominalKiBps(1460u,b,G.DelayUs));
+  NcGovInit(&G,1000u,28u,1000u);
+  seq=0ull;b=4u;
+  for(t=1250u;t<=30000u;t+=250u) {
+    seq+=256ull;
+    for(i=1u;i<=28u;i++)
+      assert(NcGovReport(&G,i,t,seq,5u,0u));
+    (void)NcGovTune(&G,t);
+    b=NcGovTuneBurst(&G,t,b);
+  }
+  assert(G.DelayUs==NC_GOV_MIN_DELAY_US && b==16u);
+  printf("FIX_REAL_5PCT_28_CLIENTS delayUs=%u burst=%u nominalPayloadKiBps=%u\\n",
+      G.DelayUs,b,NcFastpathNominalKiBps(1460u,b,G.DelayUs));
+}
 int main(void) {
   const UINT32 nominal=NcFastpathNominalKiBps(1460u,4u,1000u);
   const UINT32 theoretical=(UINT32)((4ull*1460ull*1000000ull)/(1000ull*1024ull));
@@ -67,6 +95,7 @@ int main(void) {
   printf("PACE_BASELINE payloadBytes=1460 burst=4 delayUs=1000 nominalKiBps=%u\n",nominal);
   absent_feedback(1u);absent_feedback(28u);
   one_missing_in_28();
+  fake_async_pressure_destroys_rate();
   fresh_feedback(1u);fresh_feedback(28u);
   /* A 5s real-world observation of 0.7-7 MiB/s cannot be explained
    * by theoretical PHY capacity alone: we need separate measured time
