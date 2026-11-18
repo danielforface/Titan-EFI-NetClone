@@ -14039,12 +14039,15 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
          NetCloneGetTimeUs() - LastFeedbackSentUs >= 200000ull))
     {
       UINT64 TankBytes = (Tank.Capacity != 0) ? NetCloneTankUsedBytes(&Tank) : 0u;
-      UINT32 UsedPct = (Tank.Capacity != 0) ?
+      UINT32 TankPct = (Tank.Capacity != 0) ?
           (UINT32)((TankBytes * 100ull) / Tank.Capacity) : 0u;
+      UINT32 DiskBufPct = 0u;
+      UINT32 ReorderPct = 0u;
+      UINT32 UsedPct = TankPct;
       if (NetBuf != NULL && NetBuf->Size != 0)
       {
-        UINT32 DiskBufPct = (UINT32)(((UINT64)DiskOffset * 100ull) / NetBuf->Size);
-        UsedPct = NcGovMax(UsedPct, DiskBufPct);
+        DiskBufPct=(UINT32)(((UINT64)DiskOffset * 100ull) / NetBuf->Size);
+        UsedPct=NcGovMax(UsedPct,DiskBufPct);
       }
       /* An in-flight BlockIo2 write is NORMAL asynchronous operation, not
        * evidence of pressure. Reporting a fabricated 65% on every 200ms
@@ -14059,8 +14062,21 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         UINTN Slot, Backlogged = 0u;
         for (Slot = 0u; Slot < NETCLONE_RX_REORDER_WINDOW; Slot++)
           if (ReorderValid[Slot]) Backlogged++;
-        UsedPct = NcGovMax(UsedPct,
-                (UINT32)(Backlogged * 100u / NETCLONE_RX_REORDER_WINDOW));
+        ReorderPct=(UINT32)(Backlogged * 100u / NETCLONE_RX_REORDER_WINDOW);
+        UsedPct=NcGovMax(UsedPct,ReorderPct);
+      }
+      /* One physical 5s sample of the feedback *inputs*, independent of
+       * the server's pacing model. No per-packet logging or disk writes. */
+      {
+        STATIC UINT64 LastPressureLogUs=0ull;
+        UINT64 Stamp=NetCloneGetTimeUs();
+        if(LastPressureLogUs==0ull || Stamp-LastPressureLogUs>=5000000ull)
+        {
+          LastPressureLogUs=Stamp;
+          Print(L"CLIENT_PRESSURE_5S actualUsedPct=%u tankPct=%u diskStagePct=%u reorderPct=%u blockIo2InFlight=%u committedMiB=%lu\\n",
+              NcGovMin(UsedPct,100u),TankPct,DiskBufPct,ReorderPct,
+              (UINT32)AsyncDisk.InFlight,BytesWritten>>20);
+        }
       }
       /* Both the console and graphics show live packet/repair counts, not
        * merely percentage of bytes committed. Sample disk rate over one
