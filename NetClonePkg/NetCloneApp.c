@@ -14046,8 +14046,13 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         UINT32 DiskBufPct = (UINT32)(((UINT64)DiskOffset * 100ull) / NetBuf->Size);
         UsedPct = NcGovMax(UsedPct, DiskBufPct);
       }
-      if (AsyncDisk.InFlight)
-        UsedPct = NcGovMax(UsedPct, 65u);
+      /* An in-flight BlockIo2 write is NORMAL asynchronous operation, not
+       * evidence of pressure. Reporting a fabricated 65% on every 200ms
+       * heartbeat triggers NcGovTune's >=60% mild congestion backoff
+       * indefinitely, even while every receiver is healthy. Actual tank,
+       * staging-buffer and reorder occupancy are measured above/below.
+       * When disk completion genuinely blocks reception, the separate
+       * NetCloneClientSendFeedback(...95u...) path still reports pressure. */
       /* Reorder backlog is resident RAM and must influence sender pacing,
        * not just the network Tank and current disk staging buffer. */
       {
