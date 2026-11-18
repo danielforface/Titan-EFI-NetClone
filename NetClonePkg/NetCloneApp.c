@@ -387,6 +387,8 @@ typedef struct
   UINT64 HotpathCtrlCount,HotpathCtrlUs,HotpathGuiUs,HotpathPaceUs;
   UINT64 PaceActualUs,PaceStallUs,PaceControlUs,PacePollUs;
   UINT64 PacePrevActualUs,PacePrevStallUs,PacePrevControlUs,PacePrevPollUs;
+  UINT64 TxApiSubmitUs,TxApiSubmitCalls,TxApiSubmitPeakUs,TxApiPollUs,TxApiPollCalls;
+  UINT64 TxApiPrevSubmitUs,TxApiPrevSubmitCalls,TxApiPrevPollUs,TxApiPrevPollCalls;
   UINT64 HotpathPrevTxCount,HotpathPrevTxUs,HotpathPrevCtrlCount,HotpathPrevCtrlUs;
   UINT64 HotpathPrevGuiUs,HotpathPrevPaceUs,HotpathPrevSourceUs;
   UINT32 McastLastDelayUs;
@@ -1684,6 +1686,10 @@ STATIC VOID NetCloneServerServeNacks(
         UINT64 PaceSleep=Stats->PaceStallUs-Stats->PacePrevStallUs;
         UINT64 PaceCtrl=Stats->PaceControlUs-Stats->PacePrevControlUs;
         UINT64 PacePoll=Stats->PacePollUs-Stats->PacePrevPollUs;
+        UINT64 SubmitUs=Stats->TxApiSubmitUs-Stats->TxApiPrevSubmitUs;
+        UINT64 SubmitCalls=Stats->TxApiSubmitCalls-Stats->TxApiPrevSubmitCalls;
+        UINT64 QueuePollUs=Stats->TxApiPollUs-Stats->TxApiPrevPollUs;
+        UINT64 QueuePollCalls=Stats->TxApiPollCalls-Stats->TxApiPrevPollCalls;
         Print(L"NET_PATH_5S wallMs=%lu wireKiBs=%u nominalPacerKiBs=%u "
               L"txPackets=%lu txAvgUs=%lu txPeakUs=%lu txBusyMs=%lu "
               L"ctrlCalls=%lu ctrlAvgUs=%lu ctrlMs=%lu "
@@ -1706,6 +1712,7 @@ STATIC VOID NetCloneServerServeNacks(
         Print(L"NET_CAUSAL_5S windowMs=%u wireKiBs=%u policyKiBs=%u paceWallMs=%lu paceStallMs=%lu paceControlMs=%lu pacePollMs=%lu "
               L"configuredDelayUs=%u configuredBurst=%u freshPeers=%u cohort=%u stalledPeers=%u worstLossPm=%u "
               L"sourceReadMs=%lu guiMs=%lu ctrlMs=%lu txCompletionSumMs=%lu "
+              L"txSubmitMs=%lu txSubmitCalls=%lu txSubmitPeakUs=%lu txQueuePollMs=%lu txQueuePollCalls=%lu "
               L"note=SUMS_OVERLAP_NOT_ADDITIVE\n",
               Perf.WindowMs,Perf.NewDataKiBps,
               NcFastpathNominalKiBps(NETCLONE_SEND_CHUNK_BYTES,Stats->McastLastBurst,Stats->McastLastDelayUs),
@@ -1713,11 +1720,17 @@ STATIC VOID NetCloneServerServeNacks(
               Stats->McastLastDelayUs,Stats->McastLastBurst,
               Stats->Governor.ReportingClients,Stats->Governor.ExpectedClients,
               Stats->Governor.StaleClients,Stats->Governor.WorstLossPermille,
-              RUs/1000ull,GUs/1000ull,CUs/1000ull,TxUs/1000ull);
+              RUs/1000ull,GUs/1000ull,CUs/1000ull,TxUs/1000ull,
+              SubmitUs/1000ull,SubmitCalls,Stats->TxApiSubmitPeakUs,
+              QueuePollUs/1000ull,QueuePollCalls);
         Stats->PacePrevActualUs=Stats->PaceActualUs;
         Stats->PacePrevStallUs=Stats->PaceStallUs;
         Stats->PacePrevControlUs=Stats->PaceControlUs;
         Stats->PacePrevPollUs=Stats->PacePollUs;
+        Stats->TxApiPrevSubmitUs=Stats->TxApiSubmitUs;
+        Stats->TxApiPrevSubmitCalls=Stats->TxApiSubmitCalls;
+        Stats->TxApiPrevPollUs=Stats->TxApiPollUs;
+        Stats->TxApiPrevPollCalls=Stats->TxApiPollCalls;
       }
     }
   }
@@ -4853,6 +4866,10 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->HotpathGuiUs=Stats->HotpathPaceUs=0ull;
     Stats->PaceActualUs=Stats->PaceStallUs=Stats->PaceControlUs=Stats->PacePollUs=0ull;
     Stats->PacePrevActualUs=Stats->PacePrevStallUs=Stats->PacePrevControlUs=Stats->PacePrevPollUs=0ull;
+    Stats->TxApiSubmitUs=Stats->TxApiSubmitCalls=Stats->TxApiSubmitPeakUs=0ull;
+    Stats->TxApiPollUs=Stats->TxApiPollCalls=0ull;
+    Stats->TxApiPrevSubmitUs=Stats->TxApiPrevSubmitCalls=0ull;
+    Stats->TxApiPrevPollUs=Stats->TxApiPrevPollCalls=0ull;
     Stats->HotpathPrevTxCount=Stats->HotpathPrevTxUs=0ull;
     Stats->HotpathPrevCtrlCount=Stats->HotpathPrevCtrlUs=0ull;
     Stats->HotpathPrevGuiUs=Stats->HotpathPrevPaceUs=Stats->HotpathPrevSourceUs=0ull;
