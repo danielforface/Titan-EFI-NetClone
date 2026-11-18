@@ -14,6 +14,7 @@ class Fastpath(unittest.TestCase):
   self.assertEqual(S.count("Stats->HotpathPaceUs+=(UINT64)DelayUs;"),1)
   for phase in ("PaceActualUs","PaceControlUs","PacePollUs","PaceStallUs","NET_CAUSAL_5S"):
    self.assertIn(phase,S)
+  self.assertIn("NcFastpathPaceRemainingUs((UINT32)DelayUs",S)
   self.assertIn("NetCloneServerServeNacks(Udp4,CtrlSock,Cache,Stats)",S)
   self.assertIn("(VOID)Udp4->Poll(Udp4)",S)
  def test_rx_fairness_across_three_forward_loops(self):
