@@ -4541,21 +4541,28 @@ STATIC VOID NcStreamMeasuredPace(
     IN UINTN DelayUs)
 {
   UINT64 WholeBegin=NetCloneGetTimeUs();
-  UINTN Remaining=DelayUs;
+  UINT32 Remaining=(UINT32)DelayUs;
   if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)DelayUs;
   while(Remaining!=0u)
   {
-    UINTN Step=Remaining>200u?200u:Remaining;
+    UINTN Step;
     UINT64 Beg=NetCloneGetTimeUs();
     NetCloneServerServeNacks(Udp4,CtrlSock,Cache,Stats);
     if(Stats!=NULL) Stats->PaceControlUs+=NetCloneGetTimeUs()-Beg;
     Beg=NetCloneGetTimeUs();
     (VOID)Udp4->Poll(Udp4);
     if(Stats!=NULL) Stats->PacePollUs+=NetCloneGetTimeUs()-Beg;
+    /* Control/firmware time is already elapsed time in this pacing
+     * interval. Never stall a full DelayUs PLUS those calls. */
+    Remaining=NcFastpathPaceRemainingUs((UINT32)DelayUs,
+                                       NetCloneGetTimeUs()-WholeBegin);
+    if(Remaining==0u)break;
+    Step=Remaining>200u?200u:Remaining;
     Beg=NetCloneGetTimeUs();
     gBS->Stall(Step);
     if(Stats!=NULL) Stats->PaceStallUs+=NetCloneGetTimeUs()-Beg;
-    Remaining-=Step;
+    Remaining=NcFastpathPaceRemainingUs((UINT32)DelayUs,
+                                       NetCloneGetTimeUs()-WholeBegin);
   }
   if(Stats!=NULL) Stats->PaceActualUs+=NetCloneGetTimeUs()-WholeBegin;
 }
