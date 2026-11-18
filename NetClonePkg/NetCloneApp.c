@@ -1709,17 +1709,21 @@ STATIC VOID NetCloneServerServeNacks(
         Stats->HotpathPrevGuiUs=Stats->HotpathGuiUs;
         Stats->HotpathPrevPaceUs=Stats->HotpathPaceUs;
         Stats->HotpathPrevSourceUs=Stats->SourceReadUs;
-        Print(L"NET_CAUSAL_5S windowMs=%u wireKiBs=%u policyKiBs=%u paceWallMs=%lu paceStallMs=%lu paceControlMs=%lu pacePollMs=%lu "
-              L"configuredDelayUs=%u configuredBurst=%u freshPeers=%u cohort=%u stalledPeers=%u worstLossPm=%u "
-              L"sourceReadMs=%lu guiMs=%lu ctrlMs=%lu txCompletionSumMs=%lu "
-              L"txSubmitMs=%lu txSubmitCalls=%lu txSubmitPeakUs=%lu txQueuePollMs=%lu txQueuePollCalls=%lu "
-              L"note=SUMS_OVERLAP_NOT_ADDITIVE\n",
+        /* Keep each forensic line short. GOP refresh can interleave raw
+         * console output; a single 400-byte Print was cut mid-token. */
+        Print(L"NET_CAUSAL_5S windowMs=%u wireKiBs=%u policyKiBs=%u "
+              L"paceWallMs=%lu paceStallMs=%lu paceControlMs=%lu pacePollMs=%lu "
+              L"freshPeers=%u cohort=%u stalledPeers=%u\\n",
               Perf.WindowMs,Perf.NewDataKiBps,
               NcFastpathNominalKiBps(NETCLONE_SEND_CHUNK_BYTES,Stats->McastLastBurst,Stats->McastLastDelayUs),
               PaceWall/1000ull,PaceSleep/1000ull,PaceCtrl/1000ull,PacePoll/1000ull,
-              Stats->McastLastDelayUs,Stats->McastLastBurst,
               Stats->Governor.ReportingClients,Stats->Governor.ExpectedClients,
-              Stats->Governor.StaleClients,Stats->Governor.WorstLossPermille,
+              Stats->Governor.StaleClients);
+        Print(L"NET_CAUSAL_DETAIL_5S delayUs=%u burst=%u worstLossPm=%u "
+              L"sourceReadMs=%lu guiMs=%lu ctrlMs=%lu txCompletionSumMs=%lu "
+              L"txSubmitMs=%lu txSubmitCalls=%lu txSubmitPeakUs=%lu "
+              L"txQueuePollMs=%lu txQueuePollCalls=%lu\\n",
+              Stats->McastLastDelayUs,Stats->McastLastBurst,Stats->Governor.WorstLossPermille,
               RUs/1000ull,GUs/1000ull,CUs/1000ull,TxUs/1000ull,
               SubmitUs/1000ull,SubmitCalls,Stats->TxApiSubmitPeakUs,
               QueuePollUs/1000ull,QueuePollCalls);
