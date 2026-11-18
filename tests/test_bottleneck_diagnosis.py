@@ -50,7 +50,7 @@ class TestCausalDiagnosis(unittest.TestCase):
         detail = "NET_CAUSAL_DETAIL_5S delayUs=1000 burst=4 worstLossPm=0 " + " ".join(
             f"{key}={BASE[key]}" for key in detail_keys
         )
-        sample = analyze(core + "\\n" + "\\x1b[01;01HGRAPHICS\\n" + detail + "\\n")
+        sample = analyze(core + "\n" + "\x1b[01;01HGRAPHICS\n" + detail + "\n")
         self.assertEqual(sample["sampleCount"], 1)
         assessment = sample["samples"][0]["assessment"]
         self.assertNotEqual(assessment["confidence"], "INSUFFICIENT")
