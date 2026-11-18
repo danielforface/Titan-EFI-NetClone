@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import unittest
 
-SOURCE=(Path(__file__).resolve().parents[1]/"NetClonePkg"/"NetCloneApp.c").read_text()
+SOURCE=(Path(__file__).resolve().parents[1]/"NetClonePkg"/"NetCloneApp.c").read_text(encoding="utf-8")
 
 class BlockIo2PressureRegression(unittest.TestCase):
     def test_inflight_does_not_fabricate_mild_congestion(self):
