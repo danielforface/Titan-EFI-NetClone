@@ -1706,7 +1706,7 @@ STATIC VOID NetCloneServerServeNacks(
         Print(L"NET_CAUSAL_5S paceWallMs=%lu paceStallMs=%lu paceControlMs=%lu pacePollMs=%lu "
               L"configuredDelayUs=%u configuredBurst=%u freshPeers=%u cohort=%u stalledPeers=%u worstLossPm=%u "
               L"sourceReadMs=%lu guiMs=%lu ctrlMs=%lu txCompletionSumMs=%lu "
-              L"note=SUMS_OVERLAP_NOT_ADDITIVE\\n",
+              L"note=SUMS_OVERLAP_NOT_ADDITIVE\n",
               PaceWall/1000ull,PaceSleep/1000ull,PaceCtrl/1000ull,PacePoll/1000ull,
               Stats->McastLastDelayUs,Stats->McastLastBurst,
               Stats->Governor.ReportingClients,Stats->Governor.ExpectedClients,
