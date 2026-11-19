@@ -10442,6 +10442,16 @@ STATIC EFI_STATUS NetCloneChooseCapturePath(
   EFI_STATUS Status;
   if(Root==NULL || OutPath==NULL)return EFI_INVALID_PARAMETER;
   *OutPath=NULL;
+  /* Text entry must be visible: the GOP operator overlay suppresses
+   * Print() to avoid framebuffer corruption. Transition to console
+   * explicitly before accepting any typed capture filename. */
+  if(gNcGui.Enabled && gNcUiAllowGraphics)
+  {
+    gNcUiAllowGraphics=FALSE;
+    NcServerGuiClose(&gNcGui);
+    NcUiShowRecentLog();
+    Print(L"CAPTURE_FILENAME_INPUT=CONSOLE\n");
+  }
   ZeroMem(Name,sizeof(Name));
   Print(L"\nNEW CAPTURE NAME (1-48 letters, digits, _ or -):\n");
   Print(L"Type name only; .img appended automatically. ENTER=confirm ESC=cancel.\n");
@@ -15513,7 +15523,12 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       (VOID) Root->Close(Root);
       return EFI_SECURITY_VIOLATION;
     }
-    Status=NetCloneChooseCapturePath(Root,&CapturePath);
+    do
+    {
+      Status=NetCloneChooseCapturePath(Root,&CapturePath);
+      if(Status==EFI_ALREADY_STARTED)
+        Print(L"Please choose another name; the previous capture is untouched.\n");
+    } while(Status==EFI_ALREADY_STARTED);
     if(EFI_ERROR(Status))
     {
       Print(L"CAPTURE_CANCELLED_OR_COLLISION=%r; no new image data written\n",Status);
