@@ -10,6 +10,9 @@ class CaptureNaming(unittest.TestCase):
         self.assertIn("NetCloneChooseCapturePath(Root,&CapturePath)",S)
         self.assertIn("while(Status==EFI_ALREADY_STARTED)",S)
         self.assertIn("CAPTURE_FILENAME_INPUT=CONSOLE",S)
+        self.assertIn("gNcReadingCaptureName=TRUE",S)
+        self.assertIn("!gNcReadingHostname && !gNcReadingCaptureName",S)
+        self.assertIn("gNcReadingCaptureName=FALSE",S)
         self.assertIn("NetCloneCreateImageToFile(BlockIo,Root,CapturePath)",S)
         self.assertNotIn("NetCloneCreateImageToFile(BlockIo, Root, NETCLONE_DEFAULT_IMG_PATH)",S)
 
