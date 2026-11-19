@@ -8,6 +8,8 @@ S=(Path(__file__).resolve().parents[1]/"NetClonePkg"/"NetCloneApp.c").read_text(
 class CaptureNaming(unittest.TestCase):
     def test_name_prompt_required_in_capture_mode(self):
         self.assertIn("NetCloneChooseCapturePath(Root,&CapturePath)",S)
+        self.assertIn("while(Status==EFI_ALREADY_STARTED)",S)
+        self.assertIn("CAPTURE_FILENAME_INPUT=CONSOLE",S)
         self.assertIn("NetCloneCreateImageToFile(BlockIo,Root,CapturePath)",S)
         self.assertNotIn("NetCloneCreateImageToFile(BlockIo, Root, NETCLONE_DEFAULT_IMG_PATH)",S)
 
