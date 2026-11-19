@@ -10429,6 +10429,80 @@ STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneGetFileSize(IN EFI_FILE_PROTOCOL *File
   return Status;
 }
 
+/* Select a unique image basename before opening the capture writer.
+ * No default Enter choice can silently overwrite an earlier capture. */
+STATIC EFI_STATUS NetCloneChooseCapturePath(
+    IN EFI_FILE_PROTOCOL *Root,OUT CHAR16 **OutPath)
+{
+  CHAR16 Name[NC_CAPTURE_MAX_NAME+1u];
+  CHAR16 *Path;
+  UINTN Length=0u;
+  EFI_INPUT_KEY Key;
+  EFI_FILE_PROTOCOL *Existing=NULL;
+  EFI_STATUS Status;
+  if(Root==NULL || OutPath==NULL)return EFI_INVALID_PARAMETER;
+  *OutPath=NULL;
+  ZeroMem(Name,sizeof(Name));
+  Print(L"\nNEW CAPTURE NAME (1-48 letters, digits, _ or -):\n");
+  Print(L"Type name only; .img appended automatically. ENTER=confirm ESC=cancel.\n");
+  Print(L"Existing captures are never overwritten.\n");
+  while(TRUE)
+  {
+    Key=NetCloneReadKey();
+    if(Key.ScanCode==SCAN_ESC)return EFI_ABORTED;
+    if(Key.UnicodeChar==L'\r' || Key.UnicodeChar==L'\n')
+    {
+      if(NcCaptureNameValid((CONST unsigned short *)Name,NC_CAPTURE_MAX_NAME+1u))
+        break;
+      Print(L"\nCAPTURE_NAME_INVALID: enter at least one valid character\n");
+      continue;
+    }
+    if(Key.UnicodeChar==L'\b')
+    {
+      if(Length>0u)
+      {
+        Name[--Length]=0;
+        Print(L"\b \b");
+      }
+      continue;
+    }
+    if(Key.UnicodeChar!=0 && NcCaptureNameChar(Key.UnicodeChar))
+    {
+      if(Length>=NC_CAPTURE_MAX_NAME)
+      {
+        Print(L"\nCAPTURE_NAME_TOO_LONG (48 maximum)\n");
+        continue;
+      }
+      Name[Length++]=Key.UnicodeChar;
+      Print(L"%c",Key.UnicodeChar);
+    }
+    else if(Key.UnicodeChar!=0)
+      Print(L"\nCAPTURE_NAME_BAD_CHAR: letters/digits/_/- only\n");
+  }
+  Path=AllocateZeroPool((Length+1u+4u+1u)*sizeof(CHAR16));
+  if(Path==NULL)return EFI_OUT_OF_RESOURCES;
+  Path[0]=L'\\';
+  CopyMem(Path+1u,Name,Length*sizeof(CHAR16));
+  CopyMem(Path+1u+Length,L".img",5u*sizeof(CHAR16));
+  Status=Root->Open(Root,&Existing,Path,EFI_FILE_MODE_READ,0);
+  if(!EFI_ERROR(Status))
+  {
+    (VOID)Existing->Close(Existing);
+    Print(L"\nCAPTURE_NAME_EXISTS=%s; existing capture preserved\n",Path);
+    FreePool(Path);
+    return EFI_ALREADY_STARTED;
+  }
+  if(Status!=EFI_NOT_FOUND)
+  {
+    Print(L"\nCAPTURE_NAME_PROBE_FAILED=%r\n",Status);
+    FreePool(Path);
+    return Status;
+  }
+  Print(L"\nCAPTURE_NEW_IMAGE=%s\n",Path);
+  *OutPath=Path;
+  return EFI_SUCCESS;
+}
+
 STATIC EFI_STATUS NetCloneCreateImageToFile(
     IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
     IN EFI_FILE_PROTOCOL *Root,
