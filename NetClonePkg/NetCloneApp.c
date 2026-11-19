@@ -1106,6 +1106,8 @@ STATIC VOID NcUiToggleGraphics(VOID)
 }
 
 // הצהרות על פונקציות (כדי שהמהדר יכיר אותן גם אם הן כתובות למטה)
+#include "NetCloneCaptureName.h"
+STATIC EFI_INPUT_KEY NetCloneReadKey(VOID);
 STATIC VOID EFIAPI NetCloneOnTxComplete(IN EFI_EVENT Event, IN VOID *Context);
 STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context);
 STATIC BOOLEAN NetCloneTryReadKey(OUT EFI_INPUT_KEY *OutKey);
@@ -1243,6 +1245,24 @@ STATIC EFI_STATUS NetCloneMpWriterOpenPart(IN OUT NETCLONE_MP_WRITER *W)
     return Status;
   }
 
+  /* UEFI CREATE truncates an existing file: inspect every multipart path
+   * before opening for writes. Existing images are NEVER replaced. */
+  {
+    EFI_FILE_PROTOCOL *Existing=NULL;
+    EFI_STATUS Probe=W->Root->Open(W->Root,&Existing,Path,EFI_FILE_MODE_READ,0);
+    if(!EFI_ERROR(Probe))
+    {
+      (VOID)Existing->Close(Existing);
+      Print(L"CAPTURE_NAME_COLLISION: existing part %s; preserved\n",Path);
+      FreePool(Path);
+      return EFI_ALREADY_STARTED;
+    }
+    if(Probe!=EFI_NOT_FOUND)
+    {
+      FreePool(Path);
+      return Probe;
+    }
+  }
   Status = W->Root->Open(
       W->Root,
       &W->File,
