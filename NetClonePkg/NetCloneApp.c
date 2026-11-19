@@ -199,6 +199,7 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 STATIC UINT32 gNcVerification = 1u;
 STATIC UINT8 gNcClientHostname[NC_PROV_NAME_SIZE];
 STATIC BOOLEAN gNcReadingHostname=FALSE;
+STATIC BOOLEAN gNcReadingCaptureName=FALSE;
 STATIC EFI_GUID gNcProvisionGuid={0xE0FA8D33,0x7B2A,0x4A9F,
   {0x9E,0x63,0xED,0x21,0x3A,0x6A,0x5F,0x16}};
 STATIC CONST CHAR16 *gNcProvisionVar=L"TitanNetCloneJob";
@@ -6409,7 +6410,8 @@ STATIC EFI_INPUT_KEY NetCloneReadKey(VOID)
       return Key;
     }
     /* G only changes presentation mode; no disk or send authorization. */
-    if(!gNcReadingHostname && (Key.UnicodeChar==L'G'||Key.UnicodeChar==L'g'))
+    if(!gNcReadingHostname && !gNcReadingCaptureName &&
+       (Key.UnicodeChar==L'G'||Key.UnicodeChar==L'g'))
      {
        NcUiToggleGraphics();
        ZeroMem(&Key,sizeof(Key));
@@ -10456,10 +10458,15 @@ STATIC EFI_STATUS NetCloneChooseCapturePath(
   Print(L"\nNEW CAPTURE NAME (1-48 letters, digits, _ or -):\n");
   Print(L"Type name only; .img appended automatically. ENTER=confirm ESC=cancel.\n");
   Print(L"Existing captures are never overwritten.\n");
+  gNcReadingCaptureName=TRUE;
   while(TRUE)
   {
     Key=NetCloneReadKey();
-    if(Key.ScanCode==SCAN_ESC)return EFI_ABORTED;
+    if(Key.ScanCode==SCAN_ESC)
+    {
+      gNcReadingCaptureName=FALSE;
+      return EFI_ABORTED;
+    }
     if(Key.UnicodeChar==L'\r' || Key.UnicodeChar==L'\n')
     {
       if(NcCaptureNameValid((CONST unsigned short *)Name,NC_CAPTURE_MAX_NAME+1u))
@@ -10489,6 +10496,7 @@ STATIC EFI_STATUS NetCloneChooseCapturePath(
     else if(Key.UnicodeChar!=0)
       Print(L"\nCAPTURE_NAME_BAD_CHAR: letters/digits/_/- only\n");
   }
+  gNcReadingCaptureName=FALSE;
   Path=AllocateZeroPool((Length+1u+4u+1u)*sizeof(CHAR16));
   if(Path==NULL)return EFI_OUT_OF_RESOURCES;
   Path[0]=L'\\';
