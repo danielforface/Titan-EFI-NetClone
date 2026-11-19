@@ -15484,6 +15484,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   {
     EFI_HANDLE DiskHandle;
     EFI_BLOCK_IO_PROTOCOL *BlockIo;
+    CHAR16 *CapturePath=NULL;
     DiskHandle = NULL;
     BlockIo = NULL;
     Status = NetCloneSelectTargetDisk(FALSE, &DiskHandle, &BlockIo);
@@ -15512,7 +15513,14 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       (VOID) Root->Close(Root);
       return EFI_SECURITY_VIOLATION;
     }
-    Status = NetCloneCreateImageToFile(BlockIo, Root, NETCLONE_DEFAULT_IMG_PATH);
+    Status=NetCloneChooseCapturePath(Root,&CapturePath);
+    if(EFI_ERROR(Status))
+    {
+      Print(L"CAPTURE_CANCELLED_OR_COLLISION=%r; no new image data written\n",Status);
+      (VOID)Root->Close(Root);
+      return Status;
+    }
+    Status=NetCloneCreateImageToFile(BlockIo,Root,CapturePath);
     if (!EFI_ERROR(Status) && NcVerifyEnabled(gNcVerification))
     {
       NETCLONE_MP_READER Reader;
@@ -15520,7 +15528,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       UINT64 Expanded = (BlockIo->Media->LastBlock + 1ull) *
                          (UINT64)BlockIo->Media->BlockSize;
       ZeroMem(&Reader, sizeof(Reader));
-      Status = NetCloneMpReaderInit(&Reader, Root, NETCLONE_DEFAULT_IMG_PATH);
+      Status = NetCloneMpReaderInit(&Reader, Root, CapturePath);
       if (!EFI_ERROR(Status))
       {
         Print(L"BACKUP_VERIFY_SOURCE_IMAGE: hashing expanded image and reading back source disk\n");
@@ -15539,6 +15547,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     }
     else if (!EFI_ERROR(Status))
       Print(L"BACKUP FAST COMPLETE: image flushed, no SHA256 validation\n");
+    if(CapturePath!=NULL)FreePool(CapturePath);
     (VOID) Root->Close(Root);
   }
   else if (Key.UnicodeChar == L'2')
