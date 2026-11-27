@@ -4367,10 +4367,6 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
     return EFI_INVALID_PARAMETER;
   if(gNcActiveTxPipe!=NULL)
   {
-    NC_TX_PIPE_SERVICE_CONTEXT *Service=
-        (NC_TX_PIPE_SERVICE_CONTEXT *)gNcActiveTxPipe->ServiceContext;
-    EFI_STATUS GuardStatus=NcTxPipeGuardReplay(Service,*InOutSeq);
-    if(EFI_ERROR(GuardStatus))return GuardStatus;
     return NcTxPipeSubmit(gNcActiveTxPipe,InOutSeq,Payload,PayloadSize);
   }
   if (!Magic && (PayloadSize > NETCLONE_MAX_PAYLOAD ||
@@ -5147,6 +5143,10 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
   /* Optional pipeline (RAW + sparse). Retain the serial transmitter only
    * if queue/event initialization fails before submitting any packet. */
+  TxService.Udp4=Udp4;
+  TxService.Ctrl=CtrlSock;
+  TxService.Cache=&Retx;
+  TxService.Stats=Stats;
   Status=NcTxPipeOpen(Udp4,&TxPipe);
   if(EFI_ERROR(Status))
   {
@@ -5155,10 +5155,6 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   }
   else
   {
-    TxService.Udp4=Udp4;
-    TxService.Ctrl=CtrlSock;
-    TxService.Cache=&Retx;
-    TxService.Stats=Stats;
     TxPipe->Service=NcTxPipeServeControl;
     TxPipe->ServiceContext=&TxService;
     gNcActiveTxPipe=TxPipe;
@@ -5185,6 +5181,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         UINTN This = (Rem > NETCLONE_SEND_CHUNK_BYTES) ? NETCLONE_SEND_CHUNK_BYTES : Rem;
 
         // שליחה ישירה מהבאפר הענק (Zero Copy)
+        Status=NcTxPipeGuardReplay(&TxService,Seq);
+        if(EFI_ERROR(Status))break;
         Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, Ptr + Offset, (UINT32)This);
         if (EFI_ERROR(Status))
           break;
@@ -5320,6 +5318,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           BOOLEAN ZeroExtent = (BOOLEAN)(Rem >= NC_STREAM_ZERO_1M_BYTES);
           UINT32 This = ZeroExtent ? NC_STREAM_ZERO_1M_BYTES :
                         ((Rem > ZeroBuf.Size) ? (UINT32)ZeroBuf.Size : (UINT32)Rem);
+          Status=NcTxPipeGuardReplay(&TxService,Seq);
+          if(EFI_ERROR(Status))break;
           Status = NetCloneUdp4SendPacket(
               Udp4, TxEvent, &TxCtx, &Seq,
               ZeroExtent ? NULL : ZeroBuf.Aligned,
@@ -5395,6 +5395,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             UINTN Rem = LoadRequest - Offset;
             UINTN This = (Rem > NETCLONE_SEND_CHUNK_BYTES) ? NETCLONE_SEND_CHUNK_BYTES : Rem;
 
+            Status=NcTxPipeGuardReplay(&TxService,Seq);
+            if(EFI_ERROR(Status))break;
             Status = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, Ptr + Offset, (UINT32)This);
             if (EFI_ERROR(Status))
               break;
