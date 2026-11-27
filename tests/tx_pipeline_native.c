@@ -174,7 +174,11 @@ int main(void){
     assert(S==EFI_SUCCESS);
     Payload[0]=0xff; /* async TX MUST NOT alias source buffer */
   }
-  assert(Seq==40&&Q->Submitted==40&&Q->MaxInflight==NC_TX_PIPE_DEPTH);
+  assert(Seq==40&&Q->Submitted==40);
+  assert(Q->MaxInflight>=NC_TX_WINDOW_START &&
+         Q->MaxInflight<=Q->Window.Capacity);
+  assert(Q->Window.Peak>NC_TX_WINDOW_START);
+  assert(Q->Window.Peak<=NC_TX_PIPE_DEPTH);
   assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
   assert(Q==NULL&&Stats.McastPacketsSent==40&&Stats.McastBytesSent==40*1460u);
   assert(Accepted==40&&Count==0);
