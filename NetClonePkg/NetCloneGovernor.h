@@ -96,6 +96,8 @@ typedef struct {
   UINT32 ReplayBudget;
   UINT32 LastDecisionMs;
   UINT32 ProbeBaseDelay;
+  UINT32 ProbeBaseBurst;
+  UINT32 ObservedBurst;
   UINT64 ProbeBaseProgress;
   UINT64 MinEpochProgress;
   UINT64 MaxReportLag;
@@ -149,6 +151,7 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   State->ReplayBudget=0u;
   State->LastDecisionMs=NowMs;
   State->ProbeBaseDelay=0u;
+  State->ProbeBaseBurst=State->ObservedBurst=4u;
   State->ProbeBaseProgress=State->MinEpochProgress=State->MaxReportLag=0ull;
   State->DecisionReason=0u;
   State->ProbeActive=FALSE;
@@ -389,20 +392,24 @@ static inline UINT32 NcGovTuneObserved(NC_GOV_STATE *S,UINT32 NowMs)
     return S->DelayUs;
   }
   S->ProbeActive=FALSE;
-  if(S->DelayUs<=NC_GOV_MIN_DELAY_US)
+  if(S->DelayUs<=NC_GOV_MIN_DELAY_US && S->ObservedBurst>=16u)
   {
     S->DecisionReason=NC_GOV_REASON_LIMIT;
     return S->DelayUs;
   }
   S->ProbeBaseProgress=MinAdvance;
   S->ProbeBaseDelay=S->DelayUs;
+  S->ProbeBaseBurst=S->ObservedBurst;
   S->ProbeActive=TRUE;
   S->DecisionReason=NC_GOV_REASON_PROBE;
   /* Recover rapidly from artificial 20ms clamps; finer steps near line
    * rate. No hard throughput assertion is made from the pacing envelope. */
-  S->DelayUs=NcGovMax(NC_GOV_MIN_DELAY_US,
-      S->DelayUs-(S->DelayUs>=4000u?S->DelayUs/2u:
-                  NcGovMax(20u,S->DelayUs/5u)));
+  /* Probe one actuator at a time. A burst increase must also be
+   * reversible, otherwise rollback to the old delay can retain 4x rate. */
+  if(S->ObservedBurst>=16u)
+    S->DelayUs=NcGovMax(NC_GOV_MIN_DELAY_US,
+        S->DelayUs-(S->DelayUs>=4000u?S->DelayUs/2u:
+                    NcGovMax(20u,S->DelayUs/5u)));
   return S->DelayUs;
 }
 
@@ -511,19 +518,22 @@ static inline UINT32 NcGovTuneBurst(NC_GOV_STATE *S, UINT32 NowMs, UINT32 Curren
 {
   UINT32 Burst = NcGovMin(NcGovMax(Current, 4u), 16u);
   if (S == 0) return 4u;
+  if(S->ReplayBudget!=0u)
+  {
+    if(S->ReportingClients<S->ExpectedClients || S->ReportingClients==0u ||
+       S->PeakBufferPct>=80u)Burst=4u;
+    else if(S->DecisionReason==NC_GOV_REASON_ROLLBACK)
+      Burst=S->ProbeBaseBurst;
+    else if(S->PeakBufferPct<60u &&
+            S->DecisionReason==NC_GOV_REASON_PROBE)
+      Burst=NcGovMin(16u,S->ProbeBaseBurst*2u);
+    S->ObservedBurst=Burst;
+    return Burst;
+  }
   if (S->ReportingClients < S->ExpectedClients || S->ReportingClients == 0u)
     return 4u;
   if (S->PeakBufferPct >= 80u)
     return 4u;
-  if(S->ReplayBudget!=0u)
-  {
-    if(S->PeakBufferPct>=60u || S->DecisionReason==NC_GOV_REASON_DEBT ||
-       S->DecisionReason==NC_GOV_REASON_NO_PROGRESS ||
-       S->DecisionReason==NC_GOV_REASON_ROLLBACK)return Burst;
-    if(S->DecisionReason==NC_GOV_REASON_PROBE ||
-       S->DecisionReason==NC_GOV_REASON_LIMIT)return 16u;
-    return Burst;
-  }
   /* Loss-only response already changed delay; changing burst too would
    * multiply the backoff. Repeated unresolved gaps do not probe up. */
   if(S->WorstLossPermille>=100u || S->StalledRetryPeers!=0u)return Burst;
