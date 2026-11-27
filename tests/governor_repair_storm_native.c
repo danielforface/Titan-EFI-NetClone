@@ -19,8 +19,8 @@ int main(void) {
   assert(FirstDelay>1000u);
   assert(S.RecentNacks==324u);
   /* Twenty-second storm of 27 synchronized retries, 12 per client.
-   * No new sequence loss has been detected; the governor MUST recover
-   * and keep NACK retry traffic observable, not erase it from metrics. */
+   * No new sequence loss has been detected; the governor must not
+   * multiply backoffs or probe upward while the same gap remains. */
   for(t=2050u;t<=22050u;t+=250u) {
     for(i=1u;i<=27u;i++)
       assert(NcGovReport(&S,i,t,5000ull,5u,
@@ -30,22 +30,32 @@ int main(void) {
   }
   assert(S.RepeatedNacks>10000ull);
   assert(S.StaleClients==0u);
+  /* A still-unresolved gap must not masquerade as healthy delivery. */
+  assert(S.DelayUs==FirstDelay);
+  assert(b==4u);
+  /* Once the gap actually advances, resume bounded probing. */
+  for(t=22300u;t<=39050u;t+=250u) {
+    for(i=1u;i<=27u;i++)
+      assert(NcGovReport(&S,i,t,5001ull+(UINT64)(t-22300u),5u,984u));
+    (void)NcGovTune(&S,t);
+    b=NcGovTuneBurst(&S,t,b);
+  }
   assert(S.DelayUs<FirstDelay);
   assert(b>4u);
   /* A genuinely new missing gap at seq 5001 must still back off. */
   for(i=1u;i<=27u;i++)
-    assert(NcGovReport(&S,i,22500u,5001ull,5u,2000u));
+    assert(NcGovReport(&S,i,39500u,23000ull,5u,2000u));
   {
     UINT32 Before=S.DelayUs;
-    (void)NcGovTune(&S,22500u);
+    (void)NcGovTune(&S,39500u);
     assert(S.DelayUs>Before);
   }
   /* Real RAM pressure always overrides duplicate-loss suppression. */
   for(i=1u;i<=27u;i++)
-    assert(NcGovReport(&S,i,23000u,5001ull,95u,2012u));
+    assert(NcGovReport(&S,i,40000u,23000ull,95u,2012u));
   {
     UINT32 Before=S.DelayUs;
-    (void)NcGovTune(&S,23000u);
+    (void)NcGovTune(&S,40000u);
     assert(S.DelayUs>Before);
   }
   puts("GOVERNOR_27_CLIENT_REPEAT_NACK_RECOVERY_AND_REAL_PRESSURE_PASS");
