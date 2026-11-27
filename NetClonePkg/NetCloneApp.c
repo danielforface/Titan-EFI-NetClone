@@ -13525,7 +13525,9 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
   if (NowUs - gNetCloneNackGapFirstUs <
           NcRepairFirstRequestAfterUs(gNetCloneNackStationKey,FirstMissing) ||
       (gNetCloneNackLastBurstUs != 0 &&
-       NowUs - gNetCloneNackLastBurstUs < NETCLONE_NACK_BURST_GAP_US))
+       NowUs - gNetCloneNackLastBurstUs <
+            NC_REPAIR_RETX_INTERVAL_US +
+            (UINT64)(NcRepairJitterUs(gNetCloneNackStationKey,FirstMissing)/4u)))
     return;
 
   Span = Highest - FirstMissing;
