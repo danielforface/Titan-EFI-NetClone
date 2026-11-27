@@ -10,7 +10,9 @@ class Fastpath(unittest.TestCase):
                "HotpathTxWaitUs+=Us","HotpathCtrlUs+=NetCloneGetTimeUs()-ProfileEnterUs",
                "Stats->HotpathGuiUs+=PaintUs","HotpathPrevSourceUs"):
    self.assertIn(text,S)
-  self.assertEqual(S.count("NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,EffDelayUs);"),3)
+  self.assertEqual(S.count("NcFastpathSpreadBudgetUs((UINT32)EffDelayUs,(UINT32)EffBurst,PktCounter)"),3)
+  self.assertEqual(S.count("NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs);"),3)
+  self.assertEqual(S.count("(PktCounter % 32ull) == 0"),3)
   self.assertEqual(S.count("Stats->HotpathPaceUs+=(UINT64)DelayUs;"),1)
   for phase in ("PaceActualUs","PaceControlUs","PacePollUs","PaceStallUs","NET_CAUSAL_5S"):
    self.assertIn(phase,S)
