@@ -5159,7 +5159,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           NetCloneServerMaybeRenderDashboard(Stats);
 
         // Adaptive pacing window: adjust early (before a storm grows) based on NACK pressure.
-        if (Stats != NULL && (PktCounter % 256ull) == 0)
+        if (Stats != NULL && (PktCounter % 32ull) == 0)
         {
           UINT32 NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
           /* Receiver feedback is the SINGLE congestion authority. Raw duplicate
@@ -5173,9 +5173,9 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         }
 
         // Periodic pause (but keep servicing NACKs during the pause).
-        if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
-        {
-          NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,EffDelayUs);
+        { 
+          UINT32 PaceUs=NcFastpathSpreadBudgetUs((UINT32)EffDelayUs,(UINT32)EffBurst,PktCounter);
+          if(PaceUs!=0u)NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs);
         }
 
         /* Cooperative read-ahead: do a small amount of source I/O every
@@ -5306,7 +5306,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
                 Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
             NetCloneServerServeNacks(Udp4,CtrlSock,&Retx,Stats);
-          if (Stats != NULL && (PktCounter % 256ull) == 0)
+          if (Stats != NULL && (PktCounter % 32ull) == 0)
           {
             UINT32 NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
             /* Receiver feedback is the SINGLE congestion authority. Raw duplicate
@@ -5319,10 +5319,10 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             if (gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
           }
 
-          if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
-          {
-            NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,EffDelayUs);
-          }
+          { 
+          UINT32 PaceUs=NcFastpathSpreadBudgetUs((UINT32)EffDelayUs,(UINT32)EffBurst,PktCounter);
+          if(PaceUs!=0u)NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs);
+        }
 
           SentBytes += This;
           Rem -= This;
@@ -5363,7 +5363,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
                   Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
               NetCloneServerServeNacks(Udp4,CtrlSock,&Retx,Stats);
-            if (Stats != NULL && (PktCounter % 256ull) == 0)
+            if (Stats != NULL && (PktCounter % 32ull) == 0)
             {
               UINT32 NowMs = (UINT32)(NetCloneGetTimeUs() / 1000ull);
               /* Receiver feedback is the SINGLE congestion authority. Raw duplicate
@@ -5376,10 +5376,10 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
               if (gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
             }
 
-            if (EffBurst > 0 && (Seq % (UINT64)EffBurst) == 0 && EffDelayUs > 0)
-            {
-              NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,EffDelayUs);
-            }
+            { 
+          UINT32 PaceUs=NcFastpathSpreadBudgetUs((UINT32)EffDelayUs,(UINT32)EffBurst,PktCounter);
+          if(PaceUs!=0u)NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs);
+        }
 
             SentBytes += This;
             Offset += This;
