@@ -5,7 +5,8 @@
 #ifndef NETCLONE_UDP_TX_PIPELINE_H
 #define NETCLONE_UDP_TX_PIPELINE_H
 #include "NetCloneTxLedger.h"
-#define NC_TX_PIPE_DEPTH 16u
+#include "NetCloneTxWindow.h"
+#define NC_TX_PIPE_DEPTH 64u
 #define NC_TX_PIPE_TIMEOUT_US 3000000ull
 #define NC_TX_PIPE_PACKET_BYTES (NETCLONE_HEADER_SIZE + NETCLONE_SEND_CHUNK_BYTES)
 typedef struct {
@@ -23,6 +24,7 @@ typedef struct {
 } NC_TX_PIPE_SLOT;
 typedef struct {
   NC_TX_LEDGER Ledger;
+  NC_TX_WINDOW Window;
   NC_TX_PIPE_SLOT Slot[NC_TX_PIPE_DEPTH];
   EFI_UDP4_PROTOCOL *Udp4;
   EFI_STATUS Error;
@@ -46,18 +48,23 @@ STATIC EFI_STATUS NcTxPipeOpen(EFI_UDP4_PROTOCOL *Udp4, NC_TX_PIPE **Out)
   Q=AllocateZeroPool(sizeof(*Q));
   if(!Q) return EFI_OUT_OF_RESOURCES;
   Q->Udp4=Udp4; Q->Error=EFI_SUCCESS;
-  NcTxLedgerInit(&Q->Ledger,NC_TX_PIPE_DEPTH);
+  /* Allocate a safe RESOURCE CAPACITY, not a fixed transmit window.
+   * On resource-constrained firmware accept fewer events, down to four;
+   * below that, the caller returns to the existing serial path. */
   for(I=0u;I<NC_TX_PIPE_DEPTH;I++)
   {
     S=gBS->CreateEvent(EVT_NOTIFY_SIGNAL,TPL_CALLBACK,
                        NetCloneOnTxComplete,&Q->Slot[I].Callback,&Q->Slot[I].Event);
     if(EFI_ERROR(S))
     {
-      while(I>0u) gBS->CloseEvent(Q->Slot[--I].Event);
+      if(I>=4u)break;
+      while(I>0u)gBS->CloseEvent(Q->Slot[--I].Event);
       FreePool(Q);
       return S;
     }
   }
+  NcTxLedgerInit(&Q->Ledger,(UINT32)I);
+  NcTxWindowInit(&Q->Window,(UINT32)I);
   *Out=Q;
   return EFI_SUCCESS;
 }
@@ -81,7 +88,7 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
     Q->Service(Q->ServiceContext);
   if(EFI_ERROR(PollStatus) && PollStatus!=EFI_NOT_READY &&
      !EFI_ERROR(Q->Error)) Q->Error=PollStatus;
-  for(I=0u;I<NC_TX_PIPE_DEPTH;I++)
+  for(I=0u;I<Q->Ledger.Capacity;I++)
   {
     NC_TX_PIPE_SLOT *P=&Q->Slot[I];
     EFI_STATUS Done;
@@ -100,6 +107,7 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
     if(EFI_ERROR(Done) && !EFI_ERROR(Q->Error)) Q->Error=Done;
     if(!EFI_ERROR(Done))
     {
+      NcTxWindowCompletion(&Q->Window);
       Q->Completed++;
       if(gServerStats && gServerStats->McastSending)
       {
@@ -119,7 +127,7 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
 STATIC EFI_STATUS NcTxPipeWaitRoom(NC_TX_PIPE *Q)
 {
   UINT64 Start=NetCloneGetTimeUs();
-  while(Q->Ledger.Active>=Q->Ledger.Capacity)
+  while(Q->Ledger.Active>=Q->Window.Current)
   {
     EFI_STATUS S=NcTxPipePump(Q);
     if(EFI_ERROR(S)) return S;
@@ -183,6 +191,7 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
       }
     }
     if(S!=EFI_NOT_READY) break;
+    NcTxWindowNotReady(&Q->Window);
     if(gServerStats && gServerStats->McastSending)gServerStats->HotpathTxNotReady++;
     if(NetCloneGetTimeUs()-Start>=NC_TX_PIPE_TIMEOUT_US)
     { (VOID)NcTxLedgerRelease(&Q->Ledger,Index,Gen);return EFI_TIMEOUT; }
@@ -264,9 +273,10 @@ STATIC EFI_STATUS NcTxPipeClose(NC_TX_PIPE **Ptr,BOOLEAN Abort)
   Q=*Ptr;
   S=NcTxPipeDrain(Q,Abort);
   if(!EFI_ERROR(S) && Q->Submitted!=Q->Completed) S=EFI_DEVICE_ERROR;
-  Print(L"TX_PIPE_RESULT submitted=%lu completed=%lu maxActive=%lu backpressureUs=%lu polls=%lu status=%r\n",
-        Q->Submitted,Q->Completed,Q->MaxInflight,Q->BusyWaitUs,Q->BusyPolls,S);
-  for(I=0u;I<NC_TX_PIPE_DEPTH;I++)gBS->CloseEvent(Q->Slot[I].Event);
+  Print(L"TX_PIPE_RESULT submitted=%lu completed=%lu maxActive=%lu backpressureUs=%lu polls=%lu windowPeak=%u windowFinal=%u backoffs=%u capacity=%u status=%r\n",
+        Q->Submitted,Q->Completed,Q->MaxInflight,Q->BusyWaitUs,Q->BusyPolls,
+        Q->Window.Peak,Q->Window.Current,Q->Window.Backoffs,Q->Ledger.Capacity,S);
+  for(I=0u;I<Q->Ledger.Capacity;I++)gBS->CloseEvent(Q->Slot[I].Event);
   FreePool(Q);*Ptr=NULL;
   return S;
 }
