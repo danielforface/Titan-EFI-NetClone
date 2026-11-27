@@ -3224,7 +3224,12 @@ typedef struct
   volatile UINT64 CompletedTokens;
   volatile UINT64 ValidDatagrams;
   volatile UINT64 ReceiveRearmErrors;
+  volatile UINT64 AppDrains;
+  volatile UINT64 MaxCompletedPerDrain;
+  volatile BOOLEAN FatalRearmError;
+  UINT64 LastAppDrainUs;
 } NETCLONE_PUMP_CONTEXT;
+STATIC NETCLONE_PUMP_CONTEXT *gNcActiveRxPump=NULL;
 
 STATIC UINT64 NetCloneAlignUp64(IN UINT64 Value, IN UINT64 Align)
 {
@@ -3449,7 +3454,27 @@ typedef struct
   EFI_EVENT Event;
   EFI_UDP4_COMPLETION_TOKEN Token;
   NETCLONE_RX_CONTEXT Ctx;
+  BOOLEAN NeedsRearm;
 } NETCLONE_RX_SLOT;
+
+/* At TPL_CALLBACK, after terminal callback or explicit refusal of ownership. */
+STATIC VOID NcRxRearm(NETCLONE_PUMP_CONTEXT *P,NETCLONE_RX_SLOT *Slot)
+{
+  EFI_STATUS S;
+  ZeroMem(&Slot->Token,sizeof(Slot->Token));
+  Slot->Token.Event=Slot->Event;
+  Slot->Ctx.Token=&Slot->Token;
+  S=P->Udp4->Receive(P->Udp4,&Slot->Token);
+  Slot->NeedsRearm=FALSE;
+  if(EFI_ERROR(S))
+  {
+    P->ReceiveRearmErrors++;
+    if(S==EFI_NOT_READY || S==EFI_OUT_OF_RESOURCES)
+      Slot->NeedsRearm=TRUE;
+    else
+      P->FatalRearmError=TRUE;
+  }
+}
 
 STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context)
 {
@@ -3470,6 +3495,8 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
   // We rely on the exact layout used by NetCloneRun's NETCLONE_RX_SLOT.
   {
     UINTN i;
+    UINT64 Before=P->CompletedTokens;
+    if(P->FatalRearmError)return;
     for (i = 0; i < P->RxRingCount; i++)
     {
       NETCLONE_RX_SLOT *Slot = &((NETCLONE_RX_SLOT *)P->RxRing)[i];
@@ -3484,6 +3511,13 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
       UINTN PayloadLen;
       BOOLEAN PushOk;
 
+      if(Slot->NeedsRearm && !Slot->Ctx.Done)
+      {
+        NcRxRearm(P,Slot);
+        if(P->FatalRearmError)break;
+        continue;
+      }
+      if(P->FatalRearmError)break;
       if (!Slot->Ctx.Done)
       {
         continue;
@@ -3494,20 +3528,14 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
       if (EFI_ERROR(Slot->Token.Status))
       {
         // Repost receive and move on.
-        ZeroMem(&Slot->Token, sizeof(Slot->Token));
-        Slot->Token.Event = Slot->Event;
-        Slot->Ctx.Token = &Slot->Token;
-        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        NcRxRearm(P,Slot);
         continue;
       }
 
       RxData = Slot->Token.Packet.RxData;
       if (RxData == NULL)
       {
-        ZeroMem(&Slot->Token, sizeof(Slot->Token));
-        Slot->Token.Event = Slot->Event;
-        Slot->Ctx.Token = &Slot->Token;
-        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        NcRxRearm(P,Slot);
         continue;
       }
 
@@ -3515,10 +3543,7 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
       if (TotalLen < NETCLONE_HEADER_SIZE)
       {
         gBS->SignalEvent(RxData->RecycleSignal);
-        ZeroMem(&Slot->Token, sizeof(Slot->Token));
-        Slot->Token.Event = Slot->Event;
-        Slot->Ctx.Token = &Slot->Token;
-        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        NcRxRearm(P,Slot);
         continue;
       }
 
@@ -3547,10 +3572,7 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
       if (HeaderFilled < NETCLONE_HEADER_SIZE)
       {
         gBS->SignalEvent(RxData->RecycleSignal);
-        ZeroMem(&Slot->Token, sizeof(Slot->Token));
-        Slot->Token.Event = Slot->Event;
-        Slot->Ctx.Token = &Slot->Token;
-        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        NcRxRearm(P,Slot);
         continue;
       }
 
@@ -3565,20 +3587,14 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
       if (PayloadLen > (UINTN)NETCLONE_MAX_PAYLOAD)
       {
         gBS->SignalEvent(RxData->RecycleSignal);
-        ZeroMem(&Slot->Token, sizeof(Slot->Token));
-        Slot->Token.Event = Slot->Event;
-        Slot->Ctx.Token = &Slot->Token;
-        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        NcRxRearm(P,Slot);
         continue;
       }
 
       if ((UINTN)NETCLONE_HEADER_SIZE + PayloadLen > TotalLen)
       {
         gBS->SignalEvent(RxData->RecycleSignal);
-        ZeroMem(&Slot->Token, sizeof(Slot->Token));
-        Slot->Token.Event = Slot->Event;
-        Slot->Ctx.Token = &Slot->Token;
-        (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+        NcRxRearm(P,Slot);
         continue;
       }
 
@@ -3597,14 +3613,31 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
 
       // Always recycle immediately to keep the NIC drained.
       gBS->SignalEvent(RxData->RecycleSignal);
-      ZeroMem(&Slot->Token, sizeof(Slot->Token));
-      Slot->Token.Event = Slot->Event;
-      Slot->Ctx.Token = &Slot->Token;
-      (VOID) P->Udp4->Receive(P->Udp4, &Slot->Token);
+      NcRxRearm(P,Slot);
 
       (VOID) PushOk;
     }
+    if(P->CompletedTokens-Before>P->MaxCompletedPerDrain)
+      P->MaxCompletedPerDrain=P->CompletedTokens-Before;
   }
+}
+
+/* Firmware timer delivery can be coarser than requested. Harvest after
+ * application-TPL Poll at the same TPL as the timer, serializing both
+ * drain paths. Never invoke Poll while raised. Timer remains a fallback. */
+STATIC VOID NcClientRxDrainAfterPoll(EFI_UDP4_PROTOCOL *Udp4)
+{
+  NETCLONE_PUMP_CONTEXT *P=gNcActiveRxPump;
+  EFI_TPL OldTpl;
+  UINT64 Now;
+  if(P==NULL || P->Udp4!=Udp4)return;
+  Now=NetCloneGetTimeUs();
+  if(P->LastAppDrainUs!=0ull && Now-P->LastAppDrainUs<100ull)return;
+  P->LastAppDrainUs=Now;
+  OldTpl=gBS->RaiseTPL(TPL_CALLBACK);
+  P->AppDrains++;
+  NetClonePumpTimerHandler(NULL,P);
+  gBS->RestoreTPL(OldTpl);
 }
 
 /* A posted UDP4 Receive owns its token and completion context until
@@ -3863,6 +3896,7 @@ STATIC EFI_STATUS NetCloneAsyncDiskPollComplete(
   if (Udp4 != NULL)
   {
     (VOID) Udp4->Poll(Udp4);
+    NcClientRxDrainAfterPoll(Udp4);
   }
 
   if (!D->Ctx.Done)
@@ -7186,6 +7220,7 @@ STATIC EFI_STATUS NetCloneUdp4SendBlockingFrom(
     while (Token.Status == EFI_NOT_READY)
     {
       PollSt = Udp4->Poll(Udp4);
+      NcClientRxDrainAfterPoll(Udp4);
       if (EFI_ERROR(PollSt) && (PollSt != EFI_NOT_READY))
       {
         NC_LOG_ERR(NC_E_UDP_TX_POLL_FAIL, PollSt, L"UDP4 Poll() failed while waiting for tx completion");
@@ -13570,6 +13605,7 @@ STATIC EFI_STATUS NetCloneWriteBlocksSliced(
     if (Udp4 != NULL)
     {
       (VOID) Udp4->Poll(Udp4);
+    NcClientRxDrainAfterPoll(Udp4);
     }
   }
 
@@ -14102,6 +14138,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     goto ExitRun;
   }
 
+  gNcActiveRxPump=&Pump;
   // Physical safety: firmware may own the NVMe controller. No controller
   // reset or PCI MMIO during standard restores. Use firmware BlockIo/BlockIo2.
   Print(L"STORAGE_POLICY=UEFI_BLOCK_IO direct_nvme_mmio=%u async_opt_in=%u\n",
@@ -14369,6 +14406,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
           Print(L"CLIENT_PRESSURE_5S actualUsedPct=%u tankPct=%u diskStagePct=%u reorderPct=%u blockIo2InFlight=%u committedMiB=%lu\n",
               NcGovMin(UsedPct,100u),TankPct,DiskBufPct,ReorderPct,
               (UINT32)AsyncDisk.InFlight,BytesWritten>>20);
+          Print(L"CLIENT_RX_SERVICE_5S appDrains=%lu completed=%lu maxBatch=%lu rearmErrors=%lu slots=%u\n",
+              Pump.AppDrains,Pump.CompletedTokens,Pump.MaxCompletedPerDrain,Pump.ReceiveRearmErrors,(UINT32)RxRingCount);
         }
       }
       /* Both the console and graphics show live packet/repair counts, not
@@ -14414,7 +14453,14 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     // callbacks can be deferred; firmware-only Poll() there may starve them.
     // Poll here as well so callbacks become runnable before checking the Tank.
     WorkerLastPoll = Udp4->Poll(Udp4);
+    NcClientRxDrainAfterPoll(Udp4);
     WorkerPollCalls++;
+    if(Pump.FatalRearmError)
+    {
+      Status=EFI_DEVICE_ERROR;
+      Print(L"RX_REARM_FATAL: receive token rearm failed; no success\n");
+      goto ExitRun;
+    }
     if (EFI_ERROR(WorkerLastPoll) && WorkerLastPoll != EFI_NOT_READY)
       WorkerPollErrors++;
 
@@ -14955,6 +15001,8 @@ ExitRun:
       Status = Ds;
     }
   }
+  gNcActiveRxPump=NULL;
+  if(Pump.FatalRearmError && !EFI_ERROR(Status))Status=EFI_DEVICE_ERROR;
   if (PumpEvent != NULL)
   {
     (VOID) gBS->SetTimer(PumpEvent, TimerCancel, 0);
