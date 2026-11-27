@@ -38,6 +38,28 @@ static inline UINT32 NcFastpathPaceRemainingUs(UINT32 BudgetUs,UINT64 ElapsedUs)
 {
   return ElapsedUs>=(UINT64)BudgetUs?0u:(UINT32)((UINT64)BudgetUs-ElapsedUs);
 }
+/* The governor controls the AVERAGE rate. Do not send 16 back-to-back
+ * frames at a low average rate and then sleep for several milliseconds:
+ * PXE firmware RX descriptors may exhaust during that microburst.
+ * At low rate spread every packet, at high rate amortize service in
+ * groups of 2 or 4. Rounded-up interval preserves the original cap.
+ * A rate transition can move the phase by at most 3 packets.
+ */
+static inline UINT32 NcFastpathPaceGroup(UINT32 DelayUs,UINT32 Burst)
+{
+  if(Burst==0u || DelayUs>=80u*Burst)return 1u;
+  if(DelayUs>=40u*Burst)return 2u;
+  return 4u;
+}
+static inline UINT32 NcFastpathSpreadBudgetUs(UINT32 DelayUs,UINT32 Burst,
+                                               UINT64 PacketCount)
+{
+  UINT32 Group;
+  if(DelayUs==0u || Burst==0u)return 0u;
+  Group=NcFastpathPaceGroup(DelayUs,Burst);
+  if(PacketCount%Group!=0ull)return 0u;
+  return (UINT32)(((UINT64)DelayUs*Group+Burst-1u)/Burst);
+}
 static inline UINT32 NcFastpathNominalKiBps(UINT32 Payload,
                                              UINT32 Burst,
                                              UINT32 PauseUs)
