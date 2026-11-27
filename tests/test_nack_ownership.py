@@ -24,9 +24,14 @@ class TestNackOwnership(unittest.TestCase):
         self.assertIn("NcRepairCanContinue((UINT32)Processed,", NACK)
         self.assertIn("ControlBudgetStartUs=NetCloneGetTimeUs()", NACK)
 
-    def test_per_client_repair_is_unicast_only(self):
-        self.assertIn("ClientIp,", NACK)
-        self.assertNotIn("mMulticastIp,", NACK)
+    def test_shared_repair_requires_cache_quorum_and_unicast_fallback(self):
+        self.assertIn("NetCloneCohortContains(Stats, ClientIp)", NACK)
+        self.assertLess(NACK.index("Cache->Valid[Slot]"),NACK.index("NcGroupRepairObserve("))
+        self.assertIn("Action==NC_GROUP_REPAIR_MULTICAST",NACK)
+        self.assertIn("NcGroupRepairCommit(&gNcGroupRepair,Want,NowMs",NACK)
+        self.assertIn("if(!RetxOk)",NACK)
+        self.assertIn("ClientIp,(UINT16)NETCLONE_UDP_PORT",NACK)
+        self.assertIn("GroupSuppressed",NACK)
 
     def test_slow_start_must_precede_auto_tuning(self):
         self.assertIn("UINTN FinalDelay = NC_GOV_START_DELAY_US;", SRC)
