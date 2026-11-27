@@ -21,7 +21,8 @@ class TestNackOwnership(unittest.TestCase):
         self.assertNotIn("EFI_IPv4_ADDRESS ClientIp = Rx->UdpSession.SourceAddress", NACK)
 
     def test_nack_processing_is_finite_per_send(self):
-        self.assertIn("Processed < 16u && CtrlSock->RxDone", NACK)
+        self.assertIn("NcRepairCanContinue((UINT32)Processed,", NACK)
+        self.assertIn("ControlBudgetStartUs=NetCloneGetTimeUs()", NACK)
 
     def test_per_client_repair_is_unicast_only(self):
         self.assertIn("ClientIp,", NACK)
