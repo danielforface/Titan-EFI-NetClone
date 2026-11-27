@@ -49,6 +49,12 @@ typedef struct {
   UINT32 StaleClients;
   UINT32 GovReporting;
   UINT32 GovExpected;
+  UINT32 GovDelayUs;
+  UINT32 GovBurst;
+  UINT32 NacksPerSec;
+  UINT32 RepairsPerSec;
+  UINT32 CacheMissPerSec;
+  UINT32 WorstLossPm;
   UINT64 ImageBytes;
   UINT64 WireBytes;
   UINT64 ZeroSavedBytes;
