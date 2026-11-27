@@ -1108,6 +1108,7 @@ STATIC VOID NcUiToggleGraphics(VOID)
 
 // הצהרות על פונקציות (כדי שהמהדר יכיר אותן גם אם הן כתובות למטה)
 #include "NetCloneCaptureName.h"
+#include "NetCloneRepairSchedule.h"
 STATIC EFI_INPUT_KEY NetCloneReadKey(VOID);
 STATIC VOID EFIAPI NetCloneOnTxComplete(IN EFI_EVENT Event, IN VOID *Context);
 STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context);
@@ -1648,6 +1649,7 @@ STATIC VOID NetCloneServerServeNacks(
   STATIC UINT64 LastDbgRetxTx = 0;
   STATIC UINT64 LastDbgRetxFail = 0;
   UINT64 ProfileEnterUs=0ull;
+  UINT64 ControlBudgetStartUs=0ull;
 
   if ((TxUdp4 == NULL) || (CtrlSock == NULL) || (CtrlSock->Udp4 == NULL) || (Cache == NULL))
   {
@@ -1762,9 +1764,13 @@ STATIC VOID NetCloneServerServeNacks(
 
   (VOID) CtrlSock->Udp4->Poll(CtrlSock->Udp4);
 
-  // Strict per-call RX budget: under real packet loss, servicing unlimited
-  // NACKs starves the forward multicast and makes the loss worse.
-  for (Processed = 0; Processed < 16u && CtrlSock->RxDone; Processed++)
+  // Budget BOTH the RX count and elapsed real firmware time. A single
+  // synchronous repair can be costly; subsequent packets resume next call.
+  // The first pending item always gets a chance; no NACK is discarded.
+  ControlBudgetStartUs=NetCloneGetTimeUs();
+  for (Processed = 0; CtrlSock->RxDone &&
+       NcRepairCanContinue((UINT32)Processed,
+            NetCloneGetTimeUs()-ControlBudgetStartUs); Processed++)
   {
     EFI_IPv4_ADDRESS ClientIp;
     CtrlSock->RxDone = FALSE;
@@ -13486,6 +13492,7 @@ STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 Missing
 // creates a feedback implosion and can occupy more LAN bandwidth than data.
 // Wait for normal reordering, then request ONLY missing sequences, rate-limited.
 STATIC UINT64 gNetCloneNackGapSeq = ~(UINT64)0;
+STATIC UINT32 gNetCloneNackStationKey=0u;
 STATIC UINT64 gNetCloneNackGapFirstUs = 0;
 STATIC UINT64 gNetCloneNackLastBurstUs = 0;
 #define NETCLONE_NACK_BURST_GAP_US 50000ull
@@ -13512,9 +13519,11 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
     return;
   }
 
-  // Give the firmware 10ms to reorder late packets; bound repairs to
-  // a 12-message burst every 50ms while the server retains the cache.
-  if (NowUs - gNetCloneNackGapFirstUs < 10000ull ||
+  // Each receiver uses its own stable IPv4 key, spreading synchronized
+  // multicast losses across a bounded <48ms gap-repair window. This never
+  // changes sequence ordering, and does not discard NACKs.
+  if (NowUs - gNetCloneNackGapFirstUs <
+          NcRepairFirstRequestAfterUs(gNetCloneNackStationKey,FirstMissing) ||
       (gNetCloneNackLastBurstUs != 0 &&
        NowUs - gNetCloneNackLastBurstUs < NETCLONE_NACK_BURST_GAP_US))
     return;
@@ -13846,6 +13855,17 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   ZeroMem(&gNcClientLiveMetrics,sizeof(gNcClientLiveMetrics));
   gNetCloneNackGapSeq = ~(UINT64)0;
   gNetCloneNackGapFirstUs = 0;
+  gNetCloneNackStationKey=0u;
+  {
+    EFI_UDP4_CONFIG_DATA Station;
+    if(!EFI_ERROR(Udp4->GetModeData(Udp4,&Station,NULL,NULL,NULL)))
+      gNetCloneNackStationKey=((UINT32)Station.StationAddress.Addr[0]<<24) |
+          ((UINT32)Station.StationAddress.Addr[1]<<16) |
+          ((UINT32)Station.StationAddress.Addr[2]<<8) |
+          (UINT32)Station.StationAddress.Addr[3];
+  }
+  Print(L"NACK_SCHEDULE station=%08x maxJitterUs=%u serviceBudgetUs=%lu\\n",
+      gNetCloneNackStationKey,NC_REPAIR_MAX_JITTER_US,NC_REPAIR_CTRL_BUDGET_US);
   gNetCloneNackLastBurstUs = 0;
   WorkerPollCalls = 0;
   WorkerPollErrors = 0;
