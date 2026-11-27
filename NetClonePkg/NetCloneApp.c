@@ -393,6 +393,7 @@ typedef struct
   UINT64 HotpathPrevTxCount,HotpathPrevTxUs,HotpathPrevCtrlCount,HotpathPrevCtrlUs;
   UINT64 HotpathPrevGuiUs,HotpathPrevPaceUs,HotpathPrevSourceUs;
   UINT32 McastLastDelayUs;
+  UINT32 LastNacksPerSec,LastRepairsPerSec,LastCacheMissPerSec;
   UINT32 McastLastBurst;
   EFI_STATUS McastLastStatus;
 
@@ -899,6 +900,12 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
   V.StaleClients=S->Governor.StaleClients;
   V.GovReporting=S->Governor.ReportingClients;
   V.GovExpected=S->Governor.ExpectedClients;
+  V.GovDelayUs=S->McastLastDelayUs;
+  V.GovBurst=S->McastLastBurst;
+  V.WorstLossPm=S->Governor.WorstLossPermille;
+  V.NacksPerSec=S->LastNacksPerSec;
+  V.RepairsPerSec=S->LastRepairsPerSec;
+  V.CacheMissPerSec=S->LastCacheMissPerSec;
   V.ImageBytes=S->FleetImageBytes;
   V.WireBytes=S->McastBytesSent;
   V.ZeroSavedBytes=S->McastZeroBytesElided;
@@ -1685,6 +1692,9 @@ STATIC VOID NetCloneServerServeNacks(
       UINTN PeerSlot;
       UINT32 MinDiskKiBps = 0xFFFFFFFFu;
       UINT32 DiskReports = 0u;
+      Stats->LastNacksPerSec=Perf.NacksPerSec;
+      Stats->LastRepairsPerSec=Perf.RepairsPerSec;
+      Stats->LastCacheMissPerSec=Perf.MissesPerSec;
       Stats->MeasuredWireKiBps=Perf.NewDataKiBps;
       Stats->MeasuredLogicalKiBps=Perf.LogicalKiBps;
       for (PeerSlot = 0u; PeerSlot < NC_GOV_MAX_PEERS; PeerSlot++)
