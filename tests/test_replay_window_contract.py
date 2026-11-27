@@ -8,7 +8,7 @@ W=(ROOT/"NetClonePkg"/"NetCloneReplayWindow.h").read_text(encoding="utf-8")
 
 class TestReplayWindowIntegration(unittest.TestCase):
     def test_guard_is_called_before_allocating_next_tx_token(self):
-        a=S.index("STATIC EFI_STATUS NetCloneUdp4SendPacket(")
+        a=S.rindex("STATIC EFI_STATUS NetCloneUdp4SendPacket(")
         b=S.index("STATIC EFI_STATUS",a+30)
         tx=S[a:b]
         self.assertLess(tx.index("NcTxPipeGuardReplay(Service,*InOutSeq)"),
