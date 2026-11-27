@@ -65,6 +65,8 @@ jobs:
           /tmp/netclone-replay-window
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/governor_repair_storm_native.c -o /tmp/netclone-gov-storm
           /tmp/netclone-gov-storm
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/field_pacing_native.c -o /tmp/netclone-field-pacing
+          /tmp/netclone-field-pacing
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/group_repair_native.c -o /tmp/netclone-group-repair
           /tmp/netclone-group-repair
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/tx_ledger_native.c -o /tmp/netclone-tx-ledger
