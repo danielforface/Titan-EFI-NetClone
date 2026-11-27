@@ -34,8 +34,8 @@ class TestScaleContract(unittest.TestCase):
     def test_gap_grace_and_only_missing_repair(self):
         self.assertNotIn("NetCloneClientSendNackBurst(", C)
         self.assertEqual(C.count("NetCloneClientSendSelectiveNacks(Udp4, ExpectedSeq,"), 5)
-        self.assertIn("NowUs - gNetCloneNackGapFirstUs < 10000ull", C)
-        self.assertIn("NowUs - gNetCloneNackLastBurstUs < NETCLONE_NACK_BURST_GAP_US", C)
+        self.assertIn("NcRepairFirstRequestAfterUs(gNetCloneNackStationKey,FirstMissing)", C)
+        self.assertIn("NcRepairJitterUs(gNetCloneNackStationKey,FirstMissing)/4u", C)
         self.assertIn("#define NETCLONE_NACK_BURST_GAP_US 50000ull", C)
         self.assertIn("if (!ReorderValid[Slot] || ReorderSeq[Slot] != Want)", C)
         self.assertIn("Requests < NETCLONE_NACK_BURST_MAX", C)
