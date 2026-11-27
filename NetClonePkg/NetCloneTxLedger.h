@@ -12,7 +12,7 @@ typedef uint32_t UINT32;
 typedef uint64_t UINT64;
 #endif
 
-#define NC_TX_LEDGER_CAPACITY 16u
+#define NC_TX_LEDGER_CAPACITY 64u
 #define NC_TX_SLOT_FREE 0u
 #define NC_TX_SLOT_RESERVED 1u
 #define NC_TX_SLOT_ACTIVE 2u
