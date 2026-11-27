@@ -40,6 +40,9 @@ typedef struct {
   UINT32 BufferUsedPct;
   UINT32 CumulativeNacks;
   UINT32 RecentNacks;
+  UINT32 RepeatedNacks;
+  UINT64 LastMissingGapSeq;
+  BOOLEAN MissingGapRecorded;
   UINT32 RecentForwardPackets;
   UINT32 RepairCursor;
   UINT64 ExpectedSeq;
@@ -68,6 +71,7 @@ typedef struct {
   UINT32 ReportingClients;
   UINT32 StaleClients;
   UINT32 RecentNacks;
+  UINT64 RepeatedNacks;
   UINT32 Backoffs;
   UINT32 SuppressedRepairs;
   UINT32 RepairAttempts;
@@ -87,7 +91,9 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   for (i = 0; i < NC_GOV_MAX_PEERS; i++) {
     NC_GOV_PEER *P = &State->Peers[i];
     P->Key = P->LastReportMs = P->LastActivityMs = P->BufferUsedPct = 0u;
-    P->CumulativeNacks = P->RecentNacks = P->RecentForwardPackets = P->RepairCursor = 0u;
+    P->CumulativeNacks = P->RecentNacks = P->RepeatedNacks = P->RecentForwardPackets = P->RepairCursor = 0u;
+    P->MissingGapRecorded=FALSE;
+    P->LastMissingGapSeq=0ull;
     P->ExpectedSeq = 0u;
     P->CommittedBytes = 0u;
     P->WriteRateKiBps = P->LastWriteMs = P->ProgressFlags = 0u;
@@ -104,6 +110,7 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   State->DelayUs = NcGovMin(NcGovMax(StartDelayUs, NC_GOV_MIN_DELAY_US), NC_GOV_MAX_DELAY_US);
   State->PeakBufferPct = State->ReportingClients = State->StaleClients = State->WorstLossPermille = 0u;
   State->RecentNacks = State->Backoffs = State->SuppressedRepairs = State->RepairAttempts = 0u;
+  State->RepeatedNacks=0ull;
   State->LimitingClientKey = 0u;
 }
 
@@ -129,7 +136,9 @@ static inline NC_GOV_PEER *NcGovGetPeer(NC_GOV_STATE *S, UINT32 Key, UINT32 NowM
   Vacant->LastReportMs = 0u;
   Vacant->LastActivityMs = NowMs;
   Vacant->BufferUsedPct = 0u;
-  Vacant->CumulativeNacks = Vacant->RecentNacks = Vacant->RecentForwardPackets = 0u;
+  Vacant->CumulativeNacks = Vacant->RecentNacks = Vacant->RepeatedNacks = Vacant->RecentForwardPackets = 0u;
+  Vacant->MissingGapRecorded=FALSE;
+  Vacant->LastMissingGapSeq=0ull;
   Vacant->ExpectedSeq = 0u;
   Vacant->CommittedBytes = 0u;
   Vacant->WriteRateKiBps = Vacant->LastWriteMs = Vacant->ProgressFlags = 0u;
@@ -156,6 +165,26 @@ static inline BOOLEAN NcGovReport(NC_GOV_STATE *S, UINT32 Key, UINT32 NowMs,
       10000000u);
   Delta = P->HasReport ? (UINT32)(CumulativeNacks - P->CumulativeNacks) : 0u;
   Delta = NcGovMin(Delta, 256u); /* wrap/invalid reports cannot overflow */
+  /* A repeated NACK for the SAME first-uncommitted sequence is a repair
+   * retry, NOT a new lost multicast frame. The old code repeatedly counted
+   * it as fresh loss, backing all 27 clients to 20ms/4 indefinitely.
+   * Still count the first report for a distinct gap, and independently
+   * back off on genuine RAM pressure or stale receiver feedback.
+   * Replay-window protection preserves this missing sequence in cache. */
+  if(Delta!=0u)
+  {
+    if(P->MissingGapRecorded && P->LastMissingGapSeq==ExpectedSeq)
+    {
+      P->RepeatedNacks=NcGovMin(P->RepeatedNacks+Delta,0xFFFFFFFFu);
+      S->RepeatedNacks+=Delta;
+      Delta=0u;
+    }
+    else
+    {
+      P->MissingGapRecorded=TRUE;
+      P->LastMissingGapSeq=ExpectedSeq;
+    }
+  }
   P->RecentNacks = NcGovMin(P->RecentNacks + Delta, 10000u);
   P->CumulativeNacks = CumulativeNacks;
   P->ExpectedSeq = ExpectedSeq;
