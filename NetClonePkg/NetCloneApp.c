@@ -903,6 +903,7 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
   V.GovDelayUs=S->McastLastDelayUs;
   V.GovBurst=S->McastLastBurst;
   V.WorstLossPm=S->Governor.WorstLossPermille;
+  V.RepeatedNacks=S->Governor.RepeatedNacks;
   V.NacksPerSec=S->LastNacksPerSec;
   V.RepairsPerSec=S->LastRepairsPerSec;
   V.CacheMissPerSec=S->LastCacheMissPerSec;
