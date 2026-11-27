@@ -1116,6 +1116,7 @@ STATIC VOID NcUiToggleGraphics(VOID)
 // הצהרות על פונקציות (כדי שהמהדר יכיר אותן גם אם הן כתובות למטה)
 #include "NetCloneCaptureName.h"
 #include "NetCloneRepairSchedule.h"
+#include "NetCloneReplayWindow.h"
 STATIC EFI_INPUT_KEY NetCloneReadKey(VOID);
 STATIC VOID EFIAPI NetCloneOnTxComplete(IN EFI_EVENT Event, IN VOID *Context);
 STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context);
@@ -4208,6 +4209,64 @@ STATIC VOID NcTxPipeServeControl(VOID *Opaque)
   NetCloneServerPumpBootDuringSend();
   NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
 }
+/* Do not evict a receiver's oldest needed sequence from the rolling
+ * retransmission cache. The server keeps servicing feedback + NACKs while
+ * forward data is held. This guards the 27-client multicast fleet.
+ * 120 seconds without recovery fails closed rather than looping 20 hours. */
+STATIC EFI_STATUS NcTxPipeGuardReplay(
+    NC_TX_PIPE_SERVICE_CONTEXT *C,UINT64 NextSeq)
+{
+  UINT64 StartedUs=0ull,LastNoticeUs=0ull;
+  if(C==NULL || C->Cache==NULL || C->Stats==NULL ||
+     !C->Stats->McastSending ||
+     (NextSeq % NC_REPLAY_CHECK_INTERVAL)!=0ull)
+    return EFI_SUCCESS;
+  if(C->Cache->Slots<=NC_REPLAY_RESERVE_SLOTS)
+    return EFI_OUT_OF_RESOURCES;
+  for(;;)
+  {
+    UINTN I,J;
+    UINT32 Lagging=0u;
+    UINT64 WorstExpected=NextSeq;
+    UINT32 NowMs=(UINT32)(NetCloneGetTimeUs()/1000ull);
+    for(I=0u;I<C->Stats->AuthorizedCount;I++)
+    {
+      UINT32 Key=C->Stats->AuthorizedClientKeys[I];
+      UINT64 Expected=0ull;
+      for(J=0u;J<NC_GOV_MAX_PEERS;J++)
+      {
+        NC_GOV_PEER *P=&C->Stats->Governor.Peers[J];
+        if(P->InUse && P->Key==Key && P->HasReport &&
+           (UINT32)(NowMs-P->LastReportMs)<=NC_GOV_FEEDBACK_VALID_MS)
+        {
+          Expected=P->ExpectedSeq;
+          break;
+        }
+      }
+      if(Expected<WorstExpected)WorstExpected=Expected;
+      if(NcReplayUnsafe(NextSeq,Expected,(UINT32)C->Cache->Slots,
+                        NC_REPLAY_RESERVE_SLOTS))
+        Lagging++;
+    }
+    if(Lagging==0u)return EFI_SUCCESS;
+    if(StartedUs==0ull)StartedUs=NetCloneGetTimeUs();
+    if(NetCloneGetTimeUs()-StartedUs>=NC_REPLAY_WATCHDOG_US)
+    {
+      Print(L"REPLAY_WINDOW_ABORT next=%lu slowest=%lu lagging=%u cacheSlots=%u\n",
+            NextSeq,WorstExpected,Lagging,(UINT32)C->Cache->Slots);
+      return EFI_TIMEOUT;
+    }
+    if(LastNoticeUs==0ull || NetCloneGetTimeUs()-LastNoticeUs>=5000000ull)
+    {
+      LastNoticeUs=NetCloneGetTimeUs();
+      Print(L"REPLAY_WINDOW_HOLD next=%lu slowest=%lu lagging=%u cacheSlots=%u\n",
+            NextSeq,WorstExpected,Lagging,(UINT32)C->Cache->Slots);
+    }
+    NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
+    (VOID)C->Udp4->Poll(C->Udp4);
+    gBS->Stall(100u);
+  }
+}
 
 STATIC EFI_STATUS NetCloneUdp4SendPacket(
     IN EFI_UDP4_PROTOCOL *Udp4,
@@ -4231,7 +4290,13 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
   if (Udp4 == NULL || TxEvent == NULL || TxCtx == NULL || InOutSeq == NULL)
     return EFI_INVALID_PARAMETER;
   if(gNcActiveTxPipe!=NULL)
+  {
+    NC_TX_PIPE_SERVICE_CONTEXT *Service=
+        (NC_TX_PIPE_SERVICE_CONTEXT *)gNcActiveTxPipe->ServiceContext;
+    EFI_STATUS GuardStatus=NcTxPipeGuardReplay(Service,*InOutSeq);
+    if(EFI_ERROR(GuardStatus))return GuardStatus;
     return NcTxPipeSubmit(gNcActiveTxPipe,InOutSeq,Payload,PayloadSize);
+  }
   if (!Magic && (PayloadSize > NETCLONE_MAX_PAYLOAD ||
                  (PayloadSize != 0u && Payload == NULL)))
     return EFI_INVALID_PARAMETER;
