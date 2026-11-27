@@ -764,6 +764,33 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
     NcText(G,TX+11,TY+161,2,Num,NC_AMBER,12);
     NcText(G,TX+11,TY+197,1,"FLUSH IS NOT",NC_MUTED,21);
     NcText(G,TX+11,TY+212,1,"SHA VERIFIED",NC_MUTED,21);
+    /* This is the active governor state, not a theoretical link speed.
+     * Show it directly in GOP: operator need not interrupt a 20-hour run
+     * or depend on UEFI keyboard support to diagnose the 20ms clamp. */
+    if(ChartY-TY-10>=360)
+    {
+      INT32 Half=(BW-TableW-12)/2;
+      NcText(G,TX+11,TY+239,1,"GOV DELAY US",NC_MUTED,20);
+      NcNumber(Num,sizeof(Num),S->GovDelayUs);
+      NcText(G,TX+11,TY+254,2,Num,
+             S->GovDelayUs>=20000u?NC_RED:NC_GREEN,12);
+      NcText(G,TX+Half,TY+239,1,"BURST",NC_MUTED,9);
+      NcNumber(Num,sizeof(Num),S->GovBurst);
+      NcText(G,TX+Half,TY+254,2,Num,NC_TEXT,9);
+      NcText(G,TX+11,TY+280,1,"FRESH PEERS",NC_MUTED,20);
+      NcNumber(Num,sizeof(Num),S->GovReporting);
+      NcText(G,TX+11,TY+296,2,Num,NC_TEXT,10);
+      NcText(G,TX+Half,TY+280,1,"STALE",NC_MUTED,9);
+      NcNumber(Num,sizeof(Num),S->StaleClients);
+      NcText(G,TX+Half,TY+296,2,Num,
+             S->StaleClients?NC_RED:NC_GREEN,10);
+      NcText(G,TX+11,TY+325,1,"NACK / SECOND",NC_MUTED,22);
+      NcNumber(Num,sizeof(Num),S->NacksPerSec);
+      NcText(G,TX+11,TY+340,2,Num,NC_AMBER,12);
+      NcText(G,TX+Half,TY+325,1,"CACHE MISS/S",NC_MUTED,18);
+      NcNumber(Num,sizeof(Num),S->CacheMissPerSec);
+      NcText(G,TX+Half,TY+340,2,Num,NC_RED,10);
+    }
     if(!Compact)
     {
       NcCard(G,BX,ChartY+8,BW,83);
