@@ -55,6 +55,7 @@ typedef struct {
   UINT32 RepairsPerSec;
   UINT32 CacheMissPerSec;
   UINT32 WorstLossPm;
+  UINT64 RepeatedNacks;
   UINT64 ImageBytes;
   UINT64 WireBytes;
   UINT64 ZeroSavedBytes;
