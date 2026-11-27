@@ -86,16 +86,19 @@ static UINT32 Count,PollCount,CancelCount,FailSubmit;
 static UINT8 Expected[128][NETCLONE_HEADER_SIZE+NETCLONE_SEND_CHUNK_BYTES];
 static UINT32 ExpectedLen[128];
 static UINT32 Accepted, BusyOnce;
+static UINT32 EventCount, EventFailAfter=1000u;
 static BOOLEAN HoldNotify;
 static EFI_UDP4_COMPLETION_TOKEN *DeferredToken;
 static EFI_STATUS MockCreate(UINT32 Type,UINT32 Tpl,void(*Fn)(EFI_EVENT,VOID *),
                               VOID *Ctx,EFI_EVENT *Out) {
-  MOCK_EVENT *E=(MOCK_EVENT *)calloc(1,sizeof(*E));
+  MOCK_EVENT *E;
   (void)Type;(void)Tpl;
+  if(EventCount>=EventFailAfter)return EFI_OUT_OF_RESOURCES;
+  E=(MOCK_EVENT *)calloc(1,sizeof(*E));
   if(!E)return EFI_OUT_OF_RESOURCES;
-  E->Cb=Fn;E->Ctx=Ctx;*Out=E;return EFI_SUCCESS;
+  E->Cb=Fn;E->Ctx=Ctx;*Out=E;EventCount++;return EFI_SUCCESS;
 }
-static EFI_STATUS MockClose(EFI_EVENT E){free(E);return EFI_SUCCESS;}
+static EFI_STATUS MockClose(EFI_EVENT E){assert(EventCount>0u);EventCount--;free(E);return EFI_SUCCESS;}
 static VOID MockStall(UINTN Us){ClockUs+=Us;}
 static UINT64 NetCloneGetTimeUs(VOID){return ClockUs;}
 static EFI_IPv4_ADDRESS NetCloneStreamDestination(VOID){
@@ -217,6 +220,15 @@ int main(void){
   }
   HoldNotify=FALSE;
   assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
+  Reset();Seq=0;EventFailAfter=7u;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  assert(Q->Ledger.Capacity==7u && Q->Window.Capacity==7u);
+  assert(NcTxPipeSubmit(Q,&Seq,Payload,16u)==EFI_SUCCESS);
+  assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS && EventCount==0u);
+  EventFailAfter=2u;Q=NULL;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_OUT_OF_RESOURCES);
+  assert(Q==NULL && EventCount==0u);
+  EventFailAfter=1000u;
   puts("TX pipeline native mock: 40 packets, immutable buffers, OOO, EFI_NOT_READY, deferred callback, cancel PASS");
   return 0;
 }
