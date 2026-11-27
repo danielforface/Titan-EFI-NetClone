@@ -1699,6 +1699,10 @@ STATIC VOID NetCloneServerServeNacks(
       Stats->LastNacksPerSec=Perf.NacksPerSec;
       Stats->LastRepairsPerSec=Perf.RepairsPerSec;
       Stats->LastCacheMissPerSec=Perf.MissesPerSec;
+      Print(L"NET_REPAIR_5S uniqueLossEvents=%u repeatNacks=%lu groupedRepairs=%lu groupSuppressed=%lu groupFallbacks=%lu repairRate=%u cacheMissRate=%u\n",
+            Stats->Governor.RecentNacks,Stats->Governor.RepeatedNacks,
+            gNcGroupRepair.Grouped,gNcGroupRepair.Suppressed,gNcGroupRepair.Fallback,
+            Perf.RepairsPerSec,Perf.MissesPerSec);
       Stats->MeasuredWireKiBps=Perf.NewDataKiBps;
       Stats->MeasuredLogicalKiBps=Perf.LogicalKiBps;
       for (PeerSlot = 0u; PeerSlot < NC_GOV_MAX_PEERS; PeerSlot++)
