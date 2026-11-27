@@ -1659,6 +1659,21 @@ STATIC VOID NetCloneServerServeNacks(
   // Keep a real-time-ish tick even while inside long send loops.
   ProfileEnterUs=NetCloneGetTimeUs();
   gServerTickMs = (UINT32)(ProfileEnterUs / 1000ull);
+  /* The main menu does not run during a multi-hour copy. Keep G
+   * non-blocking and read-only here so physical operators can switch
+   * between GOP and the causal console WITHOUT pausing or aborting data. */
+  if(Stats!=NULL && Stats->McastSending)
+  {
+    STATIC UINT64 LastUiKeyPollUs=0ull;
+    if(LastUiKeyPollUs==0ull ||
+       ProfileEnterUs-LastUiKeyPollUs>=250000ull)
+    {
+      EFI_INPUT_KEY K;
+      LastUiKeyPollUs=ProfileEnterUs;
+      if(NetCloneTryReadKey(&K) && (K.UnicodeChar==L'g'||K.UnicodeChar==L'G'))
+        NcUiToggleGraphics();
+    }
+  }
   NetCloneServerPumpBootDuringSend();
   if (Stats != NULL && Stats->McastSending)
   {
