@@ -790,6 +790,15 @@ EFI_STATUS NcServerGuiRender(IN OUT NC_SERVER_GUI *G, IN CONST NC_GUI_SNAPSHOT *
       NcText(G,TX+Half,TY+325,1,"CACHE MISS/S",NC_MUTED,18);
       NcNumber(Num,sizeof(Num),S->CacheMissPerSec);
       NcText(G,TX+Half,TY+340,2,Num,NC_RED,10);
+      if(ChartY-TY-10>=425)
+      {
+        NcText(G,TX+11,TY+366,1,"REPEAT NACKS",NC_MUTED,22);
+        NcNumber(Num,sizeof(Num),S->RepeatedNacks);
+        NcText(G,TX+11,TY+380,2,Num,NC_AMBER,13);
+        NcText(G,TX+Half,TY+366,1,"LOSS /1000",NC_MUTED,18);
+        NcNumber(Num,sizeof(Num),S->WorstLossPm);
+        NcText(G,TX+Half,TY+380,2,Num,NC_TEXT,10);
+      }
     }
     if(!Compact)
     {
