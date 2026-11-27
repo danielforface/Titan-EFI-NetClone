@@ -13956,7 +13956,16 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
           ((UINT32)Station.StationAddress.Addr[2]<<8) |
           (UINT32)Station.StationAddress.Addr[3];
   }
-  Print(L"NACK_SCHEDULE station=%08x maxJitterUs=%u serviceBudgetUs=%lu\\n",
+  if(gNetCloneNackStationKey==0u)
+  {
+    /* Some PXE UDP4 bindings leave StationAddress 0 even on an active
+     * interface. Fall back to local monotonic phase and protocol handle;
+     * only dephasing, never packet identity, depends on this seed. */
+    gNetCloneNackStationKey=NcRepairMix32(
+        (UINT32)NetCloneGetTimeUs() ^ (UINT32)(UINTN)Udp4);
+    if(gNetCloneNackStationKey==0u)gNetCloneNackStationKey=1u;
+  }
+  Print(L"NACK_SCHEDULE station=%08x maxJitterUs=%u serviceBudgetUs=%lu\n",
       gNetCloneNackStationKey,NC_REPAIR_MAX_JITTER_US,NC_REPAIR_CTRL_BUDGET_US);
   gNetCloneNackLastBurstUs = 0;
   WorkerPollCalls = 0;
