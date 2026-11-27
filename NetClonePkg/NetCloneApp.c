@@ -5122,7 +5122,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     TxPipe->Service=NcTxPipeServeControl;
     TxPipe->ServiceContext=&TxService;
     gNcActiveTxPipe=TxPipe;
-    Print(L"TX_PIPE_ACTIVE depth=%u\\n",(UINT32)NC_TX_PIPE_DEPTH);
+    Print(L"TX_PIPE_ACTIVE depth=%u\n",TxPipe->Ledger.Capacity);
   }
 
   if (!IsSparse)
