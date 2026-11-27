@@ -26,6 +26,9 @@ typedef unsigned char BOOLEAN;
 #define NC_GOV_RECENT_REPAIRS 16u
 #define NC_GOV_FEEDBACK_VALID_MS 2500u
 #define NC_GOV_REPAIR_COOLDOWN_MS 250u
+#define NC_GOV_LOSS_RESPONSE_MS 1000u
+#define NC_GOV_POST_LOSS_PROBE_MS 1500u
+#define NC_GOV_PROBE_CAUTION_MS 20000u
 #define NC_GOV_START_DELAY_US 1000u
 #define NC_GOV_MIN_DELAY_US 200u
 #define NC_GOV_MAX_DELAY_US 20000u
@@ -41,6 +44,7 @@ typedef struct {
   UINT32 CumulativeNacks;
   UINT32 RecentNacks;
   UINT32 RepeatedNacks;
+  UINT32 RecentRetries;
   UINT64 LastMissingGapSeq;
   BOOLEAN MissingGapRecorded;
   UINT32 RecentForwardPackets;
@@ -65,6 +69,12 @@ typedef struct {
   UINT32 LastTuneMs;
   UINT32 LastIncreaseMs;
   UINT32 LastBurstTuneMs;
+  UINT32 LastLossResponseMs;
+  UINT32 LastLossSeenMs;
+  UINT32 LastCleanDelayUs;
+  UINT32 StalledRetryPeers;
+  BOOLEAN HasLossResponse;
+  BOOLEAN HasSeenLoss;
   UINT32 DelayUs;
   UINT32 WorstLossPermille;
   UINT32 PeakBufferPct;
@@ -92,6 +102,7 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
     NC_GOV_PEER *P = &State->Peers[i];
     P->Key = P->LastReportMs = P->LastActivityMs = P->BufferUsedPct = 0u;
     P->CumulativeNacks = P->RecentNacks = P->RepeatedNacks = P->RecentForwardPackets = P->RepairCursor = 0u;
+    P->RecentRetries=0u;
     P->MissingGapRecorded=FALSE;
     P->LastMissingGapSeq=0ull;
     P->ExpectedSeq = 0u;
@@ -108,6 +119,10 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   State->ExpectedClients = NcGovMin(ExpectedClients, NC_GOV_MAX_PEERS);
   State->StartMs = State->LastTuneMs = State->LastIncreaseMs = State->LastBurstTuneMs = NowMs;
   State->DelayUs = NcGovMin(NcGovMax(StartDelayUs, NC_GOV_MIN_DELAY_US), NC_GOV_MAX_DELAY_US);
+  State->LastLossResponseMs=State->LastLossSeenMs=NowMs;
+  State->LastCleanDelayUs=0u;
+  State->StalledRetryPeers=0u;
+  State->HasLossResponse=State->HasSeenLoss=FALSE;
   State->PeakBufferPct = State->ReportingClients = State->StaleClients = State->WorstLossPermille = 0u;
   State->RecentNacks = State->Backoffs = State->SuppressedRepairs = State->RepairAttempts = 0u;
   State->RepeatedNacks=0ull;
@@ -137,6 +152,7 @@ static inline NC_GOV_PEER *NcGovGetPeer(NC_GOV_STATE *S, UINT32 Key, UINT32 NowM
   Vacant->LastActivityMs = NowMs;
   Vacant->BufferUsedPct = 0u;
   Vacant->CumulativeNacks = Vacant->RecentNacks = Vacant->RepeatedNacks = Vacant->RecentForwardPackets = 0u;
+  Vacant->RecentRetries=0u;
   Vacant->MissingGapRecorded=FALSE;
   Vacant->LastMissingGapSeq=0ull;
   Vacant->ExpectedSeq = 0u;
@@ -177,6 +193,7 @@ static inline BOOLEAN NcGovReport(NC_GOV_STATE *S, UINT32 Key, UINT32 NowMs,
     {
       P->RepeatedNacks=NcGovMin(P->RepeatedNacks+Delta,0xFFFFFFFFu);
       S->RepeatedNacks+=Delta;
+      P->RecentRetries=NcGovMin(P->RecentRetries+Delta,10000u);
       Delta=0u;
     }
     else
@@ -252,8 +269,8 @@ static inline BOOLEAN NcGovShouldRepair(NC_GOV_STATE *S, UINT32 Key,
 static inline UINT32 NcGovTune(NC_GOV_STATE *S, UINT32 NowMs)
 {
   UINT32 i, Reports = 0u, Worst = 0u, Limiter = 0u, Nacks = 0u;
-  UINT32 WorstLoss = 0u;
-  BOOLEAN Congested, Mild;
+  UINT32 WorstLoss = 0u, StalledRetries=0u;
+  BOOLEAN Congested, Mild, Fresh, LossCongested, LossMild;
   if (S == 0) return NC_GOV_START_DELAY_US;
   if ((UINT32)(NowMs - S->LastTuneMs) < 250u) return S->DelayUs;
   S->LastTuneMs = NowMs;
@@ -277,6 +294,8 @@ static inline UINT32 NcGovTune(NC_GOV_STATE *S, UINT32 NowMs)
     }
     if (Loss > WorstLoss) WorstLoss = Loss;
     Nacks += P->RecentNacks;
+    if(P->RecentRetries!=0u && P->RecentForwardPackets==0u)StalledRetries++;
+    P->RecentRetries=0u;
     P->RecentNacks = 0u;
     P->RecentForwardPackets = 0u;
     if (P->BufferUsedPct >= Worst) {
@@ -290,28 +309,52 @@ static inline UINT32 NcGovTune(NC_GOV_STATE *S, UINT32 NowMs)
   S->WorstLossPermille = WorstLoss;
   S->RecentNacks = Nacks;
   S->LimitingClientKey = Limiter;
+  S->StalledRetryPeers=StalledRetries;
 
-  Congested = (BOOLEAN)(Worst >= 80u || (Nacks != 0u && WorstLoss >= 150u));
-  Mild = (BOOLEAN)(Worst >= 60u || (Nacks != 0u && WorstLoss >= 100u));
-  if (Congested || (S->StaleClients != 0u &&
-                    (UINT32)(NowMs - S->StartMs) >= 3000u)) {
-    UINT32 Increase = NcGovMax(250u, S->DelayUs / (Congested ? 2u : 4u));
-    S->DelayUs = NcGovMin(S->DelayUs + Increase, NC_GOV_MAX_DELAY_US);
+  Fresh=(BOOLEAN)(Reports>=S->ExpectedClients && Reports!=0u);
+  Congested=(BOOLEAN)(Worst>=80u ||
+      (!Fresh && (UINT32)(NowMs-S->StartMs)>=3000u));
+  Mild=(BOOLEAN)(Worst>=60u);
+  LossCongested=(BOOLEAN)(Nacks!=0u && WorstLoss>=150u);
+  LossMild=(BOOLEAN)(Nacks!=0u && WorstLoss>=100u);
+  /* Hard capacity/feedback safety is independent of the NACK estimator.
+   * A repair storm is delayed feedback, not repeated proof that we must
+   * cut both burst and rate every 250ms. One rate response per 1s epoch
+   * leaves time for the repair and the next fresh heartbeat to arrive. */
+  if(Congested || Mild) {
+    UINT32 Increase=NcGovMax(Congested?250u:125u,
+                             S->DelayUs/(Congested?2u:4u));
+    S->DelayUs=NcGovMin(S->DelayUs+Increase,NC_GOV_MAX_DELAY_US);
+    S->LastIncreaseMs=NowMs;
     S->Backoffs++;
-    S->LastIncreaseMs = NowMs;
-  } else if (Mild) {
-    S->DelayUs = NcGovMin(S->DelayUs + NcGovMax(125u, S->DelayUs / 4u),
-                          NC_GOV_MAX_DELAY_US);
-    S->Backoffs++;
-    S->LastIncreaseMs = NowMs;
-  } else if (Reports >= S->ExpectedClients && Reports != 0u &&
-             Worst <= 30u && WorstLoss <= 20u &&
-             (UINT32)(NowMs - S->LastIncreaseMs) >=
-                 (WorstLoss == 0u ? 1000u : 2000u)) {
-    UINT32 Delta = NcGovMax(50u, S->DelayUs / 10u);
-    S->DelayUs = S->DelayUs > Delta ? NcGovMax(NC_GOV_MIN_DELAY_US, S->DelayUs - Delta) :
-                 NC_GOV_MIN_DELAY_US;
-    S->LastIncreaseMs = NowMs;
+    S->LastCleanDelayUs=0u; /* capacity constraint invalidates prior safe rate */
+  } else if(LossCongested || LossMild) {
+    S->LastLossSeenMs=NowMs;
+    S->HasSeenLoss=TRUE;
+    if(!S->HasLossResponse ||
+       (UINT32)(NowMs-S->LastLossResponseMs)>=NC_GOV_LOSS_RESPONSE_MS) {
+      UINT32 Increase=NcGovMax(50u,S->DelayUs/(LossCongested?4u:8u));
+      UINT32 Target=NcGovMax(S->DelayUs+Increase,S->LastCleanDelayUs);
+      S->DelayUs=NcGovMin(Target,NC_GOV_MAX_DELAY_US);
+      S->LastLossResponseMs=NowMs;
+      S->HasLossResponse=TRUE;
+      S->LastIncreaseMs=NowMs;
+      S->Backoffs++;
+    }
+  } else if(Fresh && Worst<=50u && WorstLoss<=20u && StalledRetries==0u) {
+    BOOLEAN Cautious=(BOOLEAN)(S->HasSeenLoss &&
+       (UINT32)(NowMs-S->LastLossSeenMs)<NC_GOV_PROBE_CAUTION_MS);
+    UINT32 ProbeMs=Cautious?NC_GOV_POST_LOSS_PROBE_MS:
+                             (WorstLoss==0u?1000u:2000u);
+    if((UINT32)(NowMs-S->LastIncreaseMs)>=ProbeMs &&
+       (!S->HasSeenLoss || (UINT32)(NowMs-S->LastLossSeenMs)>=ProbeMs)) {
+      UINT32 Delta=NcGovMax(Cautious?10u:50u,S->DelayUs/(Cautious?20u:10u));
+      /* A full quiet epoch at this delay is the rollback point. */
+      S->LastCleanDelayUs=S->DelayUs;
+      S->DelayUs=S->DelayUs>Delta?NcGovMax(NC_GOV_MIN_DELAY_US,S->DelayUs-Delta):
+                                 NC_GOV_MIN_DELAY_US;
+      S->LastIncreaseMs=NowMs;
+    }
   }
   return S->DelayUs;
 }
@@ -325,14 +368,17 @@ static inline UINT32 NcGovTuneBurst(NC_GOV_STATE *S, UINT32 NowMs, UINT32 Curren
   if (S == 0) return 4u;
   if (S->ReportingClients < S->ExpectedClients || S->ReportingClients == 0u)
     return 4u;
-  if (S->PeakBufferPct >= 80u || S->WorstLossPermille >= 150u)
+  if (S->PeakBufferPct >= 80u)
     return 4u;
+  /* Loss-only response already changed delay; changing burst too would
+   * multiply the backoff. Repeated unresolved gaps do not probe up. */
+  if(S->WorstLossPermille>=100u || S->StalledRetryPeers!=0u)return Burst;
   if ((UINT32)(NowMs - S->LastBurstTuneMs) < 500u)
     return Burst;
   S->LastBurstTuneMs = NowMs;
-  if (S->PeakBufferPct >= 60u || S->WorstLossPermille >= 100u)
+  if (S->PeakBufferPct >= 60u)
     return Burst > 4u ? Burst - 1u : 4u;
-  if (S->PeakBufferPct >= 40u || S->WorstLossPermille > 20u)
+  if (S->PeakBufferPct >= 50u || S->WorstLossPermille > 20u)
     return Burst; /* mild steady loss: HOLD rather than repeated slowdown */
   return NcGovMin(Burst + 1u, 16u);
 }
