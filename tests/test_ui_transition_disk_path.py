@@ -5,7 +5,9 @@ S=(Path(__file__).resolve().parents[1]/"NetClonePkg"/"NetCloneApp.c").read_text(
 class GModeAndDiskPaths(unittest.TestCase):
   def test_single_toggle_for_client_and_server(self):
     self.assertIn("STATIC VOID NcUiToggleGraphics(VOID)",S)
-    self.assertEqual(S.count("NcUiToggleGraphics();"),2)
+    self.assertEqual(S.count("NcUiToggleGraphics();"),3)
+    self.assertIn("if(Stats!=NULL && Stats->McastSending)",S)
+    self.assertIn("if(NetCloneTryReadKey(&K)",S)
     self.assertIn("NowUs-gNcUiLastGSwitchUs<350000ull",S)
     self.assertIn("UI_MODE=GRAPHIC_FIRST_G",S)
     self.assertIn("UI_MODE=CONSOLE",S)
