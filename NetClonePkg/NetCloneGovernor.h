@@ -50,6 +50,11 @@ typedef struct {
   UINT32 RecentForwardPackets;
   UINT32 RepairCursor;
   UINT64 ExpectedSeq;
+  UINT64 EpochExpectedSeq;
+  UINT64 ReportLag;
+  UINT64 PreviousEpochLag;
+  UINT32 LastForwardMs;
+  BOOLEAN EpochValid;
   UINT64 CommittedBytes;
   UINT32 WriteRateKiBps;
   UINT32 LastWriteMs;
@@ -86,6 +91,16 @@ typedef struct {
   UINT32 SuppressedRepairs;
   UINT32 RepairAttempts;
   UINT32 LimitingClientKey;
+  /* Production controller: actual sender head and retained replay capacity. */
+  UINT64 StreamHead;
+  UINT32 ReplayBudget;
+  UINT32 LastDecisionMs;
+  UINT32 ProbeBaseDelay;
+  UINT64 ProbeBaseProgress;
+  UINT64 MinEpochProgress;
+  UINT64 MaxReportLag;
+  UINT32 DecisionReason;
+  BOOLEAN ProbeActive;
 } NC_GOV_STATE;
 
 static inline UINT32 NcGovMin(UINT32 A, UINT32 B) { return A < B ? A : B; }
@@ -106,6 +121,9 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
     P->MissingGapRecorded=FALSE;
     P->LastMissingGapSeq=0ull;
     P->ExpectedSeq = 0u;
+    P->EpochExpectedSeq=P->ReportLag=P->PreviousEpochLag=0ull;
+    P->LastForwardMs=NowMs;
+    P->EpochValid=FALSE;
     P->CommittedBytes = 0u;
     P->WriteRateKiBps = P->LastWriteMs = P->ProgressFlags = 0u;
     P->HasWriteProgress = FALSE;
@@ -127,6 +145,13 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   State->RecentNacks = State->Backoffs = State->SuppressedRepairs = State->RepairAttempts = 0u;
   State->RepeatedNacks=0ull;
   State->LimitingClientKey = 0u;
+  State->StreamHead=0ull;
+  State->ReplayBudget=0u;
+  State->LastDecisionMs=NowMs;
+  State->ProbeBaseDelay=0u;
+  State->ProbeBaseProgress=State->MinEpochProgress=State->MaxReportLag=0ull;
+  State->DecisionReason=0u;
+  State->ProbeActive=FALSE;
 }
 
 static inline NC_GOV_PEER *NcGovGetPeer(NC_GOV_STATE *S, UINT32 Key, UINT32 NowMs)
@@ -156,6 +181,9 @@ static inline NC_GOV_PEER *NcGovGetPeer(NC_GOV_STATE *S, UINT32 Key, UINT32 NowM
   Vacant->MissingGapRecorded=FALSE;
   Vacant->LastMissingGapSeq=0ull;
   Vacant->ExpectedSeq = 0u;
+  Vacant->EpochExpectedSeq=Vacant->ReportLag=Vacant->PreviousEpochLag=0ull;
+  Vacant->LastForwardMs=NowMs;
+  Vacant->EpochValid=FALSE;
   Vacant->CommittedBytes = 0u;
   Vacant->WriteRateKiBps = Vacant->LastWriteMs = Vacant->ProgressFlags = 0u;
   Vacant->HasWriteProgress = FALSE;
@@ -204,6 +232,8 @@ static inline BOOLEAN NcGovReport(NC_GOV_STATE *S, UINT32 Key, UINT32 NowMs,
   }
   P->RecentNacks = NcGovMin(P->RecentNacks + Delta, 10000u);
   P->CumulativeNacks = CumulativeNacks;
+  if(!P->HasReport || Progress!=0ull)P->LastForwardMs=NowMs;
+  P->ReportLag=S->StreamHead>=ExpectedSeq?S->StreamHead-ExpectedSeq:0ull;
   P->ExpectedSeq = ExpectedSeq;
   P->BufferUsedPct = UsedPct;
   P->LastActivityMs = P->LastReportMs = NowMs;
@@ -262,6 +292,120 @@ static inline BOOLEAN NcGovShouldRepair(NC_GOV_STATE *S, UINT32 Key,
   return TRUE;
 }
 
+/* The legacy NACK/forward ratio is diagnostic ONLY when the actual
+ * sender head is available. It can reach 1000 merely because a feedback
+ * report arrived before its matching progress report. A receiver can
+ * experience repairs and still deliver excellent useful throughput.
+ *
+ * Production control uses bounded replay debt, cohort freshness, actual
+ * buffer pressure and measured advancement of the slowest receiver.
+ * It probes even during repair traffic, validates the result, and rolls
+ * back a failed probe. The independent replay guard remains authoritative.
+ * Sequence advancement is a packet metric, NOT a disk byte-rate claim:
+ * sparse extents can have different expanded lengths.
+ */
+#define NC_GOV_REASON_PROBE 1u
+#define NC_GOV_REASON_PRESSURE 2u
+#define NC_GOV_REASON_STALE 3u
+#define NC_GOV_REASON_DEBT 4u
+#define NC_GOV_REASON_NO_PROGRESS 5u
+#define NC_GOV_REASON_ROLLBACK 6u
+#define NC_GOV_REASON_HOLD 7u
+#define NC_GOV_REASON_LIMIT 8u
+static inline void NcGovObserveStream(NC_GOV_STATE *S,UINT64 Head,
+                                      UINT32 ReplayBudget)
+{
+  if(!S)return;
+  if(Head>=S->StreamHead)S->StreamHead=Head;
+  S->ReplayBudget=ReplayBudget;
+}
+static inline UINT32 NcGovTuneObserved(NC_GOV_STATE *S,UINT32 NowMs)
+{
+  UINT32 i,Elapsed=(UINT32)(NowMs-S->LastDecisionMs);
+  UINT64 MinAdvance=~0ull,MaxLag=0ull;
+  BOOLEAN Debt=FALSE,Stalled=FALSE,Ready=TRUE;
+  BOOLEAN Fresh=(BOOLEAN)(S->ReportingClients>=S->ExpectedClients &&
+                          S->ReportingClients!=0u);
+  /* Genuine pressure can preempt a probe. Only one backoff per decision
+   * epoch; do not repeatedly react to the same heartbeat every packet. */
+  if(Elapsed<1000u &&
+     !(S->PeakBufferPct>=80u && S->DecisionReason!=NC_GOV_REASON_PRESSURE))
+    return S->DelayUs;
+  S->LastDecisionMs=NowMs;
+  for(i=0u;i<NC_GOV_MAX_PEERS;i++)
+  {
+    NC_GOV_PEER *P=&S->Peers[i];
+    UINT64 Advance,Lag;
+    if(!P->InUse || !P->HasReport ||
+       (UINT32)(NowMs-P->LastReportMs)>NC_GOV_FEEDBACK_VALID_MS)continue;
+    Lag=P->ReportLag;
+    if(Lag>MaxLag)MaxLag=Lag;
+    if(Lag>=(UINT64)S->ReplayBudget*3ull/4ull ||
+       (P->EpochValid && Lag>=(UINT64)S->ReplayBudget/2ull &&
+        Lag>P->PreviousEpochLag+(UINT64)S->ReplayBudget/16ull))
+      Debt=TRUE;
+    if(Lag>32ull && (UINT32)(NowMs-P->LastForwardMs)>=1500u)
+      Stalled=TRUE;
+    if(!P->EpochValid)Ready=FALSE;
+    Advance=P->EpochValid?P->ExpectedSeq-P->EpochExpectedSeq:0ull;
+    /* Normalize across delayed scheduling epochs. */
+    Advance=Elapsed!=0u?Advance*1000ull/Elapsed:0ull;
+    if(Advance<MinAdvance)MinAdvance=Advance;
+    P->EpochExpectedSeq=P->ExpectedSeq;
+    P->PreviousEpochLag=Lag;
+    P->EpochValid=TRUE;
+  }
+  if(MinAdvance==~0ull)MinAdvance=0ull;
+  S->MinEpochProgress=MinAdvance;
+  S->MaxReportLag=MaxLag;
+  if(S->PeakBufferPct>=60u ||
+     (!Fresh && (UINT32)(NowMs-S->StartMs)>=3000u) || Debt || Stalled)
+  {
+    UINT32 Before=S->DelayUs;
+    UINT32 Increase=NcGovMax(50u,Before/(S->PeakBufferPct>=80u?2u:4u));
+    UINT32 Target=NcGovMax(Before+Increase,S->ProbeActive?S->ProbeBaseDelay:0u);
+    S->DelayUs=NcGovMin(Target,NC_GOV_MAX_DELAY_US);
+    S->ProbeActive=FALSE;
+    S->Backoffs++;
+    S->DecisionReason=S->PeakBufferPct>=60u?NC_GOV_REASON_PRESSURE:
+                       !Fresh?NC_GOV_REASON_STALE:
+                       Debt?NC_GOV_REASON_DEBT:NC_GOV_REASON_NO_PROGRESS;
+    return S->DelayUs;
+  }
+  if(!Fresh || !Ready || MinAdvance==0ull)
+  {
+    S->ProbeActive=FALSE;
+    S->DecisionReason=NC_GOV_REASON_HOLD;
+    return S->DelayUs;
+  }
+  /* Compare a completed rate probe against the preceding useful-progress
+   * epoch. Even high NACK counts cannot block another probe forever if
+   * all receivers keep advancing and replay debt remains bounded. */
+  if(S->ProbeActive && MinAdvance*10ull<S->ProbeBaseProgress*8ull)
+  {
+    S->DelayUs=S->ProbeBaseDelay;
+    S->ProbeActive=FALSE;
+    S->DecisionReason=NC_GOV_REASON_ROLLBACK;
+    return S->DelayUs;
+  }
+  S->ProbeActive=FALSE;
+  if(S->DelayUs<=NC_GOV_MIN_DELAY_US)
+  {
+    S->DecisionReason=NC_GOV_REASON_LIMIT;
+    return S->DelayUs;
+  }
+  S->ProbeBaseProgress=MinAdvance;
+  S->ProbeBaseDelay=S->DelayUs;
+  S->ProbeActive=TRUE;
+  S->DecisionReason=NC_GOV_REASON_PROBE;
+  /* Recover rapidly from artificial 20ms clamps; finer steps near line
+   * rate. No hard throughput assertion is made from the pacing envelope. */
+  S->DelayUs=NcGovMax(NC_GOV_MIN_DELAY_US,
+      S->DelayUs-(S->DelayUs>=4000u?S->DelayUs/2u:
+                  NcGovMax(20u,S->DelayUs/5u)));
+  return S->DelayUs;
+}
+
 /* Tune using loss relative to REAL forward sequence progress rather than
  * raw NACK count. A client repeatedly asking for the same gap must not
  * multiply backoffs every 256 packets until the link is effectively dead.
@@ -310,6 +454,7 @@ static inline UINT32 NcGovTune(NC_GOV_STATE *S, UINT32 NowMs)
   S->RecentNacks = Nacks;
   S->LimitingClientKey = Limiter;
   S->StalledRetryPeers=StalledRetries;
+  if(S->ReplayBudget!=0u)return NcGovTuneObserved(S,NowMs);
 
   Fresh=(BOOLEAN)(Reports>=S->ExpectedClients && Reports!=0u);
   Congested=(BOOLEAN)(Worst>=80u ||
@@ -370,6 +515,15 @@ static inline UINT32 NcGovTuneBurst(NC_GOV_STATE *S, UINT32 NowMs, UINT32 Curren
     return 4u;
   if (S->PeakBufferPct >= 80u)
     return 4u;
+  if(S->ReplayBudget!=0u)
+  {
+    if(S->PeakBufferPct>=60u || S->DecisionReason==NC_GOV_REASON_DEBT ||
+       S->DecisionReason==NC_GOV_REASON_NO_PROGRESS ||
+       S->DecisionReason==NC_GOV_REASON_ROLLBACK)return Burst;
+    if(S->DecisionReason==NC_GOV_REASON_PROBE ||
+       S->DecisionReason==NC_GOV_REASON_LIMIT)return 16u;
+    return Burst;
+  }
   /* Loss-only response already changed delay; changing burst too would
    * multiply the backoff. Repeated unresolved gaps do not probe up. */
   if(S->WorstLossPermille>=100u || S->StalledRetryPeers!=0u)return Burst;
