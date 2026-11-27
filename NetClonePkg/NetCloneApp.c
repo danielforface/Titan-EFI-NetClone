@@ -1118,6 +1118,7 @@ STATIC VOID NcUiToggleGraphics(VOID)
 #include "NetCloneCaptureName.h"
 #include "NetCloneRepairSchedule.h"
 #include "NetCloneReplayWindow.h"
+#include "NetCloneGroupRepair.h"
 STATIC EFI_INPUT_KEY NetCloneReadKey(VOID);
 STATIC VOID EFIAPI NetCloneOnTxComplete(IN EFI_EVENT Event, IN VOID *Context);
 STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context);
@@ -1639,6 +1640,7 @@ STATIC VOID NetCloneRetxCacheStore(
   C->Valid[Slot] = TRUE;
 }
 
+STATIC NC_GROUP_REPAIR_STATE gNcGroupRepair;
 STATIC VOID NetCloneServerServeNacks(
     IN EFI_UDP4_PROTOCOL *TxUdp4,
     IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
@@ -1932,39 +1934,58 @@ STATIC VOID NetCloneServerServeNacks(
           }
           else if (Cache->Valid[Slot] && (Cache->Seq[Slot] == Want) && (Cache->Lens[Slot] >= NETCLONE_HEADER_SIZE) && (Cache->Lens[Slot] <= NETCLONE_PACKET_MAX))
           {
-            EFI_STATUS RetxStatus;
+            EFI_STATUS RetxStatus=EFI_NOT_READY;
             EFI_UDP4_PROTOCOL *RetxUdp4;
-            BOOLEAN RetxOk;
+            BOOLEAN RetxOk=FALSE;
+            BOOLEAN GroupSuppressed=FALSE;
+            UINT32 Key=((UINT32)ClientIp.Addr[0]<<24) |
+                       ((UINT32)ClientIp.Addr[1]<<16) |
+                       ((UINT32)ClientIp.Addr[2]<<8) |
+                        (UINT32)ClientIp.Addr[3];
+            UINT32 Action=Stats!=NULL && Stats->McastSending?
+                NcGroupRepairObserve(&gNcGroupRepair,Want,Key,NowMs):
+                NC_GROUP_REPAIR_UNICAST;
 
-            if (Stats != NULL)
+            if (Stats != NULL)Stats->NackCacheHit++;
+            /* First two distinct receivers are repaired by the established
+             * unicast path. A third matching gap inside 125ms upgrades
+             * exactly one CACHED datagram to multicast. Every receiver
+             * already has duplicate/out-of-order sequence suppression.
+             * The original per-client unicast remains the fallback. */
+            if(Action==NC_GROUP_REPAIR_WAIT)
             {
-              Stats->NackCacheHit++;
+              GroupSuppressed=TRUE;
+              if(Stats!=NULL)Stats->NackSuppressed++;
+            }
+            else
+            {
+              if(Action==NC_GROUP_REPAIR_MULTICAST && TxUdp4!=NULL)
+              {
+                EFI_IPv4_ADDRESS Group=NetCloneStreamDestination();
+                RetxStatus=NetCloneUdp4SendBlockingFrom(
+                    TxUdp4,(UINT16)NETCLONE_UDP_PORT,
+                    Group,(UINT16)NETCLONE_UDP_PORT,
+                    Cache->Packets+(Slot*(UINTN)NETCLONE_PACKET_MAX),
+                    Cache->Lens[Slot]);
+                NcGroupRepairCommit(&gNcGroupRepair,Want,NowMs,
+                                    (int)!EFI_ERROR(RetxStatus));
+                if(!EFI_ERROR(RetxStatus))RetxOk=TRUE;
+              }
+              if(!RetxOk)
+              {
+                /* Multicast repair may fail on some NIC firmware; ordinary
+                 * unicast is always available and preserves correctness. */
+                RetxUdp4=(CtrlSock->Udp4!=NULL)?CtrlSock->Udp4:TxUdp4;
+                RetxStatus=NetCloneUdp4SendBlockingFrom(
+                    RetxUdp4,(UINT16)NETCLONE_CTRL_PORT,
+                    ClientIp,(UINT16)NETCLONE_UDP_PORT,
+                    Cache->Packets+(Slot*(UINTN)NETCLONE_PACKET_MAX),
+                    Cache->Lens[Slot]);
+                RetxOk=(BOOLEAN)!EFI_ERROR(RetxStatus);
+              }
             }
 
-            // IMPORTANT: do NOT block indefinitely on retransmits.
-            // Use the control socket (not joined to multicast) and a Poll-based completion loop.
-            RetxUdp4 = (CtrlSock->Udp4 != NULL) ? CtrlSock->Udp4 : TxUdp4;
-            RetxOk = FALSE;
-            RetxStatus = NetCloneUdp4SendBlockingFrom(
-                RetxUdp4,
-                (UINT16)NETCLONE_CTRL_PORT,
-                ClientIp,
-                (UINT16)NETCLONE_UDP_PORT,
-                Cache->Packets + (Slot * (UINTN)NETCLONE_PACKET_MAX),
-                Cache->Lens[Slot]);
-
-            if (!EFI_ERROR(RetxStatus))
-            {
-              RetxOk = TRUE;
-            }
-            // Never multicast a per-client NACK repair: replaying all
-            // missing packets to the whole LAN multiplies congestion and
-            // can starve the original stream. A unicast failure is counted
-            // and the receiver may safely retry after pacing backs off.
-            if (EFI_ERROR(RetxStatus))
-              RetxOk = FALSE;
-
-            if (Stats != NULL)
+            if (Stats != NULL && !GroupSuppressed)
             {
               Stats->NackLastRetxStatus = RetxStatus;
               if (RetxOk)
@@ -1977,7 +1998,12 @@ STATIC VOID NetCloneServerServeNacks(
               }
             }
 
-            if (RetxOk)
+            if (GroupSuppressed)
+            {
+              /* Grouped repair already sent; retry is permitted after the
+               * short multicast suppression window expires. */
+            }
+            else if (RetxOk)
             {
 
               // Throttled "proof" line: confirms we actually retransmitted a specific sequence.
@@ -4975,6 +5001,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
     Stats->McastSends++;
     Stats->McastSending = TRUE;
+    NcGroupRepairInit(&gNcGroupRepair);
     NcPerfReset(&Stats->Perf);
     Stats->MeasuredWireKiBps=0u;
     Stats->MeasuredLogicalKiBps=0u;
