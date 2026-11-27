@@ -1783,6 +1783,10 @@ STATIC VOID NetCloneServerServeNacks(
               RUs/1000ull,GUs/1000ull,CUs/1000ull,TxUs/1000ull,
               SubmitUs/1000ull,SubmitCalls,Stats->TxApiSubmitPeakUs,
               QueuePollUs/1000ull,QueuePollCalls);
+        Print(L"GOV_DECISION_5S reason=%u progressPktsPerSec=%lu reportLag=%lu replayBudget=%u probe=%u baseDelay=%u\n",
+            Stats->Governor.DecisionReason,Stats->Governor.MinEpochProgress,
+            Stats->Governor.MaxReportLag,Stats->Governor.ReplayBudget,
+            (UINT32)Stats->Governor.ProbeActive,Stats->Governor.ProbeBaseDelay);
         Stats->PacePrevActualUs=Stats->PaceActualUs;
         Stats->PacePrevStallUs=Stats->PaceStallUs;
         Stats->PacePrevControlUs=Stats->PaceControlUs;
@@ -5043,6 +5047,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   {
     NcGovInit(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull),
               NcGovMax(Stats->TransferCohortSize, 1u), (UINT32)EffDelayUs);
+    NcGovObserveStream(&Stats->Governor,0ull,(UINT32)Retx.Slots-NC_REPLAY_RESERVE_SLOTS);
+    Print(L"GOV_OBSERVED_V1 replayBudget=%u lossRatio=diagnostic_only\n",Stats->Governor.ReplayBudget);
     Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
     Stats->McastSends++;
     Stats->McastSending = TRUE;
@@ -5185,6 +5191,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
         if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, Ptr + Offset, This);
         NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
+        if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,(UINT32)Retx.Slots-NC_REPLAY_RESERVE_SLOTS);
         PktCounter++;
         if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
               Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
@@ -5336,6 +5343,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
               NetCloneServerMaybeRenderDashboard(Stats);
             }
           }
+          if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,(UINT32)Retx.Slots-NC_REPLAY_RESERVE_SLOTS);
           PktCounter++;
           if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
                 Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
@@ -5393,6 +5401,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
             if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, Ptr + Offset, This);
             NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
+            if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,(UINT32)Retx.Slots-NC_REPLAY_RESERVE_SLOTS);
             PktCounter++;
             if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
                   Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
