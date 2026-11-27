@@ -21,6 +21,7 @@ int main(void) {
   assert(S.Fallback==1ull);
   assert(NcGroupRepairObserve(&S,500ull,105u,1203u)==NC_GROUP_REPAIR_MULTICAST);
   assert(NcGroupRepairObserve(&S,501ull,105u,1204u)==NC_GROUP_REPAIR_UNICAST);
+  NcGroupRepairInit(&S);
   /* Same cohort, different missing sequences: NO cross-sequence grouping. */
   assert(NcGroupRepairObserve(&S,629ull,200u,1210u)==NC_GROUP_REPAIR_UNICAST);
   assert(NcGroupRepairObserve(&S,500ull,200u,1210u)==NC_GROUP_REPAIR_UNICAST);
