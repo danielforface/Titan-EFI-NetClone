@@ -54,6 +54,14 @@ int main(void) {
   assert(G.DelayUs==old&&G.DecisionReason==NC_GOV_REASON_ROLLBACK);
   epoch(5000u,1000ull,100u,20u,0u,26u);
   assert(G.ProbeActive&&G.DelayUs<old);
+  /* A burst-only probe must restore BOTH actuators, not merely delay. */
+  head=1000ull;nacks=0u;burst=4u;
+  NcGovInit(&G,1000u,26u,2000u);
+  epoch(2000u,1000ull,100u,20u,0u,26u);
+  epoch(3000u,1000ull,100u,20u,0u,26u);
+  assert(burst==8u&&G.DelayUs==2000u);
+  epoch(4000u,100ull,100u,20u,0u,26u);
+  assert(burst==4u&&G.DelayUs==2000u&&G.DecisionReason==NC_GOV_REASON_ROLLBACK);
   puts("OBSERVED_PROBE_ROLLBACK_RETRY_PRESSURE_STALE_DEBT_PASS");
   return 0;
 }
