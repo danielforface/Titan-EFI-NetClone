@@ -4247,7 +4247,7 @@ STATIC VOID NcTxPipeServeControl(VOID *Opaque)
 STATIC EFI_STATUS NcTxPipeGuardReplay(
     NC_TX_PIPE_SERVICE_CONTEXT *C,UINT64 NextSeq)
 {
-  UINT64 StartedUs=0ull,LastNoticeUs=0ull;
+  UINT64 LastProgressUs=0ull,LastWorstExpected=0ull,LastNoticeUs=0ull;
   if(C==NULL || C->Cache==NULL || C->Stats==NULL ||
      !C->Stats->McastSending ||
      (NextSeq % NC_REPLAY_CHECK_INTERVAL)!=0ull)
@@ -4280,8 +4280,15 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
         Lagging++;
     }
     if(Lagging==0u)return EFI_SUCCESS;
-    if(StartedUs==0ull)StartedUs=NetCloneGetTimeUs();
-    if(NetCloneGetTimeUs()-StartedUs>=NC_REPLAY_WATCHDOG_US)
+    /* Watchdog measures NO PROGRESS, not total time in protective hold:
+     * a fleet recovering slowly must never be aborted while its oldest
+     * missing sequence is still advancing toward safety. */
+    if(LastProgressUs==0ull || WorstExpected>LastWorstExpected)
+    {
+      LastWorstExpected=WorstExpected;
+      LastProgressUs=NetCloneGetTimeUs();
+    }
+    if(NetCloneGetTimeUs()-LastProgressUs>=NC_REPLAY_WATCHDOG_US)
     {
       Print(L"REPLAY_WINDOW_ABORT next=%lu slowest=%lu lagging=%u cacheSlots=%u\n",
             NextSeq,WorstExpected,Lagging,(UINT32)C->Cache->Slots);
