@@ -196,17 +196,19 @@ jobs:
           # must not accidentally qualify a change to the new pipeline.
           python - <<'PY'
           import pathlib, re
+          header = pathlib.Path("NetClonePkg/NetCloneUdpTxPipeline.h").read_text()
+          max_capacity = int(re.search(r"(?m)^#define NC_TX_PIPE_DEPTH (\d+)u$", header).group(1))
           for name in ("server_raw.txt", "server_sparse.txt", "server_unicast.txt"):
-              text = (pathlib.Path("virtual_lab/logs") / name).read_text(errors="replace")
-              assert "TX_PIPE_ACTIVE depth=16" in text, (name, "pipeline not active")
-              m = re.search(r"TX_PIPE_RESULT submitted=(\d+) completed=(\d+) maxActive=(\d+)", text)
-              assert m, (name, "no terminal TX ledger evidence")
-              sent, done, max_active = map(int, m.groups())
-              # QEMU Virtio UDP4 may mark TX terminal synchronously inside Transmit.
-              # max_active=0 is then truthful (no pending tokens); the native
-              # delayed-firmware mock separately requires depth=16.
-              assert sent > 0 and sent == done and 0 <= max_active <= 16, (name, sent, done, max_active)
-              print("TX_PIPE_QEMU_PASS", name, "submitted", sent, "max_active", max_active)
+              log = (pathlib.Path("virtual_lab/logs") / name).read_text(errors="replace")
+              active = re.findall(r"TX_PIPE_ACTIVE depth=(\d+)", log)
+              assert len(active) == 1, (name, "missing or ambiguous pipeline activation", active)
+              results = re.findall(r"TX_PIPE_RESULT submitted=(\d+) completed=(\d+) maxActive=(\d+) backpressureUs=(\d+) polls=(\d+) windowPeak=(\d+) windowFinal=(\d+) backoffs=(\d+) capacity=(\d+) status=Success\b", log)
+              assert len(results) == 1, (name, "missing or ambiguous successful terminal ledger", results)
+              sent, done, pending, wait, polls, peak, final, backoffs, capacity = map(int, results[0])
+              assert 4 <= capacity <= max_capacity and capacity == int(active[0]), (name, "capacity mismatch", capacity, active)
+              assert sent > 0 and sent == done and 0 <= pending <= peak <= capacity and 1 <= final <= peak, (name, "invalid ledger/window", results)
+              assert "TX_PIPE_UNAVAILABLE" not in log and "FATAL_TX_PIPE_UNDRAINED" not in log, (name, "fallback or unsafe drain")
+              print("TX_PIPE_QEMU_PASS", name, "submitted", sent, "max_active", pending, "capacity", capacity, "window_peak", peak)
           PY
           # Explain speed using actual firmware counters, not theoretical PHY.
           # The analysis is observation-only and does not relax integrity gates.
