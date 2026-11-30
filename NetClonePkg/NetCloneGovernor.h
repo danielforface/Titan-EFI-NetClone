@@ -99,6 +99,7 @@ typedef struct {
   UINT32 ProbeBaseBurst;
   UINT32 ObservedBurst;
   UINT64 ProbeBaseProgress;
+  UINT64 ProbeBaseLag;
   UINT64 MinEpochProgress;
   UINT64 MaxReportLag;
   UINT32 DecisionReason;
@@ -152,7 +153,7 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   State->LastDecisionMs=NowMs;
   State->ProbeBaseDelay=0u;
   State->ProbeBaseBurst=State->ObservedBurst=4u;
-  State->ProbeBaseProgress=State->MinEpochProgress=State->MaxReportLag=0ull;
+  State->ProbeBaseLag=State->ProbeBaseProgress=State->MinEpochProgress=State->MaxReportLag=0ull;
   State->DecisionReason=0u;
   State->ProbeActive=FALSE;
 }
@@ -384,7 +385,8 @@ static inline UINT32 NcGovTuneObserved(NC_GOV_STATE *S,UINT32 NowMs)
   /* Compare a completed rate probe against the preceding useful-progress
    * epoch. Even high NACK counts cannot block another probe forever if
    * all receivers keep advancing and replay debt remains bounded. */
-  if(S->ProbeActive && MinAdvance*10ull<S->ProbeBaseProgress*8ull)
+  if(S->ProbeActive && (MinAdvance*10ull<S->ProbeBaseProgress*8ull ||
+      (MinAdvance<=S->ProbeBaseProgress && MaxLag>S->ProbeBaseLag+(UINT64)S->ReplayBudget/16ull)))
   {
     S->DelayUs=S->ProbeBaseDelay;
     S->ProbeActive=FALSE;
@@ -398,6 +400,7 @@ static inline UINT32 NcGovTuneObserved(NC_GOV_STATE *S,UINT32 NowMs)
     return S->DelayUs;
   }
   S->ProbeBaseProgress=MinAdvance;
+  S->ProbeBaseLag=MaxLag;
   S->ProbeBaseDelay=S->DelayUs;
   S->ProbeBaseBurst=S->ObservedBurst;
   S->ProbeActive=TRUE;

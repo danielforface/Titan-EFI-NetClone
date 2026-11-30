@@ -1,0 +1,68 @@
+/** Bitmap selective repeat with bounded sequence coalescing.
+ * Successful transmission never implies receiver acknowledgement. */
+#ifndef NETCLONE_BATCH_REPAIR_H
+#define NETCLONE_BATCH_REPAIR_H
+#ifdef NC_BATCH_HOST_TEST
+#include <stdint.h>
+typedef uint8_t UINT8;
+typedef uint32_t UINT32;
+typedef uint64_t UINT64;
+#endif
+#define NC_BATCH_MAGIC 0x4E43424Du
+#define NC_BATCH_BITS 256u
+#define NC_BATCH_BYTES 44u
+#define NC_BATCH_QUEUE_SLOTS 65536u
+#define NC_BATCH_COOLDOWN_MS 20u
+typedef struct {
+  UINT64 Seq;
+  UINT32 Key,LastMs;
+  UINT8 Pending,Sent;
+} NC_BATCH_ENTRY;
+typedef struct {
+  NC_BATCH_ENTRY Entry[NC_BATCH_QUEUE_SLOTS];
+  UINT64 Queue[NC_BATCH_QUEUE_SLOTS];
+  UINT32 Read,Write,Count;
+  UINT64 Frames,Queued,Coalesced,Full,Sent,Failed,Stale;
+} NC_BATCH_QUEUE;
+static inline void NcBatchEncode(UINT8 *M,UINT64 Base) {
+  UINT32 I;
+  M[0]=0x4e; M[1]=0x43; M[2]=0x42; M[3]=0x4d;
+  for(I=0u;I<8u;I++)M[4u+I]=(UINT8)(Base>>(56u-I*8u));
+  for(I=12u;I<NC_BATCH_BYTES;I++)M[I]=0u;
+}
+static inline UINT64 NcBatchBase(const UINT8 *M) {
+  UINT64 B=0ull; UINT32 I;
+  for(I=0u;I<8u;I++)B=(B<<8)|M[4u+I];
+  return B;
+}
+static inline void NcBatchSet(UINT8 *M,UINT32 Offset) {
+  if(Offset<NC_BATCH_BITS)M[12u+(Offset>>3)]|=(UINT8)(1u<<(Offset&7u));
+}
+static inline int NcBatchWanted(const UINT8 *M,UINT32 Offset) {
+  return Offset<NC_BATCH_BITS && (M[12u+(Offset>>3)]&(1u<<(Offset&7u)))!=0u;
+}
+static inline int NcBatchOffer(NC_BATCH_QUEUE *Q,UINT64 Seq,UINT32 Key,UINT32 Now) {
+  NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
+  if(E->Seq==Seq && (E->Pending || (E->Sent && (UINT32)(Now-E->LastMs)<NC_BATCH_COOLDOWN_MS))){
+    Q->Coalesced++; return 0;
+  }
+  if(E->Pending || Q->Count>=NC_BATCH_QUEUE_SLOTS){Q->Full++;return -1;}
+  if(E->Seq!=Seq)E->Sent=0u;
+  E->Seq=Seq;E->Key=Key;E->Pending=1u;
+  Q->Queue[Q->Write]=Seq;Q->Write=(Q->Write+1u)&(NC_BATCH_QUEUE_SLOTS-1u);
+  Q->Count++;Q->Queued++;return 1;
+}
+static inline int NcBatchPop(NC_BATCH_QUEUE *Q,UINT64 *Seq,UINT32 *Key) {
+  NC_BATCH_ENTRY *E;
+  if(Q->Count==0u)return 0;
+  *Seq=Q->Queue[Q->Read];Q->Read=(Q->Read+1u)&(NC_BATCH_QUEUE_SLOTS-1u);Q->Count--;
+  E=&Q->Entry[(UINT32)*Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
+  *Key=E->Key;E->Pending=0u;return 1;
+}
+static inline void NcBatchDone(NC_BATCH_QUEUE *Q,UINT64 Seq,UINT32 Now,int Ok) {
+  NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
+  if(E->Seq!=Seq)return;
+  E->Sent=(UINT8)(Ok!=0);E->LastMs=Now;
+  if(Ok)Q->Sent++;else Q->Failed++;
+}
+#endif

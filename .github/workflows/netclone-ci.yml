@@ -71,6 +71,8 @@ jobs:
           /tmp/netclone-governor-observed
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/group_repair_native.c -o /tmp/netclone-group-repair
           /tmp/netclone-group-repair
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/batch_repair_native.c -o /tmp/netclone-batch-repair
+          /tmp/netclone-batch-repair
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/tx_ledger_native.c -o /tmp/netclone-tx-ledger
           /tmp/netclone-tx-ledger
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/tx_pipeline_native.c -o /tmp/netclone-tx-pipeline
