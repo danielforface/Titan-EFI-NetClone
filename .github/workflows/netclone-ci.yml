@@ -247,3 +247,37 @@ jobs:
           path: virtual_lab/logs/*.pcap
           if-no-files-found: ignore
           retention-days: 7
+
+  qemu-silent-suffix:
+    name: QEMU silent suffix + lost EOF byte-exact recovery
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: .
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+      - name: Two-client silent suffix and EOF fault injection
+        run: |
+          cp NetCloneApp-CI.efi NetCloneApp.efi
+          python setup_env.py --source-mb 64 --dest-mb 64
+          python test_runner.py --no-build --clients 2 --timeout 360 --silent-suffix-fault
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NetClone-QEMU-Silent-Suffix
+          path: |
+            virtual_lab/report.json
+            virtual_lab/logs/*.txt
+            virtual_lab/logs/*.pcap
+          if-no-files-found: ignore
+          retention-days: 14

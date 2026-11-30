@@ -730,6 +730,7 @@ def main() -> int:
     ap.add_argument("--async-client1", action="store_true", help="Opt client1 into firmware BlockIo2 (when supported)")
     ap.add_argument("--gui-probe", action="store_true", help="Open real GOP server cockpit, screenshot it, then return to CLI before cloning")
     ap.add_argument("--gui-monitor-port", type=int, default=5099)
+    ap.add_argument("--silent-suffix-fault", action="store_true", help="Test-only TCP Ethernet bridge: drop data suffix until recovery head; lose first EOF")
     ap.add_argument(
         "--auto-enable-network-stack",
         action="store_true",
@@ -874,6 +875,15 @@ def main() -> int:
             mem_mb=args.mem_mb,
         )
 
+    loss_bridge = None
+    if args.silent_suffix_fault:
+        if args.clients != 2 or source_img.stat().st_size < 64 * 1024 * 1024 or args.sparse_image:
+            raise ValueError("silent suffix test requires two clients and >=64MiB RAW")
+        from tools.qemu_loss_bridge import LossBridge
+        loss_bridge = LossBridge(3)
+        for cmd, port in zip((server_cmd, client_cmd, client2_cmd), loss_bridge.ports):
+            cmd[cmd.index("-netdev")+1] = f"socket,id=net0,connect=127.0.0.1:{port}"
+
     # Verify guest boot media is exact for this scenario BEFORE powering on.
     # A prior case may have left mutable QEMU VVFAT staging inconsistent.
     staged_expected = _sha256(Path("NetCloneApp.efi"))
@@ -911,6 +921,8 @@ def main() -> int:
     client2_out_f = client2_qemu_stdout.open("wb")
     client2_err_f = client2_qemu_stderr.open("wb")
 
+    if loss_bridge is not None:
+        loss_bridge.start()
     server_p = subprocess.Popen(server_cmd, cwd=Path.cwd(), stdout=server_out_f, stderr=server_err_f)
     time.sleep(0.2)  # let server create listener
     client1_p = subprocess.Popen(client_cmd, cwd=Path.cwd(), stdout=client1_out_f, stderr=client1_err_f)
@@ -1286,6 +1298,8 @@ def main() -> int:
 
     finally:
         stop_evt.set()
+        if loss_bridge is not None:
+            loss_bridge.close()
         if server_sock is not None:
             try:
                 server_sock.close()
@@ -1429,8 +1443,16 @@ def main() -> int:
         len(fleet_ui["clients"]) == args.clients
         and all(station["flushed"] for station in fleet_ui["clients"].values())
     )
+    fault_evidence = loss_bridge.evidence() if loss_bridge is not None else {}
+    fault_ok = loss_bridge is None or (
+        fault_evidence["dropped"] >= 256 and fault_evidence["head_markers"] > 0
+        and fault_evidence["eof_dropped"] == 2 and not fault_evidence["error"]
+        and "REPLAY_WINDOW_HOLD" in server_text
+        and "REPLAY_ACTIVE_RECOVERY" in server_text)
+    if loss_bridge is not None:
+        print("SILENT_SUFFIX_QEMU_FAULT", fault_evidence, "pass", fault_ok, flush=True)
     success = (
-        (run_error is None) and integrity_ok and forensic_full_ok
+        fault_ok and (run_error is None) and integrity_ok and forensic_full_ok
         and forensic_preflight_safe and rx_teardown_ok and logs_ok
         and stream_length_announced and firmware_source_digest_ok and zero_marker_ok
         and midstream_disk_writes_ok and async_ok
@@ -1440,6 +1462,8 @@ def main() -> int:
 
     report = {
         "success": success,
+        "fault_injection": fault_evidence,
+        "fault_recovery_ok": fault_ok,
         "error": run_error or "",
         "duration_s": duration_s,
         "qemu": {

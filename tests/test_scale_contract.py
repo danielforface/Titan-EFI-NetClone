@@ -43,7 +43,9 @@ class TestScaleContract(unittest.TestCase):
         self.assertIn("gNetCloneNackGapSeq = ~(UINT64)0;", C)
 
     def test_post_eof_repair_requires_all_receivers_flushed(self):
-        self.assertIn("#define NETCLONE_EOF_REPAIR_GRACE_US 60000000ull", C)
+        self.assertIn("#define NETCLONE_EOF_REPAIR_GRACE_US 120000000ull", C)
+        self.assertIn("NetCloneGetTimeUs()<HardDeadlineUs", C)
+        self.assertIn("NcRecoveryDrive(&TxService,&FinalRecovery,Seq", C)
         self.assertIn("NetCloneCohortFullyFlushed(Stats)", C)
         self.assertIn("REPAIR_GRACE_EXPIRED: no fleet completion", C)
         self.assertIn("NcProgressIsFlushed(Peer->CommittedBytes", C)

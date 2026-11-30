@@ -16,7 +16,7 @@ class BlockIo2Lifetime(unittest.TestCase):
     def test_flush_report_precedes_optional_physical_hash(self):
         tail=SRC[SRC.index("EFI_STATUS FlushStatus = NetCloneDiskFlush(BlockIo);"):]
         self.assertLess(tail.index("NC_PROGRESS_FLUSHED"),tail.index("NetCloneVerifyDiskReadback("))
-        self.assertIn("Repeat < 3u", tail)
+        self.assertIn("Repeat < 8u", tail)
         self.assertIn("DISK_FLUSHED bytes=", tail)
         self.assertIn("CLONING COMPLETE.", tail)
         self.assertIn("NETCLONE_ALLOW_DIRECT_NVME_MMIO 0u",
