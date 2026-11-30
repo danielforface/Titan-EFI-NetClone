@@ -1642,15 +1642,16 @@ STATIC VOID NetCloneRetxCacheStore(
 }
 
 STATIC NC_GROUP_REPAIR_STATE gNcGroupRepair;
-STATIC NC_BATCH_QUEUE gNcBatchRepair;
+STATIC NC_BATCH_QUEUE *gNcBatchRepair=NULL;
 STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
     NETCLONE_CTRL_SOCKET *CtrlSock,CONST NETCLONE_RETX_CACHE *Cache,
     NETCLONE_SERVER_STATS *Stats)
 {
   UINT64 Begin=NetCloneGetTimeUs(),Seq;
   UINT32 Key,I;
+  if(gNcBatchRepair==NULL)return;
   for(I=0u;I<64u && (I==0u || NetCloneGetTimeUs()-Begin<2000ull) &&
-      NcBatchPop(&gNcBatchRepair,&Seq,&Key);I++)
+      NcBatchPop(gNcBatchRepair,&Seq,&Key);I++)
   {
     UINTN Slot=(UINTN)Seq&(Cache->Slots-1u);
     EFI_STATUS S;
@@ -1658,8 +1659,8 @@ STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
     if(!Cache->Valid[Slot] || Cache->Seq[Slot]!=Seq ||
        Cache->Lens[Slot]<NETCLONE_HEADER_SIZE || Cache->Lens[Slot]>NETCLONE_PACKET_MAX)
     {
-      gNcBatchRepair.Stale++;
-      NcBatchDone(&gNcBatchRepair,Seq,gServerTickMs,0);
+      gNcBatchRepair->Stale++;
+      NcBatchDone(gNcBatchRepair,Seq,gServerTickMs,0);
       continue;
     }
     Dst=NetCloneStreamDestination();
@@ -1672,7 +1673,7 @@ STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
       S=NetCloneUdp4SendBlockingFrom(CtrlSock->Udp4,NETCLONE_CTRL_PORT,Dst,NETCLONE_UDP_PORT,
           Cache->Packets+Slot*(UINTN)NETCLONE_PACKET_MAX,Cache->Lens[Slot]);
     }
-    NcBatchDone(&gNcBatchRepair,Seq,(UINT32)(NetCloneGetTimeUs()/1000ull),!EFI_ERROR(S));
+    NcBatchDone(gNcBatchRepair,Seq,(UINT32)(NetCloneGetTimeUs()/1000ull),!EFI_ERROR(S));
     if(EFI_ERROR(S))Stats->NackRetxFail++;else Stats->NackRetxTx++;
   }
 }
@@ -1738,10 +1739,10 @@ STATIC VOID NetCloneServerServeNacks(
             Stats->Governor.RecentNacks,Stats->Governor.RepeatedNacks,
             gNcGroupRepair.Grouped,gNcGroupRepair.Suppressed,gNcGroupRepair.Fallback,
             Perf.RepairsPerSec,Perf.MissesPerSec);
-      Print(L"BATCH_REPAIR_5S frames=%lu queued=%lu pending=%u coalesced=%lu sent=%lu failed=%lu full=%lu stale=%lu\n",
-            gNcBatchRepair.Frames,gNcBatchRepair.Queued,gNcBatchRepair.Count,
-            gNcBatchRepair.Coalesced,gNcBatchRepair.Sent,gNcBatchRepair.Failed,
-            gNcBatchRepair.Full,gNcBatchRepair.Stale);
+      if(gNcBatchRepair!=NULL)Print(L"BATCH_REPAIR_5S frames=%lu queued=%lu pending=%u coalesced=%lu sent=%lu failed=%lu full=%lu stale=%lu\n",
+            gNcBatchRepair->Frames,gNcBatchRepair->Queued,gNcBatchRepair->Count,
+            gNcBatchRepair->Coalesced,gNcBatchRepair->Sent,gNcBatchRepair->Failed,
+            gNcBatchRepair->Full,gNcBatchRepair->Stale);
       Stats->MeasuredWireKiBps=Perf.NewDataKiBps;
       Stats->MeasuredLogicalKiBps=Perf.LogicalKiBps;
       for (PeerSlot = 0u; PeerSlot < NC_GOV_MAX_PEERS; PeerSlot++)
@@ -1952,14 +1953,14 @@ STATIC VOID NetCloneServerServeNacks(
             }
           }
         }
-        else if (Magic==NC_BATCH_MAGIC && CopyLen==NC_BATCH_BYTES &&
+        else if (Magic==NC_BATCH_MAGIC && CopyLen==NC_BATCH_BYTES && gNcBatchRepair!=NULL &&
                  Stats!=NULL && Stats->McastSending)
         {
           UINT64 Base=NcBatchBase(MsgBuf);
           UINT32 Bit,Key=((UINT32)ClientIp.Addr[0]<<24) |
                          ((UINT32)ClientIp.Addr[1]<<16) |
                          ((UINT32)ClientIp.Addr[2]<<8) | ClientIp.Addr[3];
-          gNcBatchRepair.Frames++;
+          gNcBatchRepair->Frames++;
           NetCloneServerStatsTouchClient(ClientIp,gServerTickMs,FALSE,FALSE,FALSE,TRUE);
           for(Bit=0u;Bit<NC_BATCH_BITS;Bit++)
           {
@@ -1972,7 +1973,7 @@ STATIC VOID NetCloneServerServeNacks(
             if(Cache->Valid[Slot] && Cache->Seq[Slot]==Want)
             {
               Stats->NackCacheHit++;
-              if(NcBatchOffer(&gNcBatchRepair,Want,Key,gServerTickMs)==0)
+              if(NcBatchOffer(gNcBatchRepair,Want,Key,gServerTickMs)==0)
                 Stats->NackSuppressed++;
             }
             else Stats->NackCacheMiss++;
@@ -2144,7 +2145,7 @@ STATIC VOID NetCloneServerServeNacks(
   }
   if(Stats!=NULL && Stats->McastSending)
   {
-    if(gNcBatchRepair.Count!=0u)NcServerServiceBatch(TxUdp4,CtrlSock,Cache,Stats);
+    if(gNcBatchRepair!=NULL && gNcBatchRepair->Count!=0u)NcServerServiceBatch(TxUdp4,CtrlSock,Cache,Stats);
     Stats->HotpathCtrlCount++;
     Stats->HotpathCtrlUs+=NetCloneGetTimeUs()-ProfileEnterUs;
   }
@@ -4417,7 +4418,7 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
     }
     NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
     (VOID)C->Udp4->Poll(C->Udp4);
-    if(gNcBatchRepair.Count==0u)gBS->Stall(100u);
+    if(gNcBatchRepair==NULL || gNcBatchRepair->Count==0u)gBS->Stall(100u);
   }
 }
 
@@ -5123,10 +5124,18 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     NcGovObserveStream(&Stats->Governor,0ull,NcReplayEffectiveSlots((UINT32)Retx.Slots,Stats->Governor.ReceiveWindowSlots)-NC_REPLAY_RESERVE_SLOTS);
     Print(L"GOV_OBSERVED_V1 replayBudget=%u lossRatio=diagnostic_only\n",Stats->Governor.ReplayBudget);
     Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
+    /* Large queue belongs only to the active server. Keeping it in the
+     * UEFI image's static data inflated every PXE download by ~2 MiB. */
+    gNcBatchRepair=AllocateZeroPool(sizeof(*gNcBatchRepair));
+    if(gNcBatchRepair==NULL)
+    {
+      Status=EFI_OUT_OF_RESOURCES;
+      Print(L"BATCH_REPAIR_ALLOC_FAILED: transfer not granted\n");
+      goto EndStreamSend;
+    }
     Stats->McastSends++;
     Stats->McastSending = TRUE;
     NcGroupRepairInit(&gNcGroupRepair);
-    ZeroMem(&gNcBatchRepair,sizeof(gNcBatchRepair));
     NcPerfReset(&Stats->Perf);
     Stats->MeasuredWireKiBps=0u;
     Stats->MeasuredLogicalKiBps=0u;
@@ -5630,6 +5639,11 @@ EndStreamSend:
   gBS->CloseEvent(TxEvent);
   NetCloneMpReaderClose(&Mp);
   NetCloneRetxCacheFree(&Retx);
+  if(gNcBatchRepair!=NULL)
+  {
+    FreePool(gNcBatchRepair);
+    gNcBatchRepair=NULL;
+  }
 
   if (MarkedSending)
   {
