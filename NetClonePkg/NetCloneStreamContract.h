@@ -26,6 +26,8 @@ typedef uint8_t BOOLEAN;
 #define NC_STREAM_LENGTH_MARKER 0xFFFFFFFDu
 /* A v3 unicast GRANT is not a data packet or an authentication signature. */
 #define NC_STREAM_GRANT_MARKER 0xFFFFFFFBu
+/* Out-of-band exclusive sequence head; never a disk record or ACK. */
+#define NC_STREAM_HEAD_MARKER 0xFFFFFFFAu
 #define NC_STREAM_GRANT_REPEATS 4u
 /* v2 sequenced zero extent: header-only [u64 seq][u32 marker].
  * One packet expands to exactly one MiB zero bytes on the client.

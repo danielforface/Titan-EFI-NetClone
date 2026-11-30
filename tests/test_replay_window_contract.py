@@ -36,9 +36,18 @@ class TestReplayWindowIntegration(unittest.TestCase):
         self.assertIn("REPLAY_WINDOW_ABORT",guard)
 
     def test_no_progress_not_total_hold_duration(self):
-        self.assertIn("WorstExpected>LastWorstExpected",S)
+        self.assertIn("NcRecoveryMeaningful(WorstExpected,LastWorstExpected,WorstBytes,LastWorstBytes)",S)
         self.assertIn("NetCloneGetTimeUs()-LastProgressUs>=NC_REPLAY_WATCHDOG_US",S)
         self.assertNotIn("NetCloneGetTimeUs()-StartedUs>=NC_REPLAY_WATCHDOG_US",S)
+
+    def test_silent_recovery_paths(self):
+        self.assertIn("NcRecoveryDrive(C,&Recovery,NextSeq",S)
+        self.assertIn("NcRecoveryDrive(&TxService,&FinalRecovery,Seq",S)
+        self.assertIn("RecoveryHead>ExpectedSeq",S)
+        self.assertIn("NcRecoveryBoundHead(ExpectedSeq,RecoveryHead",S)
+        self.assertIn("DataSize==NC_STREAM_HEAD_MARKER",S)
+        self.assertIn("NowUs+NETCLONE_EOF_REPAIR_GRACE_US",S)
+        self.assertIn("NcRecoverySpan(Expected,Head)",S)
 
     def test_replay_margin_enforced(self):
         self.assertIn("#define NC_REPLAY_RESERVE_SLOTS 1024u",W)

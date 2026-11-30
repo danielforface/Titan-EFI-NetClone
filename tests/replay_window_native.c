@@ -18,6 +18,28 @@ int main(void) {
   assert(NcReplayUnsafe(7168ull,slow,8192u,NC_REPLAY_RESERVE_SLOTS));
   slow=7160ull; /* NACK repair advances the laggard */
   assert(!NcReplayUnsafe(7168ull,slow,8192u,NC_REPLAY_RESERVE_SLOTS));
+  /* Recreate the physical silent-suffix stall: no new multicast,
+   * reorder empty, 16K retained records. Only issued sequences are
+   * requested, in bounded batches, until hysteresis releases the hold. */
+  next=89742400ull;slow=89725999ull;
+  assert(NcReplayNeedsCatchup(next,slow,65536u,1024u,1));
+  {
+    UINT32 rounds=0u;UINT64 base=slow;
+    while(NcReplayNeedsCatchup(next,slow,65536u,1024u,1))
+    {
+      UINT32 n=NcRecoverySpan(slow,NcRecoveryBoundHead(slow,next,65536u));
+      assert(n>0u && n<=256u && slow+n<=next);
+      slow+=n;rounds++;
+    }
+    assert(rounds==2u && NcRecoveryMeaningful(slow,base,0ull,0ull));
+    assert(!NcRecoveryMeaningful(base+60ull,base,0ull,0ull));
+    assert(NcRecoveryMeaningful(base+1ull,base,8ull*1024ull*1024ull,0ull));
+  }
+  assert(NcRecoverySpan(100u,100u)==0u);
+  assert(NcRecoverySpan(100u,101u)==1u);
+  assert(NcRecoverySpan(100u,99u)==0u);
+  assert(NcRecoveryBoundHead(100u,100000u,8192u)==8292u);
+  puts("SILENT_SUFFIX_RECOVERY_CREDIT_AND_WATCHDOG_PASS");
   puts("REPLAY_WINDOW_27_CLIENTS_NO_EVICTION_PASS");
   return 0;
 }

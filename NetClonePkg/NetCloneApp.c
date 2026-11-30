@@ -167,7 +167,8 @@ STATIC volatile EFI_STATUS gNcLastErrorStatus = EFI_SUCCESS;
 // Optional pause before starting the real multicast stream so clients can reset buffers
 // without dropping the first real packets.
 #define NETCLONE_PRE_STREAM_DELAY_US 500000u
-#define NETCLONE_EOF_REPAIR_GRACE_US 60000000ull
+#define NETCLONE_EOF_REPAIR_GRACE_US 120000000ull
+#define NC_EOF_MAX_RECOVERY_US 600000000ull
 #define NETCLONE_REAL_STREAM_STALL_ABORT_US 120000000ull
 /* After stream start: probe the first missing tail seq even if no higher
  * packet has been received (NACK gap detection cannot catch that case). */
@@ -4391,6 +4392,104 @@ STATIC VOID NcTxPipeServeControl(VOID *Opaque)
   NetCloneServerPumpBootDuringSend();
   NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
 }
+/* Independently drive catchup even when every receiver has lost the
+ * complete suffix. The head marker only announces already-issued records.
+ * A bounded seed supplies real cached data if the marker/bitmap is lost.
+ * Nothing here advances a forward sequence or a disk commit counter. */
+typedef struct {
+  UINT64 LastHeadUs,LastSeedUs,LastUnicastUs,LastGrantUs;
+  UINT64 Heads,Seeds,Unicasts;
+} NC_RECOVERY_STATE;
+STATIC VOID NcRecoveryOldest(NETCLONE_SERVER_STATS *S,UINT64 Head,
+    BOOLEAN Final,UINT64 *Expected,UINT64 *Bytes,UINT32 *Key,UINT32 *Unfinished,
+    BOOLEAN *HasReport)
+{
+  UINTN I,J;
+  *Expected=Head;*Bytes=~0ull;*Key=0u;*Unfinished=0u;*HasReport=FALSE;
+  for(I=0u;I<S->AuthorizedCount;I++)
+  {
+    UINT32 K=S->AuthorizedClientKeys[I];
+    UINT64 E=0ull,B=0ull;
+    BOOLEAN Found=FALSE,Done=FALSE;
+    for(J=0u;J<NC_GOV_MAX_PEERS;J++)
+    {
+      NC_GOV_PEER *P=&S->Governor.Peers[J];
+      if(P->InUse && P->Key==K && P->HasReport)
+      {
+        Found=TRUE;E=P->ExpectedSeq;
+        if(P->HasWriteProgress)B=P->CommittedBytes;
+        Done=(BOOLEAN)(Final && P->HasWriteProgress &&
+             NcProgressIsFlushed(B,S->FleetImageBytes,P->ProgressFlags));
+        break;
+      }
+    }
+    if(Done)continue;
+    (*Unfinished)++;
+    if(B<*Bytes)*Bytes=B;
+    if(*Key==0u || E<*Expected)
+    {*Expected=E;*Key=K;*HasReport=Found;}
+  }
+  if(*Bytes==~0ull)*Bytes=0ull;
+}
+STATIC VOID NcRecoveryDrive(NC_TX_PIPE_SERVICE_CONTEXT *C,NC_RECOVERY_STATE *R,
+     UINT64 Head,UINT64 Expected,UINT32 Key,BOOLEAN HasReport)
+{
+  UINT64 Now=NetCloneGetTimeUs();
+  UINT32 I,Count;
+  UINT8 Marker[NETCLONE_HEADER_SIZE];
+  EFI_IPv4_ADDRESS Ip;
+  if(Key==0u || Expected>=Head || gNcBatchRepair==NULL)return;
+  Ip.Addr[0]=(UINT8)(Key>>24);Ip.Addr[1]=(UINT8)(Key>>16);
+  Ip.Addr[2]=(UINT8)(Key>>8);Ip.Addr[3]=(UINT8)Key;
+  /* If the first grant/length was lost, repeat only to the frozen member
+   * which has never reported real-stream progress. No late admission. */
+  if(!HasReport && (R->LastGrantUs==0ull || Now-R->LastGrantUs>=1000000ull))
+  {
+    R->LastGrantUs=Now;
+    NetCloneStoreU64Be(Marker,C->Stats->FleetImageBytes);
+    NetCloneStoreU32Be(Marker+8,NC_STREAM_GRANT_MARKER);
+    (VOID)NetCloneUdp4SendBlockingFrom(C->Udp4,NETCLONE_UDP_PORT,Ip,
+                         NETCLONE_UDP_PORT,Marker,sizeof(Marker));
+    NetCloneStoreU32Be(Marker+8,NC_STREAM_LENGTH_MARKER);
+    (VOID)NetCloneUdp4SendBlockingFrom(C->Udp4,NETCLONE_UDP_PORT,Ip,
+                         NETCLONE_UDP_PORT,Marker,sizeof(Marker));
+  }
+  if(R->LastHeadUs==0ull || Now-R->LastHeadUs>=NC_RECOVERY_HEAD_INTERVAL_US)
+  {
+    R->LastHeadUs=Now;
+    NetCloneStoreU64Be(Marker,Head);
+    NetCloneStoreU32Be(Marker+8,NC_STREAM_HEAD_MARKER);
+    if(!EFI_ERROR(NetCloneUdp4SendBlockingFrom(C->Udp4,NETCLONE_UDP_PORT,
+        NetCloneStreamDestination(),NETCLONE_UDP_PORT,Marker,sizeof(Marker))))R->Heads++;
+  }
+  if(gNcBatchRepair->Count==0u && gNcBatchRepair->InFlight==0u &&
+     (R->LastSeedUs==0ull || Now-R->LastSeedUs>=NC_RECOVERY_SEED_INTERVAL_US))
+  {
+    R->LastSeedUs=Now;
+    Count=NcRecoverySpan(Expected,Head);
+    for(I=0u;I<Count;I++)
+    {
+      UINT64 Want=Expected+(UINT64)I;
+      UINTN Slot=(UINTN)Want&(C->Cache->Slots-1u);
+      if(C->Cache->Valid[Slot] && C->Cache->Seq[Slot]==Want &&
+         NcBatchOffer(gNcBatchRepair,Want,Key,(UINT32)(Now/1000ull))==1)
+        R->Seeds++;
+    }
+  }
+  /* A periodic unicast of the oldest record also repairs a receiver
+   * that cannot currently hear multicast. It never assumes success. */
+  if(R->LastUnicastUs==0ull || Now-R->LastUnicastUs>=1000000ull)
+  {
+    UINTN Slot=(UINTN)Expected&(C->Cache->Slots-1u);
+    R->LastUnicastUs=Now;
+    if(C->Cache->Valid[Slot] && C->Cache->Seq[Slot]==Expected &&
+       C->Cache->Lens[Slot]>=NETCLONE_HEADER_SIZE &&
+       C->Cache->Lens[Slot]<=NETCLONE_PACKET_MAX &&
+       !EFI_ERROR(NetCloneUdp4SendBlockingFrom(C->Udp4,NETCLONE_UDP_PORT,Ip,
+             NETCLONE_UDP_PORT,C->Cache->Packets+Slot*(UINTN)NETCLONE_PACKET_MAX,
+             C->Cache->Lens[Slot])))R->Unicasts++;
+  }
+}
 /* Do not evict a receiver's oldest needed sequence from the rolling
  * retransmission cache. The server keeps servicing feedback + NACKs while
  * forward data is held. This guards the 27-client multicast fleet.
@@ -4398,7 +4497,9 @@ STATIC VOID NcTxPipeServeControl(VOID *Opaque)
 STATIC EFI_STATUS NcTxPipeGuardReplay(
     NC_TX_PIPE_SERVICE_CONTEXT *C,UINT64 NextSeq)
 {
-  UINT64 LastProgressUs=0ull,LastWorstExpected=0ull,LastNoticeUs=0ull;
+  UINT64 LastProgressUs=0ull,LastWorstExpected=0ull,LastWorstBytes=0ull,LastNoticeUs=0ull;
+  NC_RECOVERY_STATE Recovery;
+  ZeroMem(&Recovery,sizeof(Recovery));
   if(C==NULL || C->Cache==NULL || C->Stats==NULL ||
      !C->Stats->McastSending ||
      (NextSeq % NC_REPLAY_CHECK_INTERVAL)!=0ull)
@@ -4408,8 +4509,9 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
   for(;;)
   {
     UINTN I,J;
-    UINT32 Lagging=0u;
-    UINT64 WorstExpected=NextSeq;
+    UINT32 Lagging=0u,RecoveryKey,Unfinished;
+    UINT64 WorstExpected=NextSeq,RecoveryExpected,WorstBytes;
+    BOOLEAN HasReport;
     for(I=0u;I<C->Stats->AuthorizedCount;I++)
     {
       UINT32 Key=C->Stats->AuthorizedClientKeys[I];
@@ -4435,12 +4537,14 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
         Lagging++;
     }
     if(Lagging==0u)return EFI_SUCCESS;
+    NcRecoveryOldest(C->Stats,NextSeq,FALSE,&RecoveryExpected,&WorstBytes,&RecoveryKey,&Unfinished,&HasReport);
     /* Watchdog measures NO PROGRESS, not total time in protective hold:
      * a fleet recovering slowly must never be aborted while its oldest
      * missing sequence is still advancing toward safety. */
-    if(LastProgressUs==0ull || WorstExpected>LastWorstExpected)
+    if(LastProgressUs==0ull || NcRecoveryMeaningful(WorstExpected,LastWorstExpected,WorstBytes,LastWorstBytes))
     {
       LastWorstExpected=WorstExpected;
+      LastWorstBytes=WorstBytes;
       LastProgressUs=NetCloneGetTimeUs();
     }
     if(NetCloneGetTimeUs()-LastProgressUs>=NC_REPLAY_WATCHDOG_US)
@@ -4454,7 +4558,11 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
       LastNoticeUs=NetCloneGetTimeUs();
       Print(L"REPLAY_WINDOW_HOLD next=%lu slowest=%lu lagging=%u cacheSlots=%u\n",
             NextSeq,WorstExpected,Lagging,(UINT32)C->Cache->Slots);
+      Print(L"REPLAY_ACTIVE_RECOVERY heads=%lu seeded=%lu unicast=%lu pending=%u\n",
+            Recovery.Heads,Recovery.Seeds,Recovery.Unicasts,
+            gNcBatchRepair!=NULL?gNcBatchRepair->Count:0u);
     }
+    NcRecoveryDrive(C,&Recovery,NextSeq,RecoveryExpected,RecoveryKey,HasReport);
     NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
     (VOID)C->Udp4->Poll(C->Udp4);
     NcRepairPipeReap();
@@ -5605,7 +5713,9 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   if (!EFI_ERROR(Status))
   {
     UINT64 EofSeq = Seq;
-    UINT64 DeadlineUs;
+    UINT64 DeadlineUs,HardDeadlineUs,LastFinalSeq=0ull,LastFinalBytes=0ull;
+    UINT32 LastUnfinished=0xFFFFFFFFu;
+    NC_RECOVERY_STATE FinalRecovery;
     UINT64 NextRepeatUs;
     EFI_STATUS EofStatus;
 
@@ -5624,11 +5734,23 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
       NetCloneStoreU64Be(EofPacket, EofSeq);
       NetCloneStoreU32Be(EofPacket + 8, 0);
       NetCloneRetxCacheStore(&Retx, EofSeq, NULL, 0);
+      ZeroMem(&FinalRecovery,sizeof(FinalRecovery));
       DeadlineUs = NetCloneGetTimeUs() + NETCLONE_EOF_REPAIR_GRACE_US;
+      HardDeadlineUs = NetCloneGetTimeUs() + NC_EOF_MAX_RECOVERY_US;
       NextRepeatUs = NetCloneGetTimeUs() + 250000ull;
-      while (NetCloneGetTimeUs() < DeadlineUs)
+      while (NetCloneGetTimeUs() < DeadlineUs && NetCloneGetTimeUs()<HardDeadlineUs)
       {
-        UINT64 NowUs = NetCloneGetTimeUs();
+        UINT64 NowUs = NetCloneGetTimeUs(),Oldest,Committed;
+        UINT32 Key,Unfinished;
+        BOOLEAN HasReport;
+        NcRecoveryOldest(Stats,Seq,TRUE,&Oldest,&Committed,&Key,&Unfinished,&HasReport);
+        if(Unfinished<LastUnfinished ||
+           NcRecoveryMeaningful(Oldest,LastFinalSeq,Committed,LastFinalBytes))
+        {
+          LastUnfinished=Unfinished;LastFinalSeq=Oldest;LastFinalBytes=Committed;
+          DeadlineUs=NowUs+NETCLONE_EOF_REPAIR_GRACE_US;
+        }
+        NcRecoveryDrive(&TxService,&FinalRecovery,Seq,Oldest,Key,HasReport);
         NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
         (VOID) Udp4->Poll(Udp4);
         if (NetCloneCohortFullyFlushed(Stats))
@@ -5643,10 +5765,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
                                                    NetCloneStreamDestination(), (UINT16)NETCLONE_UDP_PORT,
                                                    EofPacket, sizeof(EofPacket));
           if (EFI_ERROR(EofStatus))
-          {
-            Status = EofStatus;
-            break;
-          }
+            Print(L"EOF_REPEAT_RETRY status=%r\n",EofStatus);
           NextRepeatUs = NowUs + 250000ull;
         }
         gBS->Stall(1000);
@@ -14113,6 +14232,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   UINTN ReorderBaseIndex;
   UINTN ReorderOccupied=0u;
   UINT64 HighestSeqSeen;
+  UINT64 RecoveryHead=0ull,LastRecoveryScanUs=0ull;
   UINTN GapNoProgressCount;
   BOOLEAN StreamActive;
   BOOLEAN RealStreamStarted;
@@ -14487,11 +14607,22 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       goto ExitRun;
     }
 
+    /* Head is exclusive, may arrive while the sender intentionally holds.
+     * Re-evaluate gaps independently of packet arrivals. The existing
+     * per-gap adaptive retry timer still owns actual request cadence. */
+    if(RealStreamStarted && RecoveryHead>ExpectedSeq &&
+       (LastRecoveryScanUs==0ull || NetCloneGetTimeUs()-LastRecoveryScanUs>=2000ull))
+    {
+      LastRecoveryScanUs=NetCloneGetTimeUs();
+      NetCloneClientSendSelectiveNacks(Udp4,ExpectedSeq,
+          NcRecoveryBoundHead(ExpectedSeq,RecoveryHead,gNcClientReorderSlots),
+          ReorderBaseIndex,ReorderSeq,ReorderValid,TRUE);
+    }
     /* A missing last packet (or EOF) cannot be detected by gap tracking,
      * because no higher sequence number arrives. Periodically ask for the
      * first not-yet-committed sequence; an unsent seq yields harmless cache
      * miss, while a lost datagram can be repaired. Strict 2s bound. */
-    if (RealStreamStarted && ExpectedImageBytes != 0ull &&
+    if (RealStreamStarted && ExpectedImageBytes != 0ull && RecoveryHead<=ExpectedSeq &&
         NetCloneGetTimeUs() - LastRealProgressUs >= NC_TAIL_NACK_AFTER_US &&
         (LastTailNackUs == 0ull ||
          NetCloneGetTimeUs() - LastTailNackUs >= NC_TAIL_NACK_INTERVAL_US))
@@ -14734,6 +14865,18 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         continue;
       }
 
+      /* Only an admitted, real transfer may consume a head hint.
+       * Do not update data reorder state or the write ledger here. */
+      if(DataSize==NC_STREAM_HEAD_MARKER)
+      {
+        if(RealStreamStarted && GrantedImageBytes!=0ull &&
+           GrantedImageBytes==ExpectedImageBytes && Seq>RecoveryHead &&
+           Seq>ExpectedSeq && Seq-ExpectedSeq<=(UINT64)gNcClientReorderSlots)
+          RecoveryHead=Seq;
+        NetCloneTankConsumeCurrent(&Tank,&TankHdr);
+        continue;
+      }
+
       // --- Calibration Mode ---
       if (DataSize == NETCLONE_CALIB_MAGIC_SIZE)
       {
@@ -14882,6 +15025,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         DiskOffset = 0;
         ReorderBaseIndex = 0;
         HighestSeqSeen = 0;
+        RecoveryHead=LastRecoveryScanUs=0ull;
         GapNoProgressCount = 0;
         LastNackAtRx = RxPacketCount;
         LastNackSeq = (UINT64)(~0ULL);
@@ -15291,17 +15435,17 @@ ExitRun:
        * to survive a lost single feedback packet after EOF. */
       {
         UINTN Repeat;
-        for (Repeat = 0u; Repeat < 3u; Repeat++)
+        for (Repeat = 0u; Repeat < 8u; Repeat++)
         {
           EFI_STATUS Receipt = NetCloneClientSendFeedback(
                Udp4, ExpectedSeq, 0u, gNetCloneClientNackRequests,
                BytesWritten, NC_PROGRESS_FLUSHED);
           if (EFI_ERROR(Receipt))
             Print(L"CLIENT_FLUSH_RECEIPT_SEND_ERROR=%r\n", Receipt);
-          if (Repeat < 2u)
+          if (Repeat < 7u)
           {
             (VOID)Udp4->Poll(Udp4);
-            gBS->Stall(25000u);
+            gBS->Stall(100000u);
           }
         }
         Print(L"DISK_FLUSHED bytes=%lu (SHA verification independent)\n", BytesWritten);
