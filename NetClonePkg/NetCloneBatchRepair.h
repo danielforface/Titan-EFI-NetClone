@@ -21,7 +21,8 @@ typedef struct {
 typedef struct {
   NC_BATCH_ENTRY Entry[NC_BATCH_QUEUE_SLOTS];
   UINT64 Queue[NC_BATCH_QUEUE_SLOTS];
-  UINT32 Read,Write,Count;
+  UINT32 Read,Write,Count,InFlight;
+  UINT64 AsyncSent,AsyncFailed,AckedRequests;
   UINT64 Frames,Queued,Coalesced,Full,Sent,Failed,Stale;
 } NC_BATCH_QUEUE;
 static inline void NcBatchEncode(UINT8 *M,UINT64 Base) {
@@ -43,7 +44,7 @@ static inline int NcBatchWanted(const UINT8 *M,UINT32 Offset) {
 }
 static inline int NcBatchOffer(NC_BATCH_QUEUE *Q,UINT64 Seq,UINT32 Key,UINT32 Now) {
   NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
-  if(E->Seq==Seq && (E->Pending || (E->Sent && (UINT32)(Now-E->LastMs)<NC_BATCH_COOLDOWN_MS))){
+  if(E->Seq==Seq && (E->Pending || (E->Sent && ((UINT32)(Now-E->LastMs)<NC_BATCH_COOLDOWN_MS || (UINT32)(Now-E->LastMs)>0x80000000u)))){
     Q->Coalesced++; return 0;
   }
   if(E->Pending || Q->Count>=NC_BATCH_QUEUE_SLOTS){Q->Full++;return -1;}
@@ -59,9 +60,22 @@ static inline int NcBatchPop(NC_BATCH_QUEUE *Q,UINT64 *Seq,UINT32 *Key) {
   E=&Q->Entry[(UINT32)*Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
   *Key=E->Key;E->Pending=0u;return 1;
 }
+/* A queued entry stays owned until accepted; an accepted repair remains
+ * owned until its firmware completion. No duplicate in-flight sequence. */
+static inline int NcBatchPeek(NC_BATCH_QUEUE *Q,UINT64 *Seq,UINT32 *Key) {
+  if(Q->Count==0u)return 0;
+  *Seq=Q->Queue[Q->Read];
+  *Key=Q->Entry[(UINT32)*Seq&(NC_BATCH_QUEUE_SLOTS-1u)].Key;
+  return 1;
+}
+static inline void NcBatchFlight(NC_BATCH_QUEUE *Q,UINT64 Seq) {
+  NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
+  if(E->Seq==Seq && E->Pending==0u){E->Pending=2u;Q->InFlight++;}
+}
 static inline void NcBatchDone(NC_BATCH_QUEUE *Q,UINT64 Seq,UINT32 Now,int Ok) {
   NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
   if(E->Seq!=Seq)return;
+  if(E->Pending==2u){E->Pending=0u;Q->InFlight--;if(Ok)Q->AsyncSent++;else Q->AsyncFailed++;}
   E->Sent=(UINT8)(Ok!=0);E->LastMs=Now;
   if(Ok)Q->Sent++;else Q->Failed++;
 }

@@ -1643,6 +1643,9 @@ STATIC VOID NetCloneRetxCacheStore(
 
 STATIC NC_GROUP_REPAIR_STATE gNcGroupRepair;
 STATIC NC_BATCH_QUEUE *gNcBatchRepair=NULL;
+STATIC BOOLEAN NcRepairPipeAvailable(EFI_UDP4_PROTOCOL *Udp4);
+STATIC EFI_STATUS NcRepairPipeTry(EFI_UDP4_PROTOCOL *Udp4,UINT64 Seq,CONST UINT8 *Packet,UINT32 Len);
+STATIC VOID NcRepairPipeReap(VOID);
 STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
     NETCLONE_CTRL_SOCKET *CtrlSock,CONST NETCLONE_RETX_CACHE *Cache,
     NETCLONE_SERVER_STATS *Stats)
@@ -1651,7 +1654,7 @@ STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
   UINT32 Key,I;
   if(gNcBatchRepair==NULL)return;
   for(I=0u;I<64u && (I==0u || NetCloneGetTimeUs()-Begin<2000ull) &&
-      NcBatchPop(gNcBatchRepair,&Seq,&Key);I++)
+      NcBatchPeek(gNcBatchRepair,&Seq,&Key);I++)
   {
     UINTN Slot=(UINTN)Seq&(Cache->Slots-1u);
     EFI_STATUS S;
@@ -1659,10 +1662,26 @@ STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
     if(!Cache->Valid[Slot] || Cache->Seq[Slot]!=Seq ||
        Cache->Lens[Slot]<NETCLONE_HEADER_SIZE || Cache->Lens[Slot]>NETCLONE_PACKET_MAX)
     {
+      (VOID)NcBatchPop(gNcBatchRepair,&Seq,&Key);
       gNcBatchRepair->Stale++;
       NcBatchDone(gNcBatchRepair,Seq,gServerTickMs,0);
       continue;
     }
+    if(NcRepairPipeAvailable(TxUdp4))
+    {
+      S=NcRepairPipeTry(TxUdp4,Seq,Cache->Packets+Slot*(UINTN)NETCLONE_PACKET_MAX,Cache->Lens[Slot]);
+      if(S==EFI_NOT_READY)break;
+      (VOID)NcBatchPop(gNcBatchRepair,&Seq,&Key);
+      if(!EFI_ERROR(S))
+      {
+        NcBatchFlight(gNcBatchRepair,Seq);
+        continue;
+      }
+      NcBatchDone(gNcBatchRepair,Seq,(UINT32)(NetCloneGetTimeUs()/1000ull),0);
+      Stats->NackRetxFail++;
+      continue;
+    }
+    (VOID)NcBatchPop(gNcBatchRepair,&Seq,&Key);
     Dst=NetCloneStreamDestination();
     S=NetCloneUdp4SendBlockingFrom(TxUdp4,NETCLONE_UDP_PORT,Dst,NETCLONE_UDP_PORT,
           Cache->Packets+Slot*(UINTN)NETCLONE_PACKET_MAX,Cache->Lens[Slot]);
@@ -1743,6 +1762,8 @@ STATIC VOID NetCloneServerServeNacks(
             gNcBatchRepair->Frames,gNcBatchRepair->Queued,gNcBatchRepair->Count,
             gNcBatchRepair->Coalesced,gNcBatchRepair->Sent,gNcBatchRepair->Failed,
             gNcBatchRepair->Full,gNcBatchRepair->Stale);
+      if(gNcBatchRepair!=NULL)Print(L"BATCH_ASYNC_5S inflight=%u asyncSent=%lu asyncFailed=%lu ackedRequests=%lu\n",
+            gNcBatchRepair->InFlight,gNcBatchRepair->AsyncSent,gNcBatchRepair->AsyncFailed,gNcBatchRepair->AckedRequests);
       Stats->MeasuredWireKiBps=Perf.NewDataKiBps;
       Stats->MeasuredLogicalKiBps=Perf.LogicalKiBps;
       for (PeerSlot = 0u; PeerSlot < NC_GOV_MAX_PEERS; PeerSlot++)
@@ -1960,6 +1981,7 @@ STATIC VOID NetCloneServerServeNacks(
           UINT32 Bit,Key=((UINT32)ClientIp.Addr[0]<<24) |
                          ((UINT32)ClientIp.Addr[1]<<16) |
                          ((UINT32)ClientIp.Addr[2]<<8) | ClientIp.Addr[3];
+          NC_GOV_PEER *RequestPeer=NcGovGetPeer(&Stats->Governor,Key,gServerTickMs);
           gNcBatchRepair->Frames++;
           NetCloneServerStatsTouchClient(ClientIp,gServerTickMs,FALSE,FALSE,FALSE,TRUE);
           for(Bit=0u;Bit<NC_BATCH_BITS;Bit++)
@@ -1970,10 +1992,12 @@ STATIC VOID NetCloneServerServeNacks(
             Want=Base+Bit;
             Slot=(UINTN)Want&(Cache->Slots-1u);
             Stats->NackRx++;
+            if(RequestPeer!=NULL && RequestPeer->HasReport && Want<RequestPeer->ExpectedSeq)
+            {gNcBatchRepair->AckedRequests++;continue;}
             if(Cache->Valid[Slot] && Cache->Seq[Slot]==Want)
             {
               Stats->NackCacheHit++;
-              if(NcBatchOffer(gNcBatchRepair,Want,Key,gServerTickMs)==0)
+              if(NcBatchOffer(gNcBatchRepair,Want,Key,(UINT32)(NetCloneGetTimeUs()/1000ull))==0)
                 Stats->NackSuppressed++;
             }
             else Stats->NackCacheMiss++;
@@ -4337,6 +4361,20 @@ STATIC EFI_STATUS NetCloneUdp4CancelAndDrain(
 
 #include "NetCloneUdpTxPipeline.h"
 
+STATIC BOOLEAN NcRepairPipeAvailable(EFI_UDP4_PROTOCOL *Udp4)
+{
+  return (BOOLEAN)(gNcActiveTxPipe!=NULL && gNcActiveTxPipe->Udp4==Udp4);
+}
+STATIC EFI_STATUS NcRepairPipeTry(EFI_UDP4_PROTOCOL *Udp4,UINT64 Seq,CONST UINT8 *Packet,UINT32 Len)
+{
+  if(!NcRepairPipeAvailable(Udp4))return EFI_NOT_READY;
+  return NcTxPipeTryRepair(gNcActiveTxPipe,Seq,Packet,Len);
+}
+STATIC VOID NcRepairPipeReap(VOID)
+{
+  if(gNcActiveTxPipe!=NULL)(VOID)NcTxPipePump(gNcActiveTxPipe);
+}
+
 /* Bounded control/boot-plane servicing even when data TX queue is full.
  * The backing stack context lives until the pipeline is fully drained. */
 typedef struct {
@@ -4418,7 +4456,8 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
     }
     NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
     (VOID)C->Udp4->Poll(C->Udp4);
-    if(gNcBatchRepair==NULL || gNcBatchRepair->Count==0u)gBS->Stall(100u);
+    NcRepairPipeReap();
+    if(gNcBatchRepair==NULL || (gNcBatchRepair->Count==0u && gNcBatchRepair->InFlight==0u))gBS->Stall(100u);
   }
 }
 
@@ -4822,10 +4861,10 @@ STATIC VOID NcStreamMeasuredPace(
     IN OUT NETCLONE_CTRL_SOCKET *CtrlSock,
     IN NETCLONE_RETX_CACHE *Cache,
     IN OUT NETCLONE_SERVER_STATS *Stats,
-    IN UINTN DelayUs)
+    IN UINTN DelayUs,IN UINT64 GroupBeginUs)
 {
   UINT64 WholeBegin=NetCloneGetTimeUs();
-  UINT32 Remaining=(UINT32)DelayUs;
+  UINT32 Remaining=NcFastpathPaceRemainingUs((UINT32)DelayUs,WholeBegin-GroupBeginUs);
   if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)DelayUs;
   while(Remaining!=0u)
   {
@@ -4839,14 +4878,14 @@ STATIC VOID NcStreamMeasuredPace(
     /* Control/firmware time is already elapsed time in this pacing
      * interval. Never stall a full DelayUs PLUS those calls. */
     Remaining=NcFastpathPaceRemainingUs((UINT32)DelayUs,
-                                       NetCloneGetTimeUs()-WholeBegin);
+                                       NetCloneGetTimeUs()-GroupBeginUs);
     if(Remaining==0u)break;
     Step=Remaining>200u?200u:Remaining;
     Beg=NetCloneGetTimeUs();
     gBS->Stall(Step);
     if(Stats!=NULL) Stats->PaceStallUs+=NetCloneGetTimeUs()-Beg;
     Remaining=NcFastpathPaceRemainingUs((UINT32)DelayUs,
-                                       NetCloneGetTimeUs()-WholeBegin);
+                                       NetCloneGetTimeUs()-GroupBeginUs);
   }
   if(Stats!=NULL) Stats->PaceActualUs+=NetCloneGetTimeUs()-WholeBegin;
 }
@@ -4871,6 +4910,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   UINT64 Seq;
   NC_TX_PIPE *TxPipe=NULL;
   NC_TX_PIPE_SERVICE_CONTEXT TxService;
+  UINT64 PaceGroupBeginUs=NetCloneGetTimeUs();
 
   // --- שינוי: באפר ענק לקריאה (1MB) ---
   NETCLONE_BUFFER MegaBuf;
@@ -5108,6 +5148,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   LastNackRetxFail = (Stats != NULL) ? Stats->NackRetxFail : 0;
   StableWindows = 0;
   PktCounter = 0;
+  PaceGroupBeginUs=NetCloneGetTimeUs();
 
   if (Stats != NULL)
   {
@@ -5301,7 +5342,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         // Periodic pause (but keep servicing NACKs during the pause).
         { 
           UINT32 PaceUs=NcFastpathSpreadBudgetUs((UINT32)EffDelayUs,(UINT32)EffBurst,PktCounter);
-          if(PaceUs!=0u)NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs);
+          if(PaceUs!=0u){NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs,PaceGroupBeginUs);PaceGroupBeginUs=NetCloneGetTimeUs();}
         }
 
         /* Cooperative read-ahead: do a small amount of source I/O every
@@ -5450,7 +5491,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
           { 
           UINT32 PaceUs=NcFastpathSpreadBudgetUs((UINT32)EffDelayUs,(UINT32)EffBurst,PktCounter);
-          if(PaceUs!=0u)NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs);
+          if(PaceUs!=0u){NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs,PaceGroupBeginUs);PaceGroupBeginUs=NetCloneGetTimeUs();}
         }
 
           SentBytes += This;
@@ -5510,7 +5551,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
             { 
           UINT32 PaceUs=NcFastpathSpreadBudgetUs((UINT32)EffDelayUs,(UINT32)EffBurst,PktCounter);
-          if(PaceUs!=0u)NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs);
+          if(PaceUs!=0u){NcStreamMeasuredPace(Udp4,CtrlSock,&Retx,Stats,PaceUs,PaceGroupBeginUs);PaceGroupBeginUs=NetCloneGetTimeUs();}
         }
 
             SentBytes += This;
