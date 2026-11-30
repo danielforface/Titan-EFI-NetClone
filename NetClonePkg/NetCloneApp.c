@@ -1891,7 +1891,7 @@ STATIC VOID NetCloneServerServeNacks(
         Magic = SwapBytes32(MagicBe);
 
         if ((Magic == NC_GOV_FEEDBACK_MAGIC) &&
-            (CopyLen == NC_GOV_FEEDBACK_BYTES || CopyLen == NC_PROGRESS_V2_BYTES) &&
+            (CopyLen == NC_GOV_FEEDBACK_BYTES || CopyLen == NC_PROGRESS_V2_BYTES || CopyLen == NC_PROGRESS_V3_BYTES) &&
             (Stats != NULL) && Stats->McastSending)
         {
           UINT32 VerBe, UsedBe, NacksBe;
@@ -1907,13 +1907,20 @@ STATIC VOID NetCloneServerServeNacks(
           if (((CopyLen == NC_GOV_FEEDBACK_BYTES &&
                 SwapBytes32(VerBe) == NC_GOV_FEEDBACK_VERSION) ||
                (CopyLen == NC_PROGRESS_V2_BYTES &&
-                SwapBytes32(VerBe) == NC_PROGRESS_V2_VERSION)) &&
+                SwapBytes32(VerBe) == NC_PROGRESS_V2_VERSION) ||
+               (CopyLen == NC_PROGRESS_V3_BYTES && SwapBytes32(VerBe) == NC_PROGRESS_V3_VERSION)) &&
               NcGovReport(&Stats->Governor, IpKey, gServerTickMs,
                           SwapBytes64(SeqBe), SwapBytes32(UsedBe),
                           SwapBytes32(NacksBe)))
           {
             Stats->FlowFeedbackReports++;
-            if (CopyLen == NC_PROGRESS_V2_BYTES && Stats->FleetImageBytes != 0ull)
+            if(CopyLen==NC_PROGRESS_V3_BYTES)
+            {
+              UINT32 SlotsBe;
+              CopyMem(&SlotsBe,MsgBuf+36,4);
+              NcGovReportWindow(&Stats->Governor,IpKey,gServerTickMs,SwapBytes32(SlotsBe));
+            }
+            if ((CopyLen == NC_PROGRESS_V2_BYTES || CopyLen==NC_PROGRESS_V3_BYTES) && Stats->FleetImageBytes != 0ull)
             {
               UINT64 WrittenBe;
               UINT32 FlagsBe;
@@ -4367,21 +4374,23 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
     {
       UINT32 Key=C->Stats->AuthorizedClientKeys[I];
       UINT64 Expected=0ull;
+      UINT32 ReceiverSlots=8192u;
       for(J=0u;J<NC_GOV_MAX_PEERS;J++)
       {
         NC_GOV_PEER *P=&C->Stats->Governor.Peers[J];
         if(P->InUse && P->Key==Key && P->HasReport)
         {
           Expected=P->ExpectedSeq;
+          if(P->RxWindowSlots!=0u)ReceiverSlots=P->RxWindowSlots;
           break;
         }
       }
       if(Expected<WorstExpected)WorstExpected=Expected;
       if(NcReplayUnsafe(NextSeq,Expected,
-                        NcReplayEffectiveSlots((UINT32)C->Cache->Slots,NETCLONE_RX_REORDER_WINDOW),
+                        NcReplayEffectiveSlots((UINT32)C->Cache->Slots,ReceiverSlots),
                         NC_REPLAY_RESERVE_SLOTS) ||
          NcReplayNeedsCatchup(NextSeq,Expected,
-                        NcReplayEffectiveSlots((UINT32)C->Cache->Slots,NETCLONE_RX_REORDER_WINDOW),
+                        NcReplayEffectiveSlots((UINT32)C->Cache->Slots,ReceiverSlots),
                         NC_REPLAY_RESERVE_SLOTS,LastProgressUs!=0ull))
         Lagging++;
     }
@@ -5111,7 +5120,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
   {
     NcGovInit(&Stats->Governor, (UINT32)(NetCloneGetTimeUs() / 1000ull),
               NcGovMax(Stats->TransferCohortSize, 1u), (UINT32)EffDelayUs);
-    NcGovObserveStream(&Stats->Governor,0ull,NcReplayEffectiveSlots((UINT32)Retx.Slots,NETCLONE_RX_REORDER_WINDOW)-NC_REPLAY_RESERVE_SLOTS);
+    NcGovObserveStream(&Stats->Governor,0ull,NcReplayEffectiveSlots((UINT32)Retx.Slots,Stats->Governor.ReceiveWindowSlots)-NC_REPLAY_RESERVE_SLOTS);
     Print(L"GOV_OBSERVED_V1 replayBudget=%u lossRatio=diagnostic_only\n",Stats->Governor.ReplayBudget);
     Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
     Stats->McastSends++;
@@ -5258,7 +5267,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
         if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, Ptr + Offset, This);
         NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
-        if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,NcReplayEffectiveSlots((UINT32)Retx.Slots,NETCLONE_RX_REORDER_WINDOW)-NC_REPLAY_RESERVE_SLOTS);
+        if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,NcReplayEffectiveSlots((UINT32)Retx.Slots,Stats->Governor.ReceiveWindowSlots)-NC_REPLAY_RESERVE_SLOTS);
         PktCounter++;
         if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
               Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
@@ -5412,7 +5421,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
               NetCloneServerMaybeRenderDashboard(Stats);
             }
           }
-          if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,NcReplayEffectiveSlots((UINT32)Retx.Slots,NETCLONE_RX_REORDER_WINDOW)-NC_REPLAY_RESERVE_SLOTS);
+          if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,NcReplayEffectiveSlots((UINT32)Retx.Slots,Stats->Governor.ReceiveWindowSlots)-NC_REPLAY_RESERVE_SLOTS);
           PktCounter++;
           if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
                 Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
@@ -5472,7 +5481,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
 
             if (NcVerifyEnabled(gNcVerification)) NcSha256Update(&TransmittedSha, Ptr + Offset, This);
             NetCloneRetxCacheStore(&Retx, Seq - 1u, Ptr + Offset, (UINT32)This);
-            if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,NcReplayEffectiveSlots((UINT32)Retx.Slots,NETCLONE_RX_REORDER_WINDOW)-NC_REPLAY_RESERVE_SLOTS);
+            if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,NcReplayEffectiveSlots((UINT32)Retx.Slots,Stats->Governor.ReceiveWindowSlots)-NC_REPLAY_RESERVE_SLOTS);
             PktCounter++;
             if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
                   Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
@@ -13736,6 +13745,7 @@ STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 Missing
 // requesting packets already received out of order. With 50+ stations this
 // creates a feedback implosion and can occupy more LAN bandwidth than data.
 // Wait for normal reordering, then request ONLY missing sequences, rate-limited.
+STATIC UINT32 gNcClientReorderSlots=8192u;
 STATIC UINT64 gNetCloneNackGapSeq = ~(UINT64)0;
 STATIC UINT32 gNetCloneNackStationKey=0u;
 STATIC UINT64 gNetCloneNackGapFirstUs = 0;
@@ -13786,7 +13796,7 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
     if(Span>NC_BATCH_BITS)Span=NC_BATCH_BITS;
     for(Offset=0u;Offset<(UINTN)Span;Offset++)
     {
-      UINTN Slot=(ReorderBase+Offset)&((UINTN)NETCLONE_RX_REORDER_WINDOW-1u);
+      UINTN Slot=(ReorderBase+Offset)&((UINTN)gNcClientReorderSlots-1u);
       if(!ReorderValid[Slot] || ReorderSeq[Slot]!=FirstMissing+(UINT64)Offset)
       {NcBatchSet(Msg,(UINT32)Offset);Count++;}
     }
@@ -13806,7 +13816,7 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
   for (Offset = 0; Offset < (UINTN)Span && Requests < NETCLONE_NACK_BURST_MAX; Offset++)
   {
     UINT64 Want = FirstMissing + (UINT64)Offset;
-    UINTN Slot = (ReorderBase + Offset) & ((UINTN)NETCLONE_RX_REORDER_WINDOW - 1u);
+    UINTN Slot = (ReorderBase + Offset) & ((UINTN)gNcClientReorderSlots - 1u);
     if (!ReorderValid[Slot] || ReorderSeq[Slot] != Want)
     {
       NetCloneClientSendNack(Udp4, Want);
@@ -13853,19 +13863,20 @@ STATIC EFI_STATUS NetCloneClientSendFeedback(IN EFI_UDP4_PROTOCOL *Udp4,
     IN UINT64 CommittedBytes, IN UINT32 ProgressFlags)
 {
   EFI_IPv4_ADDRESS ServerIp;
-  UINT8 Msg[NC_PROGRESS_V2_BYTES];
+  UINT8 Msg[NC_PROGRESS_V3_BYTES];
   ZeroMem(&ServerIp, sizeof(ServerIp));
   ServerIp.Addr[0] = 192;
   ServerIp.Addr[1] = 168;
   ServerIp.Addr[2] = 10;
   ServerIp.Addr[3] = 1;
   NetCloneStoreU32Be(Msg, NC_GOV_FEEDBACK_MAGIC);
-  NetCloneStoreU32Be(Msg + 4, NC_PROGRESS_V2_VERSION);
+  NetCloneStoreU32Be(Msg + 4, NC_PROGRESS_V3_VERSION);
   NetCloneStoreU64Be(Msg + 8, ExpectedSeq);
   NetCloneStoreU32Be(Msg + 16, UsedPct);
   NetCloneStoreU32Be(Msg + 20, Nacks);
   NetCloneStoreU64Be(Msg + 24, CommittedBytes);
   NetCloneStoreU32Be(Msg + 32, ProgressFlags);
+  NetCloneStoreU32Be(Msg + 36, gNcClientReorderSlots);
   return NetCloneUdp4SendBlockingFrom(
       Udp4, (UINT16)NETCLONE_UDP_PORT, ServerIp,
       (UINT16)NETCLONE_CTRL_PORT, Msg, sizeof(Msg));
@@ -14162,24 +14173,21 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   OverflowAborted = FALSE;
   RxSafeToFree = FALSE;
 
-  ReorderPayload = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * (UINTN)NETCLONE_MAX_PAYLOAD);
-  ReorderSeq = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(UINT64));
-  ReorderSize = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(UINT32));
-  ReorderValid = AllocateZeroPool((UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(BOOLEAN));
-  if ((ReorderPayload == NULL) || (ReorderSeq == NULL) || (ReorderSize == NULL) || (ReorderValid == NULL))
+  for(gNcClientReorderSlots=NETCLONE_RX_REORDER_WINDOW;gNcClientReorderSlots>=8192u;
+      gNcClientReorderSlots/=2u)
   {
-    if (ReorderPayload != NULL)
-      FreePool(ReorderPayload);
-    if (ReorderSeq != NULL)
-      FreePool(ReorderSeq);
-    if (ReorderSize != NULL)
-      FreePool(ReorderSize);
-    if (ReorderValid != NULL)
-      FreePool(ReorderValid);
-    return EFI_OUT_OF_RESOURCES;
+    ReorderPayload=AllocateZeroPool((UINTN)gNcClientReorderSlots*(UINTN)NETCLONE_MAX_PAYLOAD);
+    ReorderSeq=AllocateZeroPool((UINTN)gNcClientReorderSlots*sizeof(UINT64));
+    ReorderSize=AllocateZeroPool((UINTN)gNcClientReorderSlots*sizeof(UINT32));
+    ReorderValid=AllocateZeroPool((UINTN)gNcClientReorderSlots*sizeof(BOOLEAN));
+    if(ReorderPayload && ReorderSeq && ReorderSize && ReorderValid)break;
+    if(ReorderPayload)FreePool(ReorderPayload);
+    if(ReorderSeq)FreePool(ReorderSeq);
+    if(ReorderSize)FreePool(ReorderSize);
+    if(ReorderValid)FreePool(ReorderValid);
   }
-
-  Print(L"REORDER_CAPACITY slots=%u bitmapBits=%u\n",NETCLONE_RX_REORDER_WINDOW,NC_BATCH_BITS);
+  if(gNcClientReorderSlots<8192u)return EFI_OUT_OF_RESOURCES;
+  Print(L"REORDER_CAPACITY slots=%u bitmapBits=%u\n",gNcClientReorderSlots,NC_BATCH_BITS);
   // RX ring: post multiple outstanding Receive tokens to survive disk-write “blindness”.
   RxRing = AllocateZeroPool(sizeof(NETCLONE_RX_SLOT) * (UINTN)NETCLONE_RX_RING);
   if (RxRing == NULL)
@@ -14496,7 +14504,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       /* Reorder backlog is resident RAM and must influence sender pacing,
        * not just the network Tank and current disk staging buffer. */
       {
-        ReorderPct=(UINT32)(ReorderOccupied * 100u / NETCLONE_RX_REORDER_WINDOW);
+        ReorderPct=(UINT32)(ReorderOccupied * 100u / gNcClientReorderSlots);
         UsedPct=NcGovMax(UsedPct,ReorderPct);
       }
       /* One physical 5s sample of the feedback *inputs*, independent of
@@ -14677,7 +14685,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         // Treat calibration as a "no-write" stream that still exercises NACK/gap behavior.
         // No payload is stored; we only track sequence ordering.
         {
-          UINTN Mask = (UINTN)NETCLONE_RX_REORDER_WINDOW - 1u;
+          UINTN Mask = (UINTN)gNcClientReorderSlots - 1u;
 
           if (Seq < ExpectedSeq)
           {
@@ -14685,7 +14693,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
             continue;
           }
 
-          if (Seq - ExpectedSeq >= (UINT64)NETCLONE_RX_REORDER_WINDOW)
+          if (Seq - ExpectedSeq >= (UINT64)gNcClientReorderSlots)
           {
             if (Seq > HighestSeqSeen)
             {
@@ -14816,7 +14824,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         TailProbeCount = 0u;
         ZeroRunCount = 0ull;
         StaleRealStartLogged = FALSE;
-        ZeroMem(ReorderValid, (UINTN)NETCLONE_RX_REORDER_WINDOW * sizeof(BOOLEAN));
+        ZeroMem(ReorderValid, (UINTN)gNcClientReorderSlots * sizeof(BOOLEAN));
         ReorderOccupied=0u;
       }
       if (!StreamActive)
@@ -14839,7 +14847,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         continue;
       }
 
-      if (Seq - ExpectedSeq >= (UINT64)NETCLONE_RX_REORDER_WINDOW)
+      if (Seq - ExpectedSeq >= (UINT64)gNcClientReorderSlots)
       {
         // We are receiving packets far ahead of the missing one. Do NOT resync forward (would corrupt disk).
         // Instead, request the missing packet via unicast NACK and ignore out-of-window packets.
@@ -14864,7 +14872,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       }
 
       {
-        UINTN Mask = (UINTN)NETCLONE_RX_REORDER_WINDOW - 1u;
+        UINTN Mask = (UINTN)gNcClientReorderSlots - 1u;
         UINTN WSlot = (ReorderBaseIndex + (UINTN)(Seq - ExpectedSeq)) & Mask;
         if (DataSize != NC_STREAM_ZERO_1M_MARKER)
           CopyMem(ReorderPayload + (WSlot * (UINTN)NETCLONE_MAX_PAYLOAD),
@@ -14881,7 +14889,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
 
       for (;;)
       {
-        UINTN Mask = (UINTN)NETCLONE_RX_REORDER_WINDOW - 1u;
+        UINTN Mask = (UINTN)gNcClientReorderSlots - 1u;
         UINTN RSlot = ReorderBaseIndex & Mask;
         UINT32 ThisSize;
         UINT8 *ThisPayload;

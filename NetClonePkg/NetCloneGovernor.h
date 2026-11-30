@@ -41,6 +41,7 @@ typedef struct {
   UINT32 LastReportMs;
   UINT32 LastActivityMs;
   UINT32 BufferUsedPct;
+  UINT32 RxWindowSlots;
   UINT32 CumulativeNacks;
   UINT32 RecentNacks;
   UINT32 RepeatedNacks;
@@ -94,6 +95,7 @@ typedef struct {
   /* Production controller: actual sender head and retained replay capacity. */
   UINT64 StreamHead;
   UINT32 ReplayBudget;
+  UINT32 ReceiveWindowSlots;
   UINT32 LastDecisionMs;
   UINT32 ProbeBaseDelay;
   UINT32 ProbeBaseBurst;
@@ -119,6 +121,7 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   for (i = 0; i < NC_GOV_MAX_PEERS; i++) {
     NC_GOV_PEER *P = &State->Peers[i];
     P->Key = P->LastReportMs = P->LastActivityMs = P->BufferUsedPct = 0u;
+    P->RxWindowSlots=0u;
     P->CumulativeNacks = P->RecentNacks = P->RepeatedNacks = P->RecentForwardPackets = P->RepairCursor = 0u;
     P->RecentRetries=0u;
     P->MissingGapRecorded=FALSE;
@@ -150,6 +153,7 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   State->LimitingClientKey = 0u;
   State->StreamHead=0ull;
   State->ReplayBudget=0u;
+  State->ReceiveWindowSlots=8192u;
   State->LastDecisionMs=NowMs;
   State->ProbeBaseDelay=0u;
   State->ProbeBaseBurst=State->ObservedBurst=4u;
@@ -180,6 +184,7 @@ static inline NC_GOV_PEER *NcGovGetPeer(NC_GOV_STATE *S, UINT32 Key, UINT32 NowM
   Vacant->LastReportMs = 0u;
   Vacant->LastActivityMs = NowMs;
   Vacant->BufferUsedPct = 0u;
+  Vacant->RxWindowSlots=0u;
   Vacant->CumulativeNacks = Vacant->RecentNacks = Vacant->RepeatedNacks = Vacant->RecentForwardPackets = 0u;
   Vacant->RecentRetries=0u;
   Vacant->MissingGapRecorded=FALSE;
@@ -197,6 +202,27 @@ static inline NC_GOV_PEER *NcGovGetPeer(NC_GOV_STATE *S, UINT32 Key, UINT32 NowM
   return Vacant;
 }
 
+/* Advertised allocation is immutable for a transfer. Missing/legacy
+ * capability means 8192; never grant unadvertised receive credit. */
+static inline int NcGovValidRxWindow(UINT32 Slots) {
+  return Slots>=8192u && Slots<=65536u && (Slots&(Slots-1u))==0u;
+}
+static inline void NcGovReportWindow(NC_GOV_STATE *S,UINT32 Key,UINT32 NowMs,UINT32 Slots)
+{
+  UINT32 I,Seen=0u,Min=65536u;
+  NC_GOV_PEER *P;
+  if(!NcGovValidRxWindow(Slots))return;
+  P=NcGovGetPeer(S,Key,NowMs);
+  if(!P || !P->HasReport)return;
+  P->RxWindowSlots=P->RxWindowSlots==0u?Slots:NcGovMin(P->RxWindowSlots,Slots);
+  for(I=0u;I<NC_GOV_MAX_PEERS;I++)
+    if(S->Peers[I].InUse && S->Peers[I].HasReport)
+    {
+      Seen++;
+      Min=NcGovMin(Min,S->Peers[I].RxWindowSlots?S->Peers[I].RxWindowSlots:8192u);
+    }
+  S->ReceiveWindowSlots=Seen<S->ExpectedClients?8192u:Min;
+}
 static inline BOOLEAN NcGovReport(NC_GOV_STATE *S, UINT32 Key, UINT32 NowMs,
                                    UINT64 ExpectedSeq, UINT32 UsedPct, UINT32 CumulativeNacks)
 {

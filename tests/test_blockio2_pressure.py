@@ -10,7 +10,7 @@ class BlockIo2PressureRegression(unittest.TestCase):
         self.assertNotIn("UsedPct = NcGovMax(UsedPct, 65u)", SOURCE)
         self.assertIn("NetCloneTankUsedBytes(&Tank)", SOURCE)
         self.assertIn("DiskOffset * 100ull", SOURCE)
-        self.assertIn("Backlogged * 100u", SOURCE)
+        self.assertIn("ReorderOccupied * 100u", SOURCE)
 
     def test_real_disk_wait_still_signals_severe_pressure(self):
         self.assertRegex(SOURCE, re.compile(

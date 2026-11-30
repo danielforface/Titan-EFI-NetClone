@@ -26,6 +26,9 @@ class TestReplayWindowIntegration(unittest.TestCase):
         guard=S[a:b]
         self.assertIn("Stats->AuthorizedClientKeys",guard)
         self.assertIn("NcReplayUnsafe",guard)
+        self.assertIn("NcReplayNeedsCatchup",guard)
+        self.assertIn("ReceiverSlots=P->RxWindowSlots",guard)
+        self.assertIn("NcReplayEffectiveSlots",guard)
         self.assertIn("NC_REPLAY_RESERVE_SLOTS",guard)
         self.assertIn("NetCloneServerServeNacks",guard)
         self.assertIn("C->Udp4->Poll",guard)

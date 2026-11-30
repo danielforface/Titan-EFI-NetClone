@@ -1,10 +1,13 @@
 #define NC_BATCH_HOST_TEST
 #define NC_REPLAY_HOST_TEST
+#define NC_GOV_HOST_TEST
 #include "../NetClonePkg/NetCloneBatchRepair.h"
 #include "../NetClonePkg/NetCloneReplayWindow.h"
+#include "../NetClonePkg/NetCloneGovernor.h"
 #include <assert.h>
 #include <stdio.h>
 static NC_BATCH_QUEUE Q;
+static NC_GOV_STATE G;
 int main(void){
   UINT8 Msg[NC_BATCH_BYTES];UINT64 Seq;UINT32 Key,i,k;
   NcBatchEncode(Msg,100000ull);
@@ -29,6 +32,17 @@ int main(void){
   assert(NcReplayNeedsCatchup(42019ull,0ull,65536u,1024u,0));
   assert(NcReplayNeedsCatchup(18000ull,0ull,65536u,1024u,1));
   assert(!NcReplayNeedsCatchup(15000ull,0ull,65536u,1024u,1));
+  NcGovInit(&G,0u,26u,1000u);
+  for(k=1u;k<=26u;k++){
+    assert(NcGovReport(&G,k,100u,10ull,10u,0u));
+    NcGovReportWindow(&G,k,100u,k==26u?16384u:65536u);
+    if(k<26u)assert(G.ReceiveWindowSlots==8192u);
+  }
+  assert(G.ReceiveWindowSlots==16384u);
+  NcGovReportWindow(&G,26u,200u,65536u);
+  assert(G.ReceiveWindowSlots==16384u);
+  NcGovReportWindow(&G,1u,200u,12345u);
+  assert(G.ReceiveWindowSlots==16384u);
   puts("BATCH_26_PEER_COALESCING_RETRY_CREDIT_PASS");
   return 0;
 }
