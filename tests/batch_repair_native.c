@@ -57,6 +57,13 @@ int main(void){
   assert(G.ReceiveWindowSlots==16384u);
   NcGovReportWindow(&G,1u,200u,12345u);
   assert(G.ReceiveWindowSlots==16384u);
+  assert(NcBatchRetryUs(0u,1u)==20000u);
+  assert(NcBatchRetryUs(8000u,2u)==40000u);
+  assert(NcBatchRetryUs(35000u,1u)==70000u);
+  assert(NcBatchRetryUs(35000u,3u)==100000u);
+  assert(NcBatchRetryUs(0u,16u)==100000u);
+  assert(NcBatchRttUpdate(10000u,18000u)==11000u);
+  assert(NcBatchRttUpdate(11000u,200000u)==11000u);
   puts("BATCH_26_PEER_COALESCING_RETRY_CREDIT_PASS");
   return 0;
 }

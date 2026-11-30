@@ -73,7 +73,7 @@ typedef struct { void (*Cb)(EFI_EVENT,VOID *);VOID *Ctx; } MOCK_EVENT;
 static MOCK_BS *gBS;
 typedef struct {
   BOOLEAN McastSending;
-  UINT64 McastPacketsSent,McastBytesSent;
+  UINT64 McastPacketsSent,McastBytesSent,NackRetxFail,NackRetxTx;
   UINT64 HotpathTxCount,HotpathTxWaitUs,HotpathTxPeakUs,HotpathTxNotReady;
   UINT64 TxApiSubmitUs,TxApiSubmitCalls,TxApiSubmitPeakUs,TxApiPollUs,TxApiPollCalls;
 } MOCK_STATS;
@@ -159,10 +159,14 @@ static EFI_STATUS NetCloneUdp4CancelAndDrain(EFI_UDP4_PROTOCOL *U,
   if(T->Status!=EFI_NOT_READY)return T->Status;
   return U->Cancel(U,T);
 }
+#define NC_BATCH_HOST_TEST
+#include "../NetClonePkg/NetCloneBatchRepair.h"
+static NC_BATCH_QUEUE RepairQueue;
+static NC_BATCH_QUEUE *gNcBatchRepair=&RepairQueue;
 #include "../NetClonePkg/NetCloneUdpTxPipeline.h"
 static void Reset(void){memset(&Stats,0,sizeof(Stats));Stats.McastSending=TRUE;
   Count=PollCount=CancelCount=FailSubmit=Accepted=BusyOnce=0;
-  HoldNotify=FALSE;DeferredToken=NULL;}
+  HoldNotify=FALSE;DeferredToken=NULL;memset(&RepairQueue,0,sizeof(RepairQueue));}
 int main(void){
   MOCK_BS BS={MockCreate,MockClose,MockStall};
   EFI_UDP4_PROTOCOL U={MockTransmit,MockPoll,MockCancel};
@@ -229,6 +233,40 @@ int main(void){
   assert(NcTxPipeOpen(&U,&Q)==EFI_OUT_OF_RESOURCES);
   assert(Q==NULL && EventCount==0u);
   EventFailAfter=1000u;
+  Reset();Seq=0;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  {
+    UINT8 Wire[1472];UINT64 RSeq=700ull;UINT32 Key;
+    memset(Wire,0x7e,sizeof(Wire));
+    NetCloneStoreU64Be(Wire,RSeq);NetCloneStoreU32Be(Wire+8,1460u);
+    assert(NcBatchOffer(&RepairQueue,RSeq,1u,10u)==1);
+    assert(NcBatchPeek(&RepairQueue,&RSeq,&Key));
+    BusyOnce=1;
+    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire))==EFI_NOT_READY);
+    assert(Q->Ledger.Active==0u&&RepairQueue.Count==1u);
+    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire))==EFI_SUCCESS);
+    assert(NcBatchPop(&RepairQueue,&RSeq,&Key));NcBatchFlight(&RepairQueue,RSeq);
+    memset(Wire,0xcc,sizeof(Wire)); /* firmware owns a private copy */
+    assert(NcBatchOffer(&RepairQueue,RSeq,2u,11u)==0);
+    assert(NcTxPipeSubmit(Q,&Seq,Payload,16u)==EFI_SUCCESS);
+    assert(Seq==1ull&&Q->Submitted==1ull&&Q->RepairSubmitted==1ull);
+    assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
+    assert(Stats.McastBytesSent==16u&&Stats.McastPacketsSent==1u);
+    assert(Stats.NackRetxTx==1u&&RepairQueue.InFlight==0u&&RepairQueue.AsyncSent==1u);
+    assert(Expected[0][12]==0x7e);
+  }
+  Reset();Seq=0;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  {
+    UINT8 Wire[12]={0};UINT64 RSeq=701ull;UINT32 Key;
+    assert(NcBatchOffer(&RepairQueue,RSeq,1u,10u)==1);
+    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire))==EFI_SUCCESS);
+    assert(NcBatchPop(&RepairQueue,&RSeq,&Key));NcBatchFlight(&RepairQueue,RSeq);
+    assert(NcTxPipeClose(&Q,TRUE)==EFI_SUCCESS);
+    assert(RepairQueue.AsyncFailed==1u&&RepairQueue.InFlight==0u&&Stats.NackRetxFail==1u);
+    assert(NcBatchOffer(&RepairQueue,RSeq,1u,20u)==1);
+  }
+  puts("SHARED_TX_REPAIR_OWNERSHIP_BACKPRESSURE_CANCEL_PASS");
   puts("TX pipeline native mock: 40 packets, immutable buffers, OOO, EFI_NOT_READY, deferred callback, cancel PASS");
   return 0;
 }

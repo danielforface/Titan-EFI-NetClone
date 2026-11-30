@@ -284,7 +284,7 @@ STATIC EFI_STATUS NcTxPipeTryRepair(NC_TX_PIPE *Q,UINT64 Seq,
     gServerStats->TxApiSubmitUs+=Cost;gServerStats->TxApiSubmitCalls++;
     if(Cost>gServerStats->TxApiSubmitPeakUs)gServerStats->TxApiSubmitPeakUs=Cost;
   }
-  if(EFI_ERROR(S))
+  if(S==EFI_NOT_READY || EFI_ERROR(S))
   {
     (VOID)NcTxLedgerRelease(&Q->Ledger,Index,Gen);
     if(S==EFI_NOT_READY)NcTxWindowNotReady(&Q->Window);

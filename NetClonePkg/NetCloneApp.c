@@ -1981,7 +1981,8 @@ STATIC VOID NetCloneServerServeNacks(
           UINT32 Bit,Key=((UINT32)ClientIp.Addr[0]<<24) |
                          ((UINT32)ClientIp.Addr[1]<<16) |
                          ((UINT32)ClientIp.Addr[2]<<8) | ClientIp.Addr[3];
-          NC_GOV_PEER *RequestPeer=NcGovGetPeer(&Stats->Governor,Key,gServerTickMs);
+          UINT32 RequestNow=(UINT32)(NetCloneGetTimeUs()/1000ull);
+          NC_GOV_PEER *RequestPeer=NcGovGetPeer(&Stats->Governor,Key,RequestNow);
           gNcBatchRepair->Frames++;
           NetCloneServerStatsTouchClient(ClientIp,gServerTickMs,FALSE,FALSE,FALSE,TRUE);
           for(Bit=0u;Bit<NC_BATCH_BITS;Bit++)
@@ -1997,7 +1998,7 @@ STATIC VOID NetCloneServerServeNacks(
             if(Cache->Valid[Slot] && Cache->Seq[Slot]==Want)
             {
               Stats->NackCacheHit++;
-              if(NcBatchOffer(gNcBatchRepair,Want,Key,(UINT32)(NetCloneGetTimeUs()/1000ull))==0)
+              if(NcBatchOffer(gNcBatchRepair,Want,Key,RequestNow)==0)
                 Stats->NackSuppressed++;
             }
             else Stats->NackCacheMiss++;
@@ -13805,6 +13806,8 @@ STATIC UINT64 gNetCloneNackGapSeq = ~(UINT64)0;
 STATIC UINT32 gNetCloneNackStationKey=0u;
 STATIC UINT64 gNetCloneNackGapFirstUs = 0;
 STATIC UINT64 gNetCloneNackLastBurstUs = 0;
+STATIC UINT32 gNcBatchRttUs=0u,gNcBatchAttempts=0u;
+STATIC UINT64 gNcBatchRequestUs=0ull;
 #define NETCLONE_NACK_BURST_GAP_US 50000ull
 #define NETCLONE_NACK_BURST_MAX 12u
 
@@ -13824,6 +13827,10 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
   NowUs = NetCloneGetTimeUs();
   if (gNetCloneNackGapSeq != FirstMissing)
   {
+    if(BatchEnabled && gNcBatchAttempts==1u && FirstMissing>gNetCloneNackGapSeq &&
+       gNcBatchRequestUs!=0ull && NowUs-gNcBatchRequestUs<=100000ull)
+      gNcBatchRttUs=NcBatchRttUpdate(gNcBatchRttUs,(UINT32)(NowUs-gNcBatchRequestUs));
+    gNcBatchAttempts=0u;gNcBatchRequestUs=0ull;
     gNetCloneNackGapSeq = FirstMissing;
     gNetCloneNackGapFirstUs = NowUs;
     return;
@@ -13837,7 +13844,7 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
            NcRepairFirstRequestAfterUs(gNetCloneNackStationKey,FirstMissing)) ||
       (gNetCloneNackLastBurstUs != 0 &&
        NowUs - gNetCloneNackLastBurstUs <
-            (BatchEnabled?12000ull+(UINT64)(NcRepairJitterUs(gNetCloneNackStationKey,FirstMissing)%4000u):
+            (BatchEnabled?(gNcBatchAttempts==0u?2000ull:(UINT64)NcBatchRetryUs(gNcBatchRttUs,gNcBatchAttempts))+(UINT64)(NcRepairJitterUs(gNetCloneNackStationKey,FirstMissing)%4000u):
              NC_REPAIR_RETX_INTERVAL_US+(UINT64)(NcRepairJitterUs(gNetCloneNackStationKey,FirstMissing)/4u))))
     return;
 
@@ -13860,7 +13867,11 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
     ServerIp.Addr[0]=192;ServerIp.Addr[1]=168;ServerIp.Addr[2]=10;ServerIp.Addr[3]=1;
     if(!EFI_ERROR(NetCloneUdp4SendBlockingFrom(Udp4,NETCLONE_UDP_PORT,ServerIp,
                      NETCLONE_CTRL_PORT,Msg,sizeof(Msg))))
+    {
       gNetCloneClientNackRequests+=Count;
+      if(gNcBatchAttempts<16u)gNcBatchAttempts++;
+      gNcBatchRequestUs=NowUs;
+    }
     else gNetCloneClientNackSendFailures++;
     gNetCloneNackLastBurstUs=NowUs;
     return;
@@ -14215,6 +14226,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   Print(L"NACK_SCHEDULE station=%08x maxJitterUs=%u serviceBudgetUs=%lu\n",
       gNetCloneNackStationKey,NC_REPAIR_MAX_JITTER_US,NC_REPAIR_CTRL_BUDGET_US);
   gNetCloneNackLastBurstUs = 0;
+  gNcBatchRttUs=gNcBatchAttempts=0u;gNcBatchRequestUs=0ull;
   WorkerPollCalls = 0;
   WorkerPollErrors = 0;
   WorkerLastPoll = EFI_NOT_READY;
@@ -14575,6 +14587,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
               (UINT32)AsyncDisk.InFlight,BytesWritten>>20);
           Print(L"CLIENT_RX_SERVICE_5S appDrains=%lu completed=%lu maxBatch=%lu rearmErrors=%lu slots=%u\n",
               Pump.AppDrains,Pump.CompletedTokens,Pump.MaxCompletedPerDrain,Pump.ReceiveRearmErrors,(UINT32)RxRingCount);
+          Print(L"CLIENT_REPAIR_TIMING_5S gapRttUs=%u attempts=%u retryUs=%u diskMode=%s overflow=%lu\n",
+              gNcBatchRttUs,gNcBatchAttempts,NcBatchRetryUs(gNcBatchRttUs,gNcBatchAttempts),
+              AsyncDisk.Enabled?L"ASYNC":L"SYNC",(UINT64)Tank.CriticalOverflow);
         }
       }
       /* Both the console and graphics show live packet/repair counts, not

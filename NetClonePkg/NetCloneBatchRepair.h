@@ -13,6 +13,18 @@ typedef uint64_t UINT64;
 #define NC_BATCH_BYTES 44u
 #define NC_BATCH_QUEUE_SLOTS 65536u
 #define NC_BATCH_COOLDOWN_MS 20u
+/* Observe a completed gap only on a first attempt (Karn-style). No
+ * unbounded retry delay; new gaps still get the fast initial request. */
+static inline UINT32 NcBatchRetryUs(UINT32 SampleUs,UINT32 Attempts) {
+  UINT32 R=SampleUs>50000u?100000u:SampleUs*2u;
+  if(R<20000u)R=20000u;
+  while(Attempts>1u && R<100000u){R=R>50000u?100000u:R*2u;Attempts--;}
+  return R;
+}
+static inline UINT32 NcBatchRttUpdate(UINT32 Old,UINT32 Sample) {
+  if(Sample<1000u || Sample>100000u)return Old;
+  return Old==0u?Sample:(Old*7u+Sample)/8u;
+}
 typedef struct {
   UINT64 Seq;
   UINT32 Key,LastMs;
