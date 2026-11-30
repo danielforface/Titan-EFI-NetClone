@@ -14589,7 +14589,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
               Pump.AppDrains,Pump.CompletedTokens,Pump.MaxCompletedPerDrain,Pump.ReceiveRearmErrors,(UINT32)RxRingCount);
           Print(L"CLIENT_REPAIR_TIMING_5S gapRttUs=%u attempts=%u retryUs=%u diskMode=%s overflow=%lu\n",
               gNcBatchRttUs,gNcBatchAttempts,NcBatchRetryUs(gNcBatchRttUs,gNcBatchAttempts),
-              AsyncDisk.Enabled?L"ASYNC":L"SYNC",(UINT64)Tank.CriticalOverflow);
+              AsyncDisk.BlockIo2!=NULL?L"ASYNC":L"SYNC",(UINT64)Tank.CriticalOverflow);
         }
       }
       /* Both the console and graphics show live packet/repair counts, not
