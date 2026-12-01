@@ -87,6 +87,13 @@ static inline int NcTxLedgerComplete(NC_TX_LEDGER *L, UINT32 I, UINT64 Gen, int 
   S->State=NC_TX_SLOT_COMPLETE;
   return 1;
 }
+/* A failed, callback-retired TX can retry the SAME immutable packet.
+ * Keep the generation and reservation; do not double count completion. */
+static inline int NcTxLedgerRetry(NC_TX_LEDGER *L,UINT32 I,UINT64 Gen) {
+  NC_TX_LEDGER_SLOT *S=NcTxLedgerMatch(L,I,Gen);
+  if(!S || S->State!=NC_TX_SLOT_COMPLETE)return 0;
+  S->State=NC_TX_SLOT_RESERVED;S->SubmittedUs=0ull;return 1;
+}
 /* Rejected submission or terminal completion only. Never release pending TX. */
 static inline int NcTxLedgerRelease(NC_TX_LEDGER *L, UINT32 I, UINT64 Gen) {
   NC_TX_LEDGER_SLOT *S=NcTxLedgerMatch(L,I,Gen);

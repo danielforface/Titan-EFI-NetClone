@@ -1646,7 +1646,7 @@ STATIC NC_GROUP_REPAIR_STATE gNcGroupRepair;
 STATIC NC_BATCH_QUEUE *gNcBatchRepair=NULL;
 STATIC BOOLEAN NcRepairPipeAvailable(EFI_UDP4_PROTOCOL *Udp4);
 STATIC EFI_STATUS NcRepairPipeTry(EFI_UDP4_PROTOCOL *Udp4,UINT64 Seq,CONST UINT8 *Packet,UINT32 Len);
-STATIC VOID NcRepairPipeReap(VOID);
+STATIC EFI_STATUS NcRepairPipeReap(VOID);
 STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
     NETCLONE_CTRL_SOCKET *CtrlSock,CONST NETCLONE_RETX_CACHE *Cache,
     NETCLONE_SERVER_STATS *Stats)
@@ -4372,9 +4372,9 @@ STATIC EFI_STATUS NcRepairPipeTry(EFI_UDP4_PROTOCOL *Udp4,UINT64 Seq,CONST UINT8
   if(!NcRepairPipeAvailable(Udp4))return EFI_NOT_READY;
   return NcTxPipeTryRepair(gNcActiveTxPipe,Seq,Packet,Len);
 }
-STATIC VOID NcRepairPipeReap(VOID)
+STATIC EFI_STATUS NcRepairPipeReap(VOID)
 {
-  if(gNcActiveTxPipe!=NULL)(VOID)NcTxPipePump(gNcActiveTxPipe);
+  return gNcActiveTxPipe!=NULL?NcTxPipePump(gNcActiveTxPipe):EFI_SUCCESS;
 }
 
 /* Bounded control/boot-plane servicing even when data TX queue is full.
@@ -4565,7 +4565,7 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
     NcRecoveryDrive(C,&Recovery,NextSeq,RecoveryExpected,RecoveryKey,HasReport);
     NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
     (VOID)C->Udp4->Poll(C->Udp4);
-    NcRepairPipeReap();
+    {EFI_STATUS Reap=NcRepairPipeReap();if(EFI_ERROR(Reap))return Reap;}
     if(gNcBatchRepair==NULL || (gNcBatchRepair->Count==0u && gNcBatchRepair->InFlight==0u))gBS->Stall(100u);
   }
 }
