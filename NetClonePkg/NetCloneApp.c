@@ -11272,6 +11272,11 @@ STATIC EFI_STATUS NcCapturePass(EFI_BLOCK_IO_PROTOCOL *D,NETCLONE_BUFFER *B,
       Print(L"CAPTURE_%s logical=%lu/%lu MiB stored=%lu MiB normalized=%lu MiB\n",
             W==NULL?L"PLAN":L"WRITE",(Lba*Bs)>>20,(Total*Bs)>>20,
             *Stored>>20,*Normalized>>20);
+      if(W!=NULL){
+        UINT64 LiveFree,LiveCluster;
+        EFI_STATUS Live=NcCaptureFree(W->Root,&LiveFree,&LiveCluster);
+        if(!EFI_ERROR(Live))Print(L"CAPTURE_LIVE_FREE=%lu MiB\n",LiveFree>>20);
+      }
       NextReport=Lba*Bs+1024ull*1024ull*1024ull;
     }
   }
@@ -11334,6 +11339,10 @@ STATIC EFI_STATUS NetCloneCreateImageToFile(
   Status=NcCaptureFree(Root,&Free,&Cluster);
   if(EFI_ERROR(Status))goto Done;
   Print(L"CAPTURE_DEST_FREE=%lu MiB cluster=%lu bytes\n",Free>>20,Cluster);
+  if(Free<=NC_CAPTURE_RESERVE_BYTES){
+    Print(L"CAPTURE_CAPACITY_REFUSED: firmware reports insufficient free space; no image written\n");
+    Status=EFI_VOLUME_FULL;goto Done;
+  }
   Units=Total/Unit+(Total%Unit!=0ull);
   Worst=Total;
   if(!NcCaptureCount(&Worst,0ull,sizeof(Hdr)+sizeof(Eof),TRUE) ||
@@ -11352,6 +11361,14 @@ STATIC EFI_STATUS NetCloneCreateImageToFile(
     if(!NcCaptureFits(Plan,Free,NETCLONE_MP_MAX_PART_BYTES,Cluster)){
       Print(L"CAPTURE_CAPACITY_REFUSED: need=%lu bytes free=%lu bytes (plus reserve); no image written\n",Plan,Free);
       Status=EFI_VOLUME_FULL;goto Done;
+    }
+  }
+  if(Compact){
+    NC_CAPTURE_MAP Recheck;
+    Status=NcCaptureValidatedGpt(BlockIo,&Buf,&Recheck);
+    if(EFI_ERROR(Status) || CompareMem(&Map,&Recheck,sizeof(Map))!=0){
+      Print(L"CAPTURE_GPT_CHANGED; no image written\n");
+      Status=EFI_COMPROMISED_DATA;goto Done;
     }
   }
   Status=NcCaptureBegin(Root,Path,&Marker);

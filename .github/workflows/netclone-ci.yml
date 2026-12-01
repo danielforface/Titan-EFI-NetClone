@@ -289,3 +289,37 @@ jobs:
           path: virtual_lab/logs/*.pcap
           if-no-files-found: ignore
           retention-days: 7
+
+
+  qemu-capture-capacity:
+    name: QEMU real capture to smaller FAT32 target
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: .
+      - name: Install QEMU and FAT32 tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf dosfstools mtools
+      - name: Real UEFI capture and independent expanded SHA-256
+        run: |
+          cp NetCloneApp-CI.efi NetCloneApp.efi
+          python setup_env.py --source-mb 24 --dest-mb 24
+          python virtual_lab/capture_capacity_probe.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NetClone-QEMU-Capture
+          path: |
+            virtual_lab/report_capture.json
+            virtual_lab/logs/capture_*.txt
+          if-no-files-found: ignore
+          retention-days: 14

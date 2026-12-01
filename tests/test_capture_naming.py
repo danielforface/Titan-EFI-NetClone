@@ -17,7 +17,13 @@ class CaptureNaming(unittest.TestCase):
         self.assertNotIn("NetCloneCreateImageToFile(BlockIo, Root, NETCLONE_DEFAULT_IMG_PATH)",S)
 
     def test_verify_same_named_image(self):
-        self.assertIn("NetCloneMpReaderInit(&Reader, Root, CapturePath)",S)
+        a=S.index("STATIC EFI_STATUS NetCloneCreateImageToFile(")
+        b=S.index("STATIC EFI_STATUS NetClonePickImageFileFromRoot(",a)
+        capture=S[a:b]
+        self.assertIn("NetCloneMpReaderInitInternal(&Reader,Root,Path,TRUE)",capture)
+        self.assertLess(capture.index("NetCloneMpReaderInitInternal(&Reader,Root,Path,TRUE)"),
+                        capture.index("Marker->Delete(Marker)"))
+        self.assertIn("NetCloneCreateImageToFile(BlockIo,Root,CapturePath)",S)
         self.assertIn("if(CapturePath!=NULL)FreePool(CapturePath)",S)
 
     def test_existing_multipart_part_never_truncated(self):
