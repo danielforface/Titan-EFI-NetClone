@@ -39,6 +39,13 @@ int main(void) {
   assert(NcRecoverySpan(100u,101u)==1u);
   assert(NcRecoverySpan(100u,99u)==0u);
   assert(NcRecoveryBoundHead(100u,100000u,8192u)==8292u);
+  /* Terminal feedback latency is not evidence of data loss. */
+  assert(!NcFinalRecoveryDue(1000000ull,500000ull,99ull,100ull));
+  assert(NcFinalRecoveryDue(1500000ull,500000ull,99ull,100ull));
+  assert(!NcFinalRecoveryDue(1500000ull,500000ull,100ull,100ull));
+  assert(!NcFinalRecoveryDue(1500000ull,500000ull,101ull,100ull));
+  assert(!NcFinalRecoveryDue(499999ull,500000ull,99ull,100ull));
+  puts("FINAL_FEEDBACK_GRACE_AND_EOF_ONLY_GAP_PASS");
   puts("SILENT_SUFFIX_RECOVERY_CREDIT_AND_WATCHDOG_PASS");
   puts("REPLAY_WINDOW_27_CLIENTS_NO_EVICTION_PASS");
   return 0;

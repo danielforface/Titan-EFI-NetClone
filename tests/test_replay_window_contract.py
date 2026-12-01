@@ -49,6 +49,18 @@ class TestReplayWindowIntegration(unittest.TestCase):
         self.assertIn("NowUs+NETCLONE_EOF_REPAIR_GRACE_US",S)
         self.assertIn("NcRecoverySpan(Expected,Head)",S)
 
+    def test_terminal_pipeline_lifetime_and_feedback_first(self):
+        a=S.index("/* Drain ALL async TX")
+        b=S.index("EndStreamSend:",a)
+        final=S[a:b]
+        self.assertIn("NcTxPipeDrain(TxPipe",final)
+        self.assertNotIn("NcTxPipeClose(",final)
+        self.assertIn("gNcActiveTxPipe=TxPipe",final)
+        self.assertLess(final.index("NetCloneServerServeNacks(Udp4"),
+                        final.index("NcRecoveryDrive(&TxService,&FinalRecovery"))
+        self.assertIn("NcFinalRecoveryDue(NowUs,LastFeedbackAdvanceUs,Oldest,EofSeq)",final)
+        self.assertIn("NcBatchOffer(gNcBatchRepair,EofSeq",final)
+        self.assertIn("NcTxPipeClose(&TxPipe,(BOOLEAN)EFI_ERROR(Status))",S[b:])
     def test_replay_margin_enforced(self):
         self.assertIn("#define NC_REPLAY_RESERVE_SLOTS 1024u",W)
         self.assertIn("Distance>=(UINT64)(CacheSlots-Reserve)",W)

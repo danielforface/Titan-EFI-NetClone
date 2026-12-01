@@ -5681,13 +5681,17 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     }
   }
 
-  /* Drain ALL async TX before evaluating source integrity or emitting EOF. */
+  /* Drain ALL async TX before evaluating source integrity or emitting EOF.
+   * Keep the bounded pipeline alive for the terminal phase: closing it
+   * here forced a burst of synchronous recovery TX on a busy NIC. */
   if(TxPipe!=NULL)
   {
     EFI_STATUS DrainStatus;
+    TxPipe->Service=NULL; /* drain only, no new repair submissions */
     gNcActiveTxPipe=NULL;
-    DrainStatus=NcTxPipeClose(&TxPipe,(BOOLEAN)EFI_ERROR(Status));
+    DrainStatus=NcTxPipeDrain(TxPipe,(BOOLEAN)EFI_ERROR(Status));
     if(EFI_ERROR(DrainStatus) && !EFI_ERROR(Status))Status=DrainStatus;
+    if(!EFI_ERROR(Status))gNcActiveTxPipe=TxPipe;
   }
 
   // Before emitting EOF, prove the whole expanded source image was read.
@@ -5716,7 +5720,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     UINT64 DeadlineUs,HardDeadlineUs,LastFinalSeq=0ull,LastFinalBytes=0ull;
     UINT32 LastUnfinished=0xFFFFFFFFu;
     NC_RECOVERY_STATE FinalRecovery;
-    UINT64 NextRepeatUs;
+    UINT64 NextRepeatUs,LastFeedbackAdvanceUs,ObservedSeq=0ull,ObservedBytes=0ull;
+    UINT32 ObservedUnfinished=0xFFFFFFFFu;
     EFI_STATUS EofStatus;
 
     EofStatus = NetCloneUdp4SendPacket(Udp4, TxEvent, &TxCtx, &Seq, NULL, 0);
@@ -5737,35 +5742,55 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
       ZeroMem(&FinalRecovery,sizeof(FinalRecovery));
       DeadlineUs = NetCloneGetTimeUs() + NETCLONE_EOF_REPAIR_GRACE_US;
       HardDeadlineUs = NetCloneGetTimeUs() + NC_EOF_MAX_RECOVERY_US;
-      NextRepeatUs = NetCloneGetTimeUs() + 250000ull;
+      LastFeedbackAdvanceUs=NetCloneGetTimeUs();
+      NextRepeatUs = LastFeedbackAdvanceUs + NC_FINAL_QUIET_US;
       while (NetCloneGetTimeUs() < DeadlineUs && NetCloneGetTimeUs()<HardDeadlineUs)
       {
-        UINT64 NowUs = NetCloneGetTimeUs(),Oldest,Committed;
+        UINT64 NowUs,Oldest,Committed;
         UINT32 Key,Unfinished;
         BOOLEAN HasReport;
-        NcRecoveryOldest(Stats,Seq,TRUE,&Oldest,&Committed,&Key,&Unfinished,&HasReport);
-        if(Unfinished<LastUnfinished ||
-           NcRecoveryMeaningful(Oldest,LastFinalSeq,Committed,LastFinalBytes))
-        {
-          LastUnfinished=Unfinished;LastFinalSeq=Oldest;LastFinalBytes=Committed;
-          DeadlineUs=NowUs+NETCLONE_EOF_REPAIR_GRACE_US;
-        }
-        NcRecoveryDrive(&TxService,&FinalRecovery,Seq,Oldest,Key,HasReport);
+        /* First consume feedback and requested repairs. The old order
+         * seeded up to 256 redundant packets before reading final receipts. */
         NetCloneServerServeNacks(Udp4, CtrlSock, &Retx, Stats);
         (VOID) Udp4->Poll(Udp4);
+        EofStatus=NcRepairPipeReap();
+        if(EFI_ERROR(EofStatus)){Status=EofStatus;break;}
         if (NetCloneCohortFullyFlushed(Stats))
         {
           Print(L"COHORT_FLUSHED: all %u receivers committed and flushed\n",
                 Stats->AuthorizedCount);
           break;
         }
+        NowUs=NetCloneGetTimeUs();
+        NcRecoveryOldest(Stats,Seq,TRUE,&Oldest,&Committed,&Key,&Unfinished,&HasReport);
+        if(Oldest>ObservedSeq || Committed>ObservedBytes ||
+           Unfinished<ObservedUnfinished)
+        {
+          LastFeedbackAdvanceUs=NowUs;
+          ObservedSeq=Oldest;ObservedBytes=Committed;ObservedUnfinished=Unfinished;
+        }
+        if(Unfinished<LastUnfinished ||
+           NcRecoveryMeaningful(Oldest,LastFinalSeq,Committed,LastFinalBytes))
+        {
+          LastUnfinished=Unfinished;LastFinalSeq=Oldest;LastFinalBytes=Committed;
+          DeadlineUs=NowUs+NETCLONE_EOF_REPAIR_GRACE_US;
+        }
+        if(NcFinalRecoveryDue(NowUs,LastFeedbackAdvanceUs,Oldest,EofSeq))
+          NcRecoveryDrive(&TxService,&FinalRecovery,Seq,Oldest,Key,HasReport);
         if (NowUs >= NextRepeatUs)
         {
-          EofStatus = NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT,
-                                                   NetCloneStreamDestination(), (UINT16)NETCLONE_UDP_PORT,
-                                                   EofPacket, sizeof(EofPacket));
-          if (EFI_ERROR(EofStatus))
-            Print(L"EOF_REPEAT_RETRY status=%r\n",EofStatus);
+          /* EOF retry is the SAME cached sequence. Never allocate another
+           * forward sequence or block the NIC with speculative replay. */
+          if(TxPipe!=NULL && gNcBatchRepair!=NULL)
+            (VOID)NcBatchOffer(gNcBatchRepair,EofSeq,Key,(UINT32)(NowUs/1000ull));
+          else
+          {
+            EofStatus = NetCloneUdp4SendBlockingFrom(Udp4, (UINT16)NETCLONE_UDP_PORT,
+                                                     NetCloneStreamDestination(), (UINT16)NETCLONE_UDP_PORT,
+                                                     EofPacket, sizeof(EofPacket));
+            if (EFI_ERROR(EofStatus))
+              Print(L"EOF_REPEAT_RETRY status=%r\n",EofStatus);
+          }
           NextRepeatUs = NowUs + 250000ull;
         }
         gBS->Stall(1000);
@@ -5788,7 +5813,7 @@ EndStreamSend:
   {
     EFI_STATUS DrainStatus;
     gNcActiveTxPipe=NULL;
-    DrainStatus=NcTxPipeClose(&TxPipe,TRUE);
+    DrainStatus=NcTxPipeClose(&TxPipe,(BOOLEAN)EFI_ERROR(Status));
     if(EFI_ERROR(DrainStatus) && !EFI_ERROR(Status))Status=DrainStatus;
   }
   if (!EFI_ERROR(Status) && ((Stats == NULL) || Stats->Verbose))

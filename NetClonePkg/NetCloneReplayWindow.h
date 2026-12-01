@@ -18,7 +18,17 @@ typedef uint64_t UINT64;
 #define NC_RECOVERY_HEAD_INTERVAL_US 100000ull
 #define NC_RECOVERY_SEED_INTERVAL_US 50000ull
 #define NC_RECOVERY_SEED_MAX 256u
+#define NC_FINAL_QUIET_US 1000000ull
 #define NC_RECOVERY_MIN_ADVANCE 256ull
+/* Give the last write/feedback a bounded opportunity to arrive before
+ * speculative suffix repair. Explicit NACKs are still served immediately.
+ * An EOF-only gap uses the EOF repeat path, not a full recovery burst. */
+static inline int NcFinalRecoveryDue(UINT64 Now,UINT64 LastAdvance,
+                                    UINT64 Expected,UINT64 EofSeq)
+{
+  return Expected<EofSeq && Now>=LastAdvance &&
+         Now-LastAdvance>=NC_FINAL_QUIET_US;
+}
 #define NC_RECOVERY_MIN_BYTES (8ull*1024ull*1024ull)
 /* An exclusive head describes only sequences already issued.
  * Bound requests by actual receive credit and never fabricate a sequence. */
