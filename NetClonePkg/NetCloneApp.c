@@ -1117,6 +1117,7 @@ STATIC VOID NcUiToggleGraphics(VOID)
 
 // הצהרות על פונקציות (כדי שהמהדר יכיר אותן גם אם הן כתובות למטה)
 #include "NetCloneCaptureName.h"
+#include "NetCloneCapturePlan.h"
 #include "NetCloneRepairSchedule.h"
 #include "NetCloneReplayWindow.h"
 #include "NetCloneGroupRepair.h"
@@ -1248,10 +1249,14 @@ STATIC EFI_STATUS NetCloneMpWriterOpenPart(IN OUT NETCLONE_MP_WRITER *W)
 
   if (W->File != NULL)
   {
-    (VOID) W->File->Close(W->File);
-    W->File = NULL;
+    Status=W->File->Flush(W->File);
+    if(EFI_ERROR(Status))return Status;
+    Status=W->File->Close(W->File);
+    W->File=NULL;
+    if(EFI_ERROR(Status))return Status;
   }
 
+  if(W->PartIndex>=1000u)return EFI_VOLUME_FULL;
   Path = NULL;
   Status = NetCloneMpBuildPartPath(W->BasePath, W->PartIndex, &Path);
   if (EFI_ERROR(Status))
@@ -2292,10 +2297,57 @@ STATIC EFI_STATUS NetCloneMpReaderOpenPart(IN OUT NETCLONE_MP_READER *R)
   return EFI_SUCCESS;
 }
 
-STATIC EFI_STATUS NetCloneMpReaderInit(
+/* New captures are invisible to all normal readers until committed.
+ * Never overwrite an existing marker; interrupted jobs remain quarantined. */
+STATIC EFI_STATUS NcCaptureMarkerPath(CONST CHAR16 *Base,CHAR16 **Out)
+{
+  UINTN N=StrLen(Base)+sizeof(L".pending")/sizeof(CHAR16);
+  *Out=AllocateZeroPool(N*sizeof(CHAR16));
+  if(*Out==NULL)return EFI_OUT_OF_RESOURCES;
+  UnicodeSPrint(*Out,N*sizeof(CHAR16),L"%s.pending",Base);
+  return EFI_SUCCESS;
+}
+STATIC EFI_STATUS NcCapturePending(EFI_FILE_PROTOCOL *Root,CONST CHAR16 *Base)
+{
+  CHAR16 *Path=NULL;
+  EFI_FILE_PROTOCOL *F=NULL;
+  EFI_STATUS S=NcCaptureMarkerPath(Base,&Path);
+  if(EFI_ERROR(S))return S;
+  S=Root->Open(Root,&F,Path,EFI_FILE_MODE_READ,0);
+  FreePool(Path);
+  if(S==EFI_NOT_FOUND)return EFI_SUCCESS;
+  if(!EFI_ERROR(S)){
+    (VOID)F->Close(F);
+    Print(L"CAPTURE_PENDING: %s is incomplete or uncommitted\n",Base);
+    return EFI_NOT_READY;
+  }
+  return S;
+}
+STATIC EFI_STATUS NcCaptureBegin(EFI_FILE_PROTOCOL *Root,CONST CHAR16 *Base,
+                                EFI_FILE_PROTOCOL **Marker)
+{
+  CHAR16 *Path=NULL;
+  UINT8 Byte=1u;
+  UINTN N=1u;
+  EFI_STATUS S=NcCapturePending(Root,Base);
+  *Marker=NULL;
+  if(EFI_ERROR(S))return S;
+  S=NcCaptureMarkerPath(Base,&Path);
+  if(EFI_ERROR(S))return S;
+  S=Root->Open(Root,Marker,Path,EFI_FILE_MODE_READ|EFI_FILE_MODE_WRITE|EFI_FILE_MODE_CREATE,0);
+  FreePool(Path);
+  if(EFI_ERROR(S))return S;
+  S=(*Marker)->Write(*Marker,&N,&Byte);
+  if(!EFI_ERROR(S) && N!=1u)S=EFI_DEVICE_ERROR;
+  if(!EFI_ERROR(S))S=(*Marker)->Flush(*Marker);
+  if(EFI_ERROR(S)){(VOID)(*Marker)->Close(*Marker);*Marker=NULL;}
+  return S;
+}
+STATIC EFI_STATUS NetCloneMpReaderInitInternal(
     OUT NETCLONE_MP_READER *R,
     IN EFI_FILE_PROTOCOL *Root,
-    IN CONST CHAR16 *BasePath)
+    IN CONST CHAR16 *BasePath,
+    IN BOOLEAN CaptureVerification)
 {
   EFI_STATUS Status;
   UINTN BaseLen;
@@ -2305,6 +2357,11 @@ STATIC EFI_STATUS NetCloneMpReaderInit(
     return EFI_INVALID_PARAMETER;
   }
 
+  if(!CaptureVerification)
+  {
+    Status=NcCapturePending(Root,BasePath);
+    if(EFI_ERROR(Status))return Status;
+  }
   ZeroMem(R, sizeof(*R));
   R->Root = Root;
   R->PartIndex = 0;
@@ -2325,6 +2382,12 @@ STATIC EFI_STATUS NetCloneMpReaderInit(
     ZeroMem(R, sizeof(*R));
   }
   return Status;
+}
+
+STATIC EFI_STATUS NetCloneMpReaderInit(OUT NETCLONE_MP_READER *R,
+     IN EFI_FILE_PROTOCOL *Root,IN CONST CHAR16 *BasePath)
+{
+  return NetCloneMpReaderInitInternal(R,Root,BasePath,FALSE);
 }
 
 STATIC EFI_STATUS NetCloneMpReaderReset(IN OUT NETCLONE_MP_READER *R)
@@ -2904,7 +2967,7 @@ STATIC EFI_STATUS NetCloneNtfsReadMftRecord(
   return Status;
 }
 
-STATIC EFI_STATUS NetCloneNtfsLoadClusterBitmap(
+STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneNtfsLoadClusterBitmap(
     IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
     IN OUT NETCLONE_PARTITION *Part)
 {
@@ -3145,7 +3208,7 @@ Done:
   return Status;
 }
 
-STATIC EFI_STATUS NetCloneBuildPartitionMap(
+STATIC NC_MAYBE_UNUSED EFI_STATUS NetCloneBuildPartitionMap(
     IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
     OUT NETCLONE_PARTITION_MAP *OutMap)
 {
@@ -11038,6 +11101,188 @@ STATIC EFI_STATUS NetCloneChooseCapturePath(
   return EFI_SUCCESS;
 }
 
+/* Capture planning and emission use exactly the same extent walker.
+ * No filesystem free-space assumption is allowed in exact mode. */
+STATIC EFI_STATUS NcCaptureGptHeader(EFI_BLOCK_IO_PROTOCOL *D,NETCLONE_BUFFER *B,
+                                    UINT64 Lba,NETCLONE_GPT_HEADER *H)
+{
+  EFI_STATUS S;
+  UINT32 Crc,Stored;
+  UINT64 Last=D->Media->LastBlock,Bytes,Blocks;
+  UINTN Bs=D->Media->BlockSize;
+  S=D->ReadBlocks(D,D->Media->MediaId,Lba,Bs,B->Aligned);
+  if(EFI_ERROR(S))return S;
+  CopyMem(H,B->Aligned,sizeof(*H));
+  if(H->Signature!=SIGNATURE_64('E','F','I',' ','P','A','R','T') ||
+     H->HeaderSize<sizeof(*H) || H->HeaderSize>Bs || H->MyLba!=Lba ||
+     H->FirstUsableLba<2ull || H->FirstUsableLba>H->LastUsableLba ||
+     H->LastUsableLba>=Last || H->NumberOfPartitionEntries==0u ||
+     H->NumberOfPartitionEntries>4096u || H->SizeOfPartitionEntry<128u ||
+     H->SizeOfPartitionEntry>4096u || (H->SizeOfPartitionEntry%128u)!=0u)
+    return EFI_COMPROMISED_DATA;
+  Stored=H->HeaderCrc32;
+  ((NETCLONE_GPT_HEADER *)B->Aligned)->HeaderCrc32=0u;
+  S=gBS->CalculateCrc32(B->Aligned,H->HeaderSize,&Crc);
+  if(EFI_ERROR(S) || Crc!=Stored)return EFI_CRC_ERROR;
+  Bytes=(UINT64)H->NumberOfPartitionEntries*H->SizeOfPartitionEntry;
+  Blocks=(Bytes+Bs-1u)/Bs;
+  if(Blocks> B->Size/Bs || H->PartitionEntryLba<2ull ||
+     H->PartitionEntryLba>=Last || Blocks>Last-H->PartitionEntryLba)
+    return EFI_COMPROMISED_DATA;
+  if(Lba==1ull){
+    if(H->AlternateLba!=Last || H->PartitionEntryLba+Blocks>H->FirstUsableLba)
+      return EFI_COMPROMISED_DATA;
+  }else if(H->AlternateLba!=1ull || H->PartitionEntryLba<=H->LastUsableLba)
+    return EFI_COMPROMISED_DATA;
+  return EFI_SUCCESS;
+}
+STATIC EFI_STATUS NcCaptureValidatedGpt(EFI_BLOCK_IO_PROTOCOL *D,NETCLONE_BUFFER *B,
+                                        NC_CAPTURE_MAP *Map)
+{
+  NETCLONE_GPT_HEADER P,Q;
+  EFI_STATUS S;
+  UINTN Bs=D->Media->BlockSize,Bytes,Rounded,I;
+  UINT32 Crc;
+  UINT8 *Table=NULL,*Mbr;
+  UINT64 Last=D->Media->LastBlock;
+  ZeroMem(Map,sizeof(*Map));
+  if(Last<34ull)return EFI_UNSUPPORTED;
+  S=D->ReadBlocks(D,D->Media->MediaId,0ull,Bs,B->Aligned);
+  if(EFI_ERROR(S))return S;
+  Mbr=(UINT8 *)B->Aligned;
+  if(Mbr[510]!=0x55u || Mbr[511]!=0xaau ||
+     Mbr[450]!=0xeeu || Mbr[466]!=0u || Mbr[482]!=0u || Mbr[498]!=0u ||
+     NetCloneReadU32Le(Mbr+454)!=1u ||
+     NetCloneReadU32Le(Mbr+458)!=(Last>0xffffffffull?0xffffffffu:(UINT32)Last))
+    return EFI_UNSUPPORTED; /* hybrid or non-protective MBR: preserve everything */
+  S=NcCaptureGptHeader(D,B,1ull,&P);
+  if(EFI_ERROR(S))return S;
+  S=NcCaptureGptHeader(D,B,Last,&Q);
+  if(EFI_ERROR(S))return S;
+  if(P.FirstUsableLba!=Q.FirstUsableLba || P.LastUsableLba!=Q.LastUsableLba ||
+     P.NumberOfPartitionEntries!=Q.NumberOfPartitionEntries ||
+     P.SizeOfPartitionEntry!=Q.SizeOfPartitionEntry ||
+     P.PartitionEntryArrayCrc32!=Q.PartitionEntryArrayCrc32 ||
+     !CompareGuid(&P.DiskGuid,&Q.DiskGuid))return EFI_COMPROMISED_DATA;
+  Bytes=(UINTN)P.NumberOfPartitionEntries*P.SizeOfPartitionEntry;
+  Rounded=((Bytes+Bs-1u)/Bs)*Bs;
+  S=D->ReadBlocks(D,D->Media->MediaId,P.PartitionEntryLba,Rounded,B->Aligned);
+  if(EFI_ERROR(S))return S;
+  S=gBS->CalculateCrc32(B->Aligned,Bytes,&Crc);
+  if(EFI_ERROR(S) || Crc!=P.PartitionEntryArrayCrc32)return EFI_CRC_ERROR;
+  Table=AllocateCopyPool(Bytes,B->Aligned);
+  if(!Table)return EFI_OUT_OF_RESOURCES;
+  S=D->ReadBlocks(D,D->Media->MediaId,Q.PartitionEntryLba,Rounded,B->Aligned);
+  if(!EFI_ERROR(S))S=gBS->CalculateCrc32(B->Aligned,Bytes,&Crc);
+  if(!EFI_ERROR(S) && (Crc!=Q.PartitionEntryArrayCrc32 ||
+       CompareMem(Table,B->Aligned,Bytes)!=0))S=EFI_COMPROMISED_DATA;
+  if(EFI_ERROR(S))goto Done;
+  Map->FirstUsable=P.FirstUsableLba;Map->LastUsable=P.LastUsableLba;
+  for(I=0u;I<P.NumberOfPartitionEntries;I++){
+    NETCLONE_GPT_ENTRY E;
+    CopyMem(&E,Table+I*P.SizeOfPartitionEntry,sizeof(E));
+    if(CompareGuid(&E.PartitionTypeGuid,&gEfiPartTypeUnusedGuid))continue;
+    if(!NcCaptureAddRange(Map,E.StartingLba,E.EndingLba)){
+      S=EFI_COMPROMISED_DATA;goto Done;
+    }
+  }
+  /* Empty GPTs may be intentional, but do not silently discard them. */
+  if(Map->Count==0u)S=EFI_UNSUPPORTED;
+Done:
+  FreePool(Table);
+  return S;
+}
+STATIC EFI_STATUS NcCaptureFree(EFI_FILE_PROTOCOL *Root,UINT64 *Free,UINT64 *Cluster)
+{
+  EFI_STATUS S;
+  EFI_FILE_SYSTEM_INFO *Info;
+  UINTN N=0u;
+  S=Root->GetInfo(Root,&gEfiFileSystemInfoGuid,&N,NULL);
+  if(S!=EFI_BUFFER_TOO_SMALL || N<SIZE_OF_EFI_FILE_SYSTEM_INFO || N>65536u)
+    return EFI_UNSUPPORTED;
+  Info=AllocateZeroPool(N);
+  if(!Info)return EFI_OUT_OF_RESOURCES;
+  S=Root->GetInfo(Root,&gEfiFileSystemInfoGuid,&N,Info);
+  if(!EFI_ERROR(S)){
+    if(Info->ReadOnly || Info->FreeSpace>Info->VolumeSize || Info->BlockSize==0u)
+      S=EFI_VOLUME_CORRUPTED;
+    else {*Free=Info->FreeSpace;*Cluster=Info->BlockSize;}
+  }
+  FreePool(Info);return S;
+}
+STATIC EFI_STATUS NcCaptureRecord(NETCLONE_MP_WRITER *W,UINT64 *Stored,
+             CONST UINT8 *Data,UINTN Bytes,BOOLEAN Zero,UINT64 Budget,
+             UINT64 Cluster,NC_SHA256_CONTEXT *Hash)
+{
+  NETCLONE_SPARSE_REC Rec;
+  EFI_STATUS S;
+  if(!NcCaptureCount(Stored,Bytes,sizeof(Rec),Zero))return EFI_BAD_BUFFER_SIZE;
+  if(W==NULL)return EFI_SUCCESS;
+  if(!NcCaptureFits(*Stored,Budget,NETCLONE_MP_MAX_PART_BYTES,Cluster))
+    return EFI_VOLUME_FULL;
+  Rec.Kind=Zero?NETCLONE_REC_ZERO:NETCLONE_REC_DATA;
+  Rec.Length=(UINT32)Bytes;
+  S=NetCloneMpWriterWrite(W,&Rec,sizeof(Rec));
+  if(!EFI_ERROR(S) && !Zero)S=NetCloneMpWriterWrite(W,Data,Bytes);
+  if(!EFI_ERROR(S) && Hash!=NULL)NcSha256Update(Hash,Data,Bytes);
+  return S;
+}
+STATIC EFI_STATUS NcCapturePass(EFI_BLOCK_IO_PROTOCOL *D,NETCLONE_BUFFER *B,
+     CONST NC_CAPTURE_MAP *Map,NETCLONE_MP_WRITER *W,UINT64 Budget,UINT64 Cluster,
+     NC_SHA256_CONTEXT *Hash,UINT64 *Stored,UINT64 *Normalized)
+{
+  UINT64 Lba=0ull,Total=D->Media->LastBlock+1ull,NextReport=0ull;
+  UINTN Bs=D->Media->BlockSize,Unit=Bs>4096u?Bs:4096u;
+  EFI_STATUS S;
+  *Stored=sizeof(NETCLONE_SPARSE_HEADER)+sizeof(NETCLONE_SPARSE_REC);
+  *Normalized=0ull;
+  while(Lba<Total){
+    UINT64 Span=Total-Lba,Limit=B->Size/Bs;
+    UINTN Bytes,Off;
+    UINT8 *Data=(UINT8 *)B->Aligned;
+    int Normalize=0;
+    if(Span>Limit)Span=Limit;
+    Span=NcCaptureSpan(Map,Lba,Span,&Normalize);
+    if(Span==0ull)return EFI_COMPROMISED_DATA;
+    Bytes=(UINTN)Span*Bs;
+    if(Normalize){
+      if(Hash!=NULL)ZeroMem(Data,Bytes);
+      S=NcCaptureRecord(W,Stored,Data,Bytes,TRUE,Budget,Cluster,Hash);
+      if(EFI_ERROR(S))goto Failed;
+      *Normalized+=Bytes;
+    }else{
+      S=D->ReadBlocks(D,D->Media->MediaId,Lba,Bytes,Data);
+      if(EFI_ERROR(S))goto Failed;
+      for(Off=0u;Off<Bytes;){
+        UINTN Start=Off,Take=Bytes-Off<Unit?Bytes-Off:Unit;
+        BOOLEAN Zero=NetCloneIsAllZero(Data+Off,Take);
+        Off+=Take;
+        while(Off<Bytes){
+          Take=Bytes-Off<Unit?Bytes-Off:Unit;
+          if(NetCloneIsAllZero(Data+Off,Take)!=Zero)break;
+          Off+=Take;
+        }
+        S=NcCaptureRecord(W,Stored,Data+Start,Off-Start,Zero,Budget,Cluster,Hash);
+        if(EFI_ERROR(S))goto Failed;
+      }
+    }
+    Lba+=Span;
+    if(W!=NULL)NcGuiClientProgress("CAPTURE DISK IMAGE",Lba*Bs,Total*Bs,FALSE,FALSE);
+    if(Lba*Bs>=NextReport || Lba==Total){
+      Print(L"CAPTURE_%s logical=%lu/%lu MiB stored=%lu MiB normalized=%lu MiB\n",
+            W==NULL?L"PLAN":L"WRITE",(Lba*Bs)>>20,(Total*Bs)>>20,
+            *Stored>>20,*Normalized>>20);
+      NextReport=Lba*Bs+1024ull*1024ull*1024ull;
+    }
+  }
+  return EFI_SUCCESS;
+Failed:
+  Print(L"CAPTURE_IO_FAILED lba=%lu stored=%lu status=%r\n",Lba,*Stored,S);
+  return S;
+}
+STATIC EFI_STATUS NetCloneVerifyDiskReadback(EFI_BLOCK_IO_PROTOCOL *BlockIo,
+    UINT64 ExpandedBytes,CONST UINT8 Expected[NC_SHA256_BYTES]);
+
 STATIC EFI_STATUS NetCloneCreateImageToFile(
     IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
     IN EFI_FILE_PROTOCOL *Root,
@@ -11046,452 +11291,122 @@ STATIC EFI_STATUS NetCloneCreateImageToFile(
   EFI_STATUS Status;
   NETCLONE_MP_WRITER Mp;
   NETCLONE_BUFFER Buf;
-  UINT64 TotalBytes;
-  UINT64 DoneBytes;
-  UINT64 Lba;
-  UINTN BlockSize;
-  UINT64 TotalBlocks;
-  UINT64 ReportAt;
   NETCLONE_SPARSE_HEADER Hdr;
-  NETCLONE_PARTITION_MAP PartMap;
-  BOOLEAN HaveNtfsMap;
-  UINTN PartIndex;
-  UINT64 EstImageBytes;
-  BOOLEAN UseNtfsShrink;
-
-  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || (Root == NULL) || (Path == NULL))
-  {
-    return EFI_INVALID_PARAMETER;
-  }
-
-  BlockSize = BlockIo->Media->BlockSize;
-  TotalBlocks = BlockIo->Media->LastBlock + 1;
-  TotalBytes = TotalBlocks * (UINT64)BlockSize;
-  DoneBytes = 0;
-  Lba = 0;
-  ReportAt = 256ull * 1024ull * 1024ull;
-
-  ZeroMem(&PartMap, sizeof(PartMap));
-  HaveNtfsMap = FALSE;
-  PartIndex = 0;
-  UseNtfsShrink = FALSE;
-
-  Print(L"\nCreating disk image: %s\n", Path);
-  Print(L"Disk size: %lu MiB\n", TotalBytes / (1024ull * 1024ull));
-  Print(L"BACKUP_LOGICAL_SOURCE_BYTES=%lu\n", TotalBytes);
-  Print(L"Format: sparse (file size may be much smaller than source disk)\n");
-
-  Print(L"\nCreate options:\n");
-  Print(L"  [1] Exact sector-by-sector (do NOT interpret filesystem)\n");
-  Print(L"  [2] Shrink using NTFS $Bitmap (treat free clusters as zero)\n");
-  Print(L"Choice (1-2, default 1): ");
-  {
-    EFI_INPUT_KEY K = NetCloneReadKey();
-    if (K.UnicodeChar == L'2')
-    {
-      UseNtfsShrink = TRUE;
+  NETCLONE_SPARSE_REC Eof;
+  NC_CAPTURE_MAP Map,*ActiveMap=NULL;
+  EFI_FILE_PROTOCOL *Marker=NULL;
+  UINT64 Total,Free,Cluster,Stored,Normalized,Worst,Units,Plan=0ull;
+  UINTN Bs,Unit;
+  BOOLEAN Compact=FALSE,Verify=NcVerifyEnabled(gNcVerification);
+  NC_SHA256_CONTEXT Hash;
+  UINT8 Digest[NC_SHA256_BYTES],Expected[NC_SHA256_BYTES];
+  EFI_INPUT_KEY K;
+  if(!BlockIo || !BlockIo->Media || !Root || !Path)return EFI_INVALID_PARAMETER;
+  Bs=BlockIo->Media->BlockSize;
+  if(Bs<512u || Bs>65536u || (Bs&(Bs-1u))!=0u ||
+     BlockIo->Media->LastBlock>=~0ull/Bs)return EFI_UNSUPPORTED;
+  Total=(BlockIo->Media->LastBlock+1ull)*Bs;
+  Unit=Bs>4096u?Bs:4096u;
+  ZeroMem(&Mp,sizeof(Mp));ZeroMem(&Buf,sizeof(Buf));
+  Print(L"BACKUP_LOGICAL_SOURCE_BYTES=%lu\n",Total);
+  Print(L"[1] Exact sector-by-sector (lossless; actual zeros only)\n");
+  Print(L"[2] Compact GPT (zero unallocated GPT gaps; all partition bytes preserved)\n");
+  Print(L"NTFS $Bitmap normalization disabled pending parser qualification.\n");
+  Print(L"Choice 1 or 2 (no Enter): ");
+  K=NetCloneReadKey();
+  if(K.UnicodeChar!=L'1' && K.UnicodeChar!=L'2')return EFI_ABORTED;
+  Compact=(BOOLEAN)(K.UnicodeChar==L'2');
+  Status=NetCloneAllocAlignedPages(4u*1024u*1024u,BlockIo->Media->IoAlign,&Buf);
+  if(EFI_ERROR(Status))return Status;
+  if(Compact){
+    Status=NcCaptureValidatedGpt(BlockIo,&Buf,&Map);
+    if(EFI_ERROR(Status)){
+      Print(L"CAPTURE_GPT_UNTRUSTED=%r; refusing normalization, choose exact\n",Status);
+      goto Done;
     }
-    Print(L"%c\n", (K.UnicodeChar == 0) ? L'\n' : K.UnicodeChar);
+    Print(L"CAPTURE_GPT_VALIDATED partitions=%u; partition data and GPT metadata retained\n",Map.Count);
+    Print(L"Unallocated GPT contents will be replaced by zeros; source disk unchanged.\n");
+    Print(L"Press Z to authorize normalization; any other key cancels: ");
+    K=NetCloneReadKey();
+    if(K.UnicodeChar!=L'Z' && K.UnicodeChar!=L'z'){Status=EFI_ABORTED;goto Done;}
+    ActiveMap=&Map;
   }
-
-  if (UseNtfsShrink)
-  {
-    Status = NetCloneBuildPartitionMap(BlockIo, &PartMap);
-    if (!EFI_ERROR(Status))
-    {
-      // Best-effort: load NTFS bitmap for each NTFS partition.
-      for (PartIndex = 0; PartIndex < PartMap.PartCount; PartIndex++)
-      {
-        if (PartMap.Parts[PartIndex].Fs == NetCloneFsNtfs)
-        {
-          EFI_STATUS S2 = NetCloneNtfsLoadClusterBitmap(BlockIo, &PartMap.Parts[PartIndex]);
-          if (!EFI_ERROR(S2) && PartMap.Parts[PartIndex].ClusterBitmap != NULL)
-          {
-            HaveNtfsMap = TRUE;
-          }
-        }
-      }
-    }
-  }
-
-  if (UseNtfsShrink && HaveNtfsMap)
-  {
-    Print(L"Shrink mode: NTFS $Bitmap (skip free clusters)\n");
-  }
-  else
-  {
-    Print(L"Shrink mode: zero-scan (skip all-zero ranges)\n");
-  }
-
-  // Best-effort estimate of resulting image size when NTFS maps are available.
-  // This helps users pick a destination volume with sufficient free space.
-  EstImageBytes = sizeof(Hdr) + sizeof(NETCLONE_SPARSE_REC); // header + EOF
-  if (HaveNtfsMap)
-  {
-    for (PartIndex = 0; PartIndex < PartMap.PartCount; PartIndex++)
-    {
-      NETCLONE_PARTITION *P = &PartMap.Parts[PartIndex];
-      if ((P->Fs != NetCloneFsNtfs) || (P->ClusterBitmap == NULL) || (P->ClusterBytes == 0) || (P->TotalClusters == 0))
-      {
-        continue;
-      }
-
-      // Scan bitmap to count used clusters and estimate run headers.
-      {
-        UINT64 Clusters = P->TotalClusters;
-        UINT64 UsedClusters = 0;
-        UINT64 Runs = 0;
-        UINT64 c;
-        INTN Prev = -1;
-
-        for (c = 0; c < Clusters; c++)
-        {
-          UINT64 ByteIndex = c / 8;
-          UINT8 BitMask = (UINT8)(((UINTN)1) << (UINTN)(c % 8));
-          INTN Used;
-
-          if (ByteIndex >= P->ClusterBitmapBytes)
-          {
-            // Unknown => treat as used.
-            Used = 1;
-          }
-          else
-          {
-            Used = ((P->ClusterBitmap[(UINTN)ByteIndex] & BitMask) != 0) ? 1 : 0;
-          }
-
-          if (Used)
-          {
-            UsedClusters++;
-          }
-          if (Prev != Used)
-          {
-            Runs++;
-            Prev = Used;
-          }
-        }
-
-        EstImageBytes += UsedClusters * (UINT64)P->ClusterBytes;
-        EstImageBytes += Runs * sizeof(NETCLONE_SPARSE_REC);
-      }
-    }
-
-    Print(L"Estimated image size (NTFS-only estimate): %lu MiB\n", EstImageBytes / (1024ull * 1024ull));
-    Print(L"(Non-NTFS / unallocated areas may add a bit more.)\n");
-  }
-
-  ZeroMem(&Mp, sizeof(Mp));
-  Status = NetCloneMpWriterInit(&Mp, Root, Path);
-  if (EFI_ERROR(Status))
-  {
-    Print(L"Open image (multipart) failed: %r\n", Status);
-    return Status;
-  }
-
-  // Write sparse header.
-  ZeroMem(&Hdr, sizeof(Hdr));
-  NetCloneInitSparseMagic(Hdr.Magic);
-  Hdr.Version = NETCLONE_SPARSE_VERSION;
-  Hdr.BlockSize = (UINT32)BlockSize;
-  Hdr.DiskBytes = TotalBytes;
-  {
-    Status = NetCloneMpWriterWrite(&Mp, &Hdr, sizeof(Hdr));
-    if (EFI_ERROR(Status))
-    {
-      Print(L"Write header failed: %r\n", Status);
-      NetCloneMpWriterClose(&Mp);
-      return Status;
+  Status=NcCaptureFree(Root,&Free,&Cluster);
+  if(EFI_ERROR(Status))goto Done;
+  Print(L"CAPTURE_DEST_FREE=%lu MiB cluster=%lu bytes\n",Free>>20,Cluster);
+  Units=Total/Unit+(Total%Unit!=0ull);
+  Worst=Total;
+  if(!NcCaptureCount(&Worst,0ull,sizeof(Hdr)+sizeof(Eof),TRUE) ||
+     Units>(~0ull-Worst)/sizeof(Eof)){Status=EFI_BAD_BUFFER_SIZE;goto Done;}
+  Worst+=Units*sizeof(Eof);
+  /* When destination cannot hold the worst case, count exact encoded
+   * bytes before creating any image or pending marker. */
+  if(Compact || !NcCaptureFits(Worst,Free,NETCLONE_MP_MAX_PART_BYTES,Cluster)){
+    Print(L"CAPTURE_PREFLIGHT: read-only exact encoded size scan\n");
+    Status=NcCapturePass(BlockIo,&Buf,ActiveMap,NULL,0ull,0ull,NULL,&Plan,&Normalized);
+    if(EFI_ERROR(Status))goto Done;
+    Status=NcCaptureFree(Root,&Free,&Cluster);
+    if(EFI_ERROR(Status))goto Done;
+    Print(L"CAPTURE_PLAN stored=%lu MiB free=%lu MiB normalized=%lu MiB\n",
+          Plan>>20,Free>>20,Normalized>>20);
+    if(!NcCaptureFits(Plan,Free,NETCLONE_MP_MAX_PART_BYTES,Cluster)){
+      Print(L"CAPTURE_CAPACITY_REFUSED: need=%lu bytes free=%lu bytes (plus reserve); no image written\n",Plan,Free);
+      Status=EFI_VOLUME_FULL;goto Done;
     }
   }
-
-  Status = NetCloneAllocAlignedPages(4u * 1024u * 1024u, BlockIo->Media->IoAlign, &Buf);
-  if (EFI_ERROR(Status))
-  {
-    NetCloneMpWriterClose(&Mp);
-    return Status;
+  Status=NcCaptureBegin(Root,Path,&Marker);
+  if(EFI_ERROR(Status))goto Done;
+  Status=NetCloneMpWriterInit(&Mp,Root,Path);
+  if(EFI_ERROR(Status))goto Done;
+  ZeroMem(&Hdr,sizeof(Hdr));NetCloneInitSparseMagic(Hdr.Magic);
+  Hdr.Version=NETCLONE_SPARSE_VERSION;Hdr.BlockSize=(UINT32)Bs;Hdr.DiskBytes=Total;
+  Status=NetCloneMpWriterWrite(&Mp,&Hdr,sizeof(Hdr));
+  if(EFI_ERROR(Status))goto Done;
+  if(Verify && Compact)NcSha256Init(&Hash);
+  Status=NcCapturePass(BlockIo,&Buf,ActiveMap,&Mp,Free,Cluster,
+                  Verify&&Compact?&Hash:NULL,&Stored,&Normalized);
+  if(EFI_ERROR(Status))goto Done;
+  if(Plan!=0ull && Plan!=Stored){
+    Print(L"CAPTURE_PLAN_CHANGED expected=%lu actual=%lu; source changed or scan differed\n",Plan,Stored);
+    Status=EFI_COMPROMISED_DATA;goto Done;
   }
-
-  while (Lba <= BlockIo->Media->LastBlock)
-  {
-    UINT64 RemainingBlocks = (BlockIo->Media->LastBlock + 1) - Lba;
-    UINTN MaxBlocksInBuf = (UINTN)(Buf.Size / BlockSize);
-    UINTN BlocksThis = (RemainingBlocks > MaxBlocksInBuf) ? MaxBlocksInBuf : (UINTN)RemainingBlocks;
-    UINTN BytesThis = BlocksThis * BlockSize;
-
-    // If we have an NTFS map, avoid spanning partition boundaries and prefer cluster-aligned chunks.
-    if (HaveNtfsMap)
-    {
-      UINTN p;
-      NETCLONE_PARTITION *CurPart = NULL;
-      for (p = 0; p < PartMap.PartCount; p++)
-      {
-        if ((Lba >= PartMap.Parts[p].StartLba) && (Lba <= PartMap.Parts[p].EndLba))
-        {
-          CurPart = &PartMap.Parts[p];
-          break;
-        }
-      }
-
-      if (CurPart != NULL)
-      {
-        UINT64 PartRemainBlocks = (CurPart->EndLba + 1) - Lba;
-        if (PartRemainBlocks < BlocksThis)
-        {
-          BlocksThis = (UINTN)PartRemainBlocks;
-          BytesThis = BlocksThis * BlockSize;
-        }
-
-        if ((CurPart->Fs == NetCloneFsNtfs) && (CurPart->ClusterBytes != 0) && (BytesThis > CurPart->ClusterBytes))
-        {
-          UINTN MaxClustersInBuf = (UINTN)(Buf.Size / CurPart->ClusterBytes);
-          UINTN ClustersThis;
-          UINTN NewBytes;
-
-          if (MaxClustersInBuf == 0)
-          {
-            MaxClustersInBuf = 1;
-          }
-          ClustersThis = (UINTN)(BytesThis / CurPart->ClusterBytes);
-          if (ClustersThis > MaxClustersInBuf)
-          {
-            ClustersThis = MaxClustersInBuf;
-          }
-          if (ClustersThis == 0)
-          {
-            ClustersThis = 1;
-          }
-          NewBytes = ClustersThis * CurPart->ClusterBytes;
-          NewBytes = (NewBytes / BlockSize) * BlockSize;
-          if (NewBytes != 0 && NewBytes <= BytesThis)
-          {
-            BytesThis = NewBytes;
-            BlocksThis = BytesThis / BlockSize;
-          }
-        }
-      }
+  Eof.Kind=NETCLONE_REC_EOF;Eof.Length=0u;
+  Status=NetCloneMpWriterWrite(&Mp,&Eof,sizeof(Eof));
+  if(!EFI_ERROR(Status))Status=Mp.File->Flush(Mp.File);
+  if(EFI_ERROR(Status))goto Done;
+  Status=Mp.File->Close(Mp.File);Mp.File=NULL;
+  if(EFI_ERROR(Status))goto Done;
+  if(Verify){
+    NETCLONE_MP_READER Reader;
+    if(Compact)NcSha256Final(&Hash,Expected);
+    Status=NetCloneMpReaderInitInternal(&Reader,Root,Path,TRUE);
+    if(!EFI_ERROR(Status)){
+      Status=NetCloneHashExpandedImage(&Reader,TRUE,Total,(UINT32)Bs,Digest,NULL);
+      NetCloneMpReaderClose(&Reader);
     }
-
-    {
-      NETCLONE_PARTITION *CurPart = NULL;
-      UINTN p;
-      BOOLEAN DidNtfsOptimized = FALSE;
-
-      if (HaveNtfsMap)
-      {
-        for (p = 0; p < PartMap.PartCount; p++)
-        {
-          if ((Lba >= PartMap.Parts[p].StartLba) && (Lba <= PartMap.Parts[p].EndLba))
-          {
-            CurPart = &PartMap.Parts[p];
-            break;
-          }
-        }
-      }
-
-      if ((CurPart != NULL) && (CurPart->Fs == NetCloneFsNtfs) && (CurPart->ClusterBitmap != NULL) && (CurPart->ClusterBytes != 0))
-      {
-        UINT64 PartOffsetBytes = (Lba - CurPart->StartLba) * (UINT64)BlockSize;
-        if ((PartOffsetBytes % CurPart->ClusterBytes) == 0 && ((UINT64)BytesThis % CurPart->ClusterBytes) == 0)
-        {
-          UINT64 ClusterStart = PartOffsetBytes / CurPart->ClusterBytes;
-          UINT64 ClusterCount = (UINT64)BytesThis / CurPart->ClusterBytes;
-          UINT64 ci = 0;
-
-          while (ci < ClusterCount)
-          {
-            UINT64 GlobalCluster = ClusterStart + ci;
-            UINT64 ByteIndex = GlobalCluster / 8;
-            UINT8 BitMask = (UINT8)(((UINTN)1) << (UINTN)(GlobalCluster % 8));
-            BOOLEAN Used;
-            UINT64 RunStart = ci;
-            UINT64 RunClusters;
-            UINT64 RunBytes;
-            NETCLONE_SPARSE_REC Rec;
-            UINTN RecWriteSize;
-
-            if (ByteIndex >= CurPart->ClusterBitmapBytes)
-            {
-              Used = TRUE;
-            }
-            else
-            {
-              Used = (BOOLEAN)((CurPart->ClusterBitmap[(UINTN)ByteIndex] & BitMask) != 0);
-            }
-
-            // Extend run.
-            while (ci < ClusterCount)
-            {
-              UINT64 C2 = ClusterStart + ci;
-              UINT64 B2 = C2 / 8;
-              UINT8 M2 = (UINT8)(((UINTN)1) << (UINTN)(C2 % 8));
-              BOOLEAN U2;
-              if (B2 >= CurPart->ClusterBitmapBytes)
-              {
-                U2 = TRUE;
-              }
-              else
-              {
-                U2 = (BOOLEAN)((CurPart->ClusterBitmap[(UINTN)B2] & M2) != 0);
-              }
-              if (U2 != Used)
-              {
-                break;
-              }
-              ci++;
-            }
-
-            RunClusters = ci - RunStart;
-            RunBytes = RunClusters * (UINT64)CurPart->ClusterBytes;
-            if (RunBytes == 0 || RunBytes > 0xFFFFFFFFull)
-            {
-              Status = EFI_BAD_BUFFER_SIZE;
-              break;
-            }
-
-            Rec.Kind = Used ? NETCLONE_REC_DATA : NETCLONE_REC_ZERO;
-            Rec.Length = (UINT32)RunBytes;
-            RecWriteSize = sizeof(Rec);
-            Status = NetCloneMpWriterWrite(&Mp, &Rec, sizeof(Rec));
-            if (EFI_ERROR(Status))
-            {
-              Print(L"File write failed (rec hdr) at disk offset %lu: %r\n", DoneBytes, Status);
-              break;
-            }
-
-            if (Used)
-            {
-              UINT64 RunDiskOffsetBytes = (RunStart * (UINT64)CurPart->ClusterBytes);
-              UINT64 RunLba = Lba + (RunDiskOffsetBytes / BlockSize);
-              UINT64 RemainingBytes = RunBytes;
-
-              while (RemainingBytes != 0)
-              {
-                UINTN ThisBytes = (RemainingBytes > (UINT64)Buf.Size) ? Buf.Size : (UINTN)RemainingBytes;
-                Status = BlockIo->ReadBlocks(BlockIo, BlockIo->Media->MediaId, RunLba, ThisBytes, Buf.Aligned);
-                if (EFI_ERROR(Status))
-                {
-                  Print(L"Disk read failed at LBA %lu: %r\n", RunLba, Status);
-                  break;
-                }
-
-                Status = NetCloneMpWriterWrite(&Mp, Buf.Aligned, ThisBytes);
-                if (EFI_ERROR(Status))
-                {
-                  Print(L"File write failed (data) at disk offset %lu: %r\n", DoneBytes, Status);
-                  break;
-                }
-
-                RunLba += (ThisBytes / BlockSize);
-                RemainingBytes -= ThisBytes;
-              }
-
-              if (EFI_ERROR(Status))
-              {
-                break;
-              }
-            }
-
-            // Advance disk offset tracking (outer loop uses DoneBytes/Lba).
-            // (DoneBytes is updated outside this block.)
-          }
-
-          if (EFI_ERROR(Status))
-          {
-            break;
-          }
-
-          DidNtfsOptimized = TRUE;
-        }
-      }
-
-      if (!DidNtfsOptimized)
-      {
-        // Fallback: zero-scan (or non-NTFS areas).
-        BOOLEAN TreatAsZero;
-        NETCLONE_SPARSE_REC Rec;
-        UINTN RecWriteSize;
-
-        Status = BlockIo->ReadBlocks(BlockIo, BlockIo->Media->MediaId, Lba, BytesThis, Buf.Aligned);
-        if (EFI_ERROR(Status))
-        {
-          Print(L"Disk read failed at LBA %lu: %r\n", Lba, Status);
-          break;
-        }
-        TreatAsZero = NetCloneIsAllZero(Buf.Aligned, BytesThis);
-
-        Rec.Kind = TreatAsZero ? NETCLONE_REC_ZERO : NETCLONE_REC_DATA;
-        Rec.Length = (UINT32)BytesThis;
-        RecWriteSize = sizeof(Rec);
-        Status = NetCloneMpWriterWrite(&Mp, &Rec, sizeof(Rec));
-        if (EFI_ERROR(Status))
-        {
-          Print(L"File write failed (rec hdr) at disk offset %lu: %r\n", DoneBytes, Status);
-          break;
-        }
-
-        if (!TreatAsZero)
-        {
-          Status = NetCloneMpWriterWrite(&Mp, Buf.Aligned, BytesThis);
-          if (EFI_ERROR(Status))
-          {
-            Print(L"File write failed (data) at disk offset %lu: %r\n", DoneBytes, Status);
-            break;
-          }
-        }
-      }
+    if(!EFI_ERROR(Status)){
+      if(Compact){
+        if(CompareMem(Digest,Expected,NC_SHA256_BYTES)!=0)Status=EFI_CRC_ERROR;
+      }else Status=NetCloneVerifyDiskReadback(BlockIo,Total,Digest);
     }
-
-    DoneBytes += BytesThis;
-    Lba += BlocksThis;
-    NcGuiClientProgress("CAPTURE DISK IMAGE",DoneBytes,TotalBytes,FALSE,FALSE);
-
-    if (DoneBytes >= ReportAt)
-    {
-      Print(L"Progress: %lu MiB / %lu MiB\n", DoneBytes / (1024ull * 1024ull), TotalBytes / (1024ull * 1024ull));
-      ReportAt += 256ull * 1024ull * 1024ull;
-    }
+    if(EFI_ERROR(Status)){Print(L"BACKUP_VERIFICATION_FAILED=%r\n",Status);goto Done;}
   }
-
-  if (!EFI_ERROR(Status))
-  {
-    // EOF record.
-    NETCLONE_SPARSE_REC Eof;
-    Eof.Kind = NETCLONE_REC_EOF;
-    Eof.Length = 0;
-    Status = NetCloneMpWriterWrite(&Mp, &Eof, sizeof(Eof));
-    if (EFI_ERROR(Status))
-    {
-      Print(L"Write EOF record failed: %r\n", Status);
-    }
-  }
-
-  if (!EFI_ERROR(Status) && DoneBytes != TotalBytes)
-  {
-    Status = EFI_COMPROMISED_DATA;
-    Print(L"BACKUP_INCOMPLETE: copied=%lu expected=%lu\n", DoneBytes, TotalBytes);
-  }
-  if (!EFI_ERROR(Status))
-  {
-    Status = Mp.File->Flush(Mp.File);
-    if (EFI_ERROR(Status))
-      Print(L"BACKUP_FILE_FLUSH_FAILED=%r\n", Status);
-    else
-      Print(L"Image creation complete: %lu MiB (file flushed)\n", DoneBytes / (1024ull * 1024ull));
-  }
-
-  NetCloneFreeBuffer(&Buf);
+  /* Delete closes the marker. A warning is NOT a committed capture. */
+  Status=Marker->Delete(Marker);Marker=NULL;
+  if(Status!=EFI_SUCCESS){Status=EFI_DEVICE_ERROR;goto Done;}
+  Print(L"CAPTURE_COMMITTED stored=%lu MiB logical=%lu MiB normalized=%lu MiB\n",
+        Stored>>20,Total>>20,Normalized>>20);
+  if(Verify){
+    if(Compact)Print(L"BACKUP VERIFIED: captured image == normalized source stream SHA256 (not raw disk)\n");
+    else Print(L"BACKUP VERIFIED: captured image == source disk SHA256\n");
+  }else Print(L"BACKUP FAST COMPLETE: image flushed, no SHA256 validation\n");
+Done:
   NetCloneMpWriterClose(&Mp);
-
-  // Free partition bitmaps.
-  for (PartIndex = 0; PartIndex < PartMap.PartCount; PartIndex++)
-  {
-    if (PartMap.Parts[PartIndex].ClusterBitmap != NULL)
-    {
-      FreePool(PartMap.Parts[PartIndex].ClusterBitmap);
-      PartMap.Parts[PartIndex].ClusterBitmap = NULL;
-      PartMap.Parts[PartIndex].ClusterBitmapBytes = 0;
-    }
+  if(Marker!=NULL){
+    (VOID)Marker->Close(Marker);
+    Print(L"CAPTURE_INCOMPLETE: pending marker retained; restore refused\n");
   }
+  NetCloneFreeBuffer(&Buf);
   return Status;
 }
 
@@ -16188,32 +16103,6 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       return Status;
     }
     Status=NetCloneCreateImageToFile(BlockIo,Root,CapturePath);
-    if (!EFI_ERROR(Status) && NcVerifyEnabled(gNcVerification))
-    {
-      NETCLONE_MP_READER Reader;
-      UINT8 ExpectedDigest[NC_SHA256_BYTES];
-      UINT64 Expanded = (BlockIo->Media->LastBlock + 1ull) *
-                         (UINT64)BlockIo->Media->BlockSize;
-      ZeroMem(&Reader, sizeof(Reader));
-      Status = NetCloneMpReaderInit(&Reader, Root, CapturePath);
-      if (!EFI_ERROR(Status))
-      {
-        Print(L"BACKUP_VERIFY_SOURCE_IMAGE: hashing expanded image and reading back source disk\n");
-        Status = NetCloneHashExpandedImage(&Reader, TRUE, Expanded,
-                    BlockIo->Media->BlockSize, ExpectedDigest, NULL);
-        NetCloneMpReaderClose(&Reader);
-      }
-      if (!EFI_ERROR(Status))
-      {
-        Status = NetCloneVerifyDiskReadback(BlockIo, Expanded, ExpectedDigest);
-        if (!EFI_ERROR(Status))
-          Print(L"BACKUP VERIFIED: captured image == source disk SHA256\n");
-      }
-      if (EFI_ERROR(Status))
-        Print(L"BACKUP_VERIFICATION_FAILED=%r, image must not be trusted\n", Status);
-    }
-    else if (!EFI_ERROR(Status))
-      Print(L"BACKUP FAST COMPLETE: image flushed, no SHA256 validation\n");
     if(CapturePath!=NULL)FreePool(CapturePath);
     (VOID) Root->Close(Root);
   }

@@ -59,6 +59,8 @@ jobs:
           /tmp/netclone-pacer-budget
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/capture_name_native.c -o /tmp/netclone-capture-name
           /tmp/netclone-capture-name
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/capture_plan_native.c -o /tmp/netclone-capture-plan
+          /tmp/netclone-capture-plan
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/repair_schedule_native.c -o /tmp/netclone-repair-schedule
           /tmp/netclone-repair-schedule
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/replay_window_native.c -o /tmp/netclone-replay-window
