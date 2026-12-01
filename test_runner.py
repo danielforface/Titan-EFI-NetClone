@@ -626,6 +626,20 @@ def _scan_patterns(path: Path) -> dict:
 
     txt = path.read_text("utf-8", errors="ignore")
 
+    # A retry is not a terminal failure, but only a proven successful
+    # forward ledger can authorize ignoring its *exact* diagnostic line.
+    # Never suppress other errors, failed recovery, or missing ledger.
+    retry = re.findall(
+        r"(?m)^TX_RETRY_RESULT accepted=(\d+) recovered=(\d+) exhausted=(\d+) pollFaults=(\d+)\s*$", txt)
+    ledger = re.findall(
+        r"(?m)^TX_PIPE_RESULT submitted=(\d+) completed=(\d+) [^\r\n]* status=Success\s*$", txt)
+    if len(retry) == 1 and len(ledger) == 1:
+        accepted, recovered, exhausted, _ = map(int, retry[0])
+        submitted, completed = map(int, ledger[0])
+        if submitted > 0 and submitted == completed and exhausted == 0 and accepted >= recovered:
+            txt = re.sub(
+                r"(?m)^TX_(?:FORWARD|SUBMIT)_RETRY seq=\d+ attempt=\d+ status=(?:Device Error|Timeout|Out of Resources|Not Ready)[ \t]*\r?$",
+                "", txt)
     for pat in ERROR_PATTERNS:
         if pat.search(txt):
             res["errors"].append(pat.pattern)
@@ -1528,6 +1542,23 @@ def main() -> int:
     if args.clients == 2:
         print(f"Client2 log: {client2_log}")
     print(f"Integrity match all: {integrity_ok}")
+    print("QEMU_GATE_EVIDENCE", json.dumps({
+        "logs_ok": logs_ok, "server_patterns": server_scan,
+        "client1_patterns": client1_scan, "client2_patterns": client2_scan,
+        "firmware_source_digest_ok": firmware_source_digest_ok,
+        "forensic_full_ok": forensic_full_ok, "rx_teardown_ok": rx_teardown_ok,
+        "stream_length_announced": stream_length_announced,
+        "zero_marker_ok": zero_marker_ok, "midstream_disk_writes_ok": midstream_disk_writes_ok,
+        "async_ok": async_ok, "fault_ok": fault_ok, "run_error": run_error,
+    }), flush=True)
+    if not success:
+        for path in [server_log] + contract_clients:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            diagnostic = [line for line in lines if re.search(
+                r"REPLAY_|TX_(?:PIPE|RETRY|FORWARD|SUBMIT)|NET_REPAIR_5S|BATCH_REPAIR_5S|NET_PERF_5S|CLIENT_PRESSURE_5S|CLIENT_REPAIR_TIMING_5S|STREAM_RECOVERY|STREAM_ABORT|DISK_FLUSHED|CLONING COMPLETE|\bERROR\b|\bFAIL\b", line, re.I)]
+            print("QEMU_FAILURE_TAIL", path, flush=True)
+            for line in diagnostic[-35:]:
+                print(line, flush=True)
     print(f"UEFI per-client fleet progress: {fleet_ui}")
 
     return 0 if success else 1

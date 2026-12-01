@@ -278,6 +278,12 @@ jobs:
           path: |
             virtual_lab/report.json
             virtual_lab/logs/*.txt
-            virtual_lab/logs/*.pcap
           if-no-files-found: ignore
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: NetClone-QEMU-Silent-Suffix-PCAP
+          path: virtual_lab/logs/*.pcap
+          if-no-files-found: ignore
+          retention-days: 7
