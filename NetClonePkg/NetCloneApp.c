@@ -1660,6 +1660,14 @@ STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
     UINTN Slot=(UINTN)Seq&(Cache->Slots-1u);
     EFI_STATUS S;
     EFI_IPv4_ADDRESS Dst;
+    if(!NcBatchRecoveryAllows(gNcBatchRepair,Seq))
+    {
+      /* The receiver either ACKed this sequence or it is beyond the
+       * current recovery credit. Preserve cache, do not fake TX success. */
+      (VOID)NcBatchPop(gNcBatchRepair,&Seq,&Key);
+      gNcBatchRepair->RecoveryPruned++;
+      continue;
+    }
     if(!Cache->Valid[Slot] || Cache->Seq[Slot]!=Seq ||
        Cache->Lens[Slot]<NETCLONE_HEADER_SIZE || Cache->Lens[Slot]>NETCLONE_PACKET_MAX)
     {
@@ -4536,8 +4544,13 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
                         NC_REPLAY_RESERVE_SLOTS,LastProgressUs!=0ull))
         Lagging++;
     }
-    if(Lagging==0u)return EFI_SUCCESS;
+    if(Lagging==0u)
+    {
+      if(gNcBatchRepair!=NULL)NcBatchRecoveryClear(gNcBatchRepair);
+      return EFI_SUCCESS;
+    }
     NcRecoveryOldest(C->Stats,NextSeq,FALSE,&RecoveryExpected,&WorstBytes,&RecoveryKey,&Unfinished,&HasReport);
+    if(gNcBatchRepair!=NULL)NcBatchRecoverySet(gNcBatchRepair,RecoveryExpected);
     /* Watchdog measures NO PROGRESS, not total time in protective hold:
      * a fleet recovering slowly must never be aborted while its oldest
      * missing sequence is still advancing toward safety. */
@@ -4561,6 +4574,10 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
       Print(L"REPLAY_ACTIVE_RECOVERY heads=%lu seeded=%lu unicast=%lu pending=%u\n",
             Recovery.Heads,Recovery.Seeds,Recovery.Unicasts,
             gNcBatchRepair!=NULL?gNcBatchRepair->Count:0u);
+      if(gNcBatchRepair!=NULL)
+        Print(L"REPLAY_REPAIR_CREDIT floor=%lu credit=%u deferred=%lu pruned=%lu\n",
+              gNcBatchRepair->RecoveryFloor,NC_BATCH_RECOVERY_CREDIT,
+              gNcBatchRepair->RecoveryDeferred,gNcBatchRepair->RecoveryPruned);
     }
     NcRecoveryDrive(C,&Recovery,NextSeq,RecoveryExpected,RecoveryKey,HasReport);
     NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
@@ -14636,7 +14653,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
      * Re-evaluate gaps independently of packet arrivals. The existing
      * per-gap adaptive retry timer still owns actual request cadence. */
     if(RealStreamStarted && RecoveryHead>ExpectedSeq &&
-       (LastRecoveryScanUs==0ull || NetCloneGetTimeUs()-LastRecoveryScanUs>=2000ull))
+       (LastRecoveryScanUs==0ull || NetCloneGetTimeUs()-LastRecoveryScanUs>=2000ull) &&
+       (NetCloneTankUsedBytes(&Tank)==0ull ||
+        NetCloneGetTimeUs()-LastRealProgressUs>=250000ull))
     {
       LastRecoveryScanUs=NetCloneGetTimeUs();
       NetCloneClientSendSelectiveNacks(Udp4,ExpectedSeq,
@@ -15135,7 +15154,9 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
 
         if (!ReorderValid[RSlot] || (ReorderSeq[RSlot] != ExpectedSeq))
         {
-          if (HighestSeqSeen > ExpectedSeq)
+          if (HighestSeqSeen > ExpectedSeq &&
+              (RecoveryHead<=ExpectedSeq || NetCloneTankUsedBytes(&Tank)==0ull ||
+               NetCloneGetTimeUs()-LastRealProgressUs>=250000ull))
           {
             GapNoProgressCount++;
             if ((LastNackSeq != ExpectedSeq) ||

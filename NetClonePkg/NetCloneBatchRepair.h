@@ -13,6 +13,9 @@ typedef uint64_t UINT64;
 #define NC_BATCH_BYTES 44u
 #define NC_BATCH_QUEUE_SLOTS 65536u
 #define NC_BATCH_COOLDOWN_MS 20u
+#define NC_BATCH_RECOVERY_CREDIT (4u*NC_BATCH_BITS)
+#define NC_BATCH_RECOVERY_RETRY_MIN_MS 250u
+#define NC_BATCH_RECOVERY_RETRY_MAX_MS 2000u
 /* Observe a completed gap only on a first attempt (Karn-style). No
  * unbounded retry delay; new gaps still get the fast initial request. */
 static inline UINT32 NcBatchRetryUs(UINT32 SampleUs,UINT32 Attempts) {
@@ -28,13 +31,15 @@ static inline UINT32 NcBatchRttUpdate(UINT32 Old,UINT32 Sample) {
 typedef struct {
   UINT64 Seq;
   UINT32 Key,LastMs;
-  UINT8 Pending,Sent;
+  UINT8 Pending,Sent,RecoveryAttempts;
 } NC_BATCH_ENTRY;
 typedef struct {
   NC_BATCH_ENTRY Entry[NC_BATCH_QUEUE_SLOTS];
   UINT64 Queue[NC_BATCH_QUEUE_SLOTS];
   UINT32 Read,Write,Count,InFlight;
   UINT64 AsyncSent,AsyncFailed,AckedRequests;
+  UINT64 RecoveryFloor,RecoveryDeferred,RecoveryPruned;
+  UINT32 RecoveryActive;
   UINT64 Frames,Queued,Coalesced,Full,Sent,Failed,Stale;
 } NC_BATCH_QUEUE;
 static inline void NcBatchEncode(UINT8 *M,UINT64 Base) {
@@ -54,13 +59,34 @@ static inline void NcBatchSet(UINT8 *M,UINT32 Offset) {
 static inline int NcBatchWanted(const UINT8 *M,UINT32 Offset) {
   return Offset<NC_BATCH_BITS && (M[12u+(Offset>>3)]&(1u<<(Offset&7u)))!=0u;
 }
+/* During replay hold, grant repair credit relative to the minimum
+ * cumulative receiver sequence. Never use successful UDP TX as an ACK.
+ * Requests outside credit are retriable, never removed from the cache. */
+static inline void NcBatchRecoverySet(NC_BATCH_QUEUE *Q,UINT64 Floor) {
+  Q->RecoveryFloor=Floor;Q->RecoveryActive=1u;
+}
+static inline void NcBatchRecoveryClear(NC_BATCH_QUEUE *Q) {
+  Q->RecoveryActive=0u;
+}
+static inline int NcBatchRecoveryAllows(const NC_BATCH_QUEUE *Q,UINT64 Seq) {
+  return !Q->RecoveryActive ||
+    (Seq>=Q->RecoveryFloor && Seq-Q->RecoveryFloor<NC_BATCH_RECOVERY_CREDIT);
+}
+static inline UINT32 NcBatchCooldown(const NC_BATCH_QUEUE *Q,const NC_BATCH_ENTRY *E) {
+  UINT32 N;
+  if(!Q->RecoveryActive)return NC_BATCH_COOLDOWN_MS;
+  N=E->RecoveryAttempts;
+  if(N>3u)N=3u;
+  return NC_BATCH_RECOVERY_RETRY_MIN_MS<<N;
+}
 static inline int NcBatchOffer(NC_BATCH_QUEUE *Q,UINT64 Seq,UINT32 Key,UINT32 Now) {
   NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
-  if(E->Seq==Seq && (E->Pending || (E->Sent && ((UINT32)(Now-E->LastMs)<NC_BATCH_COOLDOWN_MS || (UINT32)(Now-E->LastMs)>0x80000000u)))){
+  if(!NcBatchRecoveryAllows(Q,Seq)){Q->RecoveryDeferred++;return 0;}
+  if(E->Seq==Seq && (E->Pending || (E->Sent && ((UINT32)(Now-E->LastMs)<NcBatchCooldown(Q,E) || (UINT32)(Now-E->LastMs)>0x80000000u)))){
     Q->Coalesced++; return 0;
   }
   if(E->Pending || Q->Count>=NC_BATCH_QUEUE_SLOTS){Q->Full++;return -1;}
-  if(E->Seq!=Seq)E->Sent=0u;
+  if(E->Seq!=Seq){E->Sent=0u;E->RecoveryAttempts=0u;}
   E->Seq=Seq;E->Key=Key;E->Pending=1u;
   Q->Queue[Q->Write]=Seq;Q->Write=(Q->Write+1u)&(NC_BATCH_QUEUE_SLOTS-1u);
   Q->Count++;Q->Queued++;return 1;
@@ -89,6 +115,7 @@ static inline void NcBatchDone(NC_BATCH_QUEUE *Q,UINT64 Seq,UINT32 Now,int Ok) {
   if(E->Seq!=Seq)return;
   if(E->Pending==2u){E->Pending=0u;Q->InFlight--;if(Ok)Q->AsyncSent++;else Q->AsyncFailed++;}
   E->Sent=(UINT8)(Ok!=0);E->LastMs=Now;
+  if(Ok && Q->RecoveryActive && E->RecoveryAttempts<3u)E->RecoveryAttempts++;
   if(Ok)Q->Sent++;else Q->Failed++;
 }
 #endif

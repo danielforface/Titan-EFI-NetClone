@@ -64,6 +64,34 @@ int main(void){
   assert(NcBatchRetryUs(0u,16u)==100000u);
   assert(NcBatchRttUpdate(10000u,18000u)==11000u);
   assert(NcBatchRttUpdate(11000u,200000u)==11000u);
+  /* Model a frozen 27-peer cohort with a 16K outstanding suffix.
+   * Repeated bitmap reports cannot turn one recovery span into a storm. */
+  {
+    UINT64 Base=90000000ull;UINT32 ms,peer;
+    static NC_BATCH_QUEUE R;
+    NcBatchRecoverySet(&R,Base);
+    assert(NcBatchOffer(&R,Base-1ull,1u,100u)==0);
+    assert(NcBatchOffer(&R,Base+NC_BATCH_RECOVERY_CREDIT,1u,100u)==0);
+    for(i=0;i<NC_BATCH_BITS;i++)assert(NcBatchOffer(&R,Base+i,1u,100u)==1);
+    while(NcBatchPop(&R,&Seq,&Key))NcBatchDone(&R,Seq,101u,1);
+    for(ms=102u;ms<601u;ms+=10u)
+      for(peer=1u;peer<=27u;peer++)
+        for(i=0u;i<NC_BATCH_BITS;i++)
+          assert(NcBatchOffer(&R,Base+i,peer,ms)==0);
+    assert(R.Count==0u&&R.Sent==NC_BATCH_BITS);
+    assert(NcBatchOffer(&R,Base,1u,601u)==1);
+    assert(NcBatchPop(&R,&Seq,&Key));NcBatchDone(&R,Seq,602u,1);
+    assert(NcBatchOffer(&R,Base,1u,1000u)==0);
+    assert(NcBatchOffer(&R,Base+NC_BATCH_BITS,1u,1000u)==1);
+    NcBatchRecoverySet(&R,Base+NC_BATCH_BITS);
+    assert(!NcBatchRecoveryAllows(&R,Base));
+    assert(NcBatchRecoveryAllows(&R,Base+NC_BATCH_BITS));
+    assert(NcBatchOffer(&R,Base+NC_BATCH_BITS,2u,1001u)==0);
+    NcBatchRecoveryClear(&R);
+    assert(NcBatchOffer(&R,Base,1u,1001u)==1);
+    assert(NcBatchRecoveryAllows(&R,Base+20000ull));
+  }
+  puts("RECOVERY_CREDIT_27_PEER_REPAIR_STORM_PASS");
   puts("BATCH_26_PEER_COALESCING_RETRY_CREDIT_PASS");
   return 0;
 }

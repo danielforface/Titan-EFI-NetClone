@@ -61,6 +61,12 @@ class TestReplayWindowIntegration(unittest.TestCase):
         self.assertIn("NcFinalRecoveryDue(NowUs,LastFeedbackAdvanceUs,Oldest,EofSeq)",final)
         self.assertIn("NcBatchOffer(gNcBatchRepair,EofSeq",final)
         self.assertIn("NcTxPipeClose(&TxPipe,(BOOLEAN)EFI_ERROR(Status))",S[b:])
+    def test_recovery_repair_credit_is_ack_based(self):
+        self.assertIn("NcBatchRecoverySet(gNcBatchRepair,RecoveryExpected)",S)
+        self.assertIn("NcBatchRecoveryClear(gNcBatchRepair)",S)
+        self.assertIn("!NcBatchRecoveryAllows(gNcBatchRepair,Seq)",S)
+        self.assertIn("REPLAY_REPAIR_CREDIT",S)
+        self.assertIn("NetCloneTankUsedBytes(&Tank)==0ull",S)
     def test_replay_margin_enforced(self):
         self.assertIn("#define NC_REPLAY_RESERVE_SLOTS 1024u",W)
         self.assertIn("Distance>=(UINT64)(CacheSlots-Reserve)",W)
