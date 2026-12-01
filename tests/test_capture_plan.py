@@ -1,6 +1,6 @@
 from pathlib import Path
 import unittest
-S=(Path(__file__).resolve().parents[1]/"NetClonePkg"/"NetCloneApp.c").read_text()
+S=(Path(__file__).resolve().parents[1]/"NetClonePkg"/"NetCloneApp.c").read_text(encoding="utf-8")
 class CaptureSafety(unittest.TestCase):
     def test_preflight_before_pending_and_writer(self):
         a=S.index("STATIC EFI_STATUS NetCloneCreateImageToFile(")
