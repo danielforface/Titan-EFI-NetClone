@@ -20,6 +20,40 @@ typedef uint64_t UINT64;
 #define NC_RECOVERY_SEED_MAX 256u
 #define NC_FINAL_QUIET_US 1000000ull
 #define NC_RECOVERY_MIN_ADVANCE 256ull
+/* A tag is published only after the data record is retained in the tank.
+ * A live receive window cannot contain two sequences aliasing one tag.
+ * Zero-initialized tags encode seq+1, never seq alone. */
+#define NC_RX_ADMIT 0u
+#define NC_RX_OLD 1u
+#define NC_RX_DUPLICATE 2u
+static inline UINT32 NcRxIngressDecision(const UINT64 *Tags,UINT32 Slots,
+                                         UINT64 Floor,UINT64 Seq)
+{
+  if(Seq<Floor)return NC_RX_OLD;
+  if(Tags && Slots && (Slots&(Slots-1u))==0u &&
+     Seq-Floor<(UINT64)Slots && Seq!=~0ull &&
+     Tags[(UINT32)Seq&(Slots-1u)]==Seq+1ull)return NC_RX_DUPLICATE;
+  return NC_RX_ADMIT;
+}
+static inline void NcRxIngressRetained(UINT64 *Tags,UINT32 Slots,
+                                      UINT64 Floor,UINT64 Seq)
+{
+  if(Tags && Slots && (Slots&(Slots-1u))==0u &&
+     Seq>=Floor && Seq-Floor<(UINT64)Slots && Seq!=~0ull)
+    Tags[(UINT32)Seq&(Slots-1u)]=Seq+1ull;
+}
+/* A fresh receiver reporting a stationary cumulative sequence despite
+ * an issued suffix needs a head hint before the cache is half full. */
+#define NC_EARLY_REPLAY_STALL_MS 750u
+#define NC_EARLY_REPLAY_ENTER 2048ull
+#define NC_EARLY_REPLAY_EXIT 512ull
+static inline int NcReplayEarlyHold(UINT64 Next,UINT64 Expected,
+                                    UINT32 NoAdvanceMs,int Holding)
+{
+  if(Expected>Next)return 0;
+  return Next-Expected>=(Holding?NC_EARLY_REPLAY_EXIT:NC_EARLY_REPLAY_ENTER) &&
+         (Holding || NoAdvanceMs>=NC_EARLY_REPLAY_STALL_MS);
+}
 /* Give the last write/feedback a bounded opportunity to arrive before
  * speculative suffix repair. Explicit NACKs are still served immediately.
  * An EOF-only gap uses the EOF repeat path, not a full recovery burst. */

@@ -3340,8 +3340,19 @@ typedef struct
   volatile UINT64 MaxCompletedPerDrain;
   volatile BOOLEAN FatalRearmError;
   UINT64 LastAppDrainUs;
+  UINT64 *IngressTags;
+  UINT32 IngressSlots;
+  BOOLEAN IngressActive;
+  UINT64 IngressFloor,IngressOld,IngressDuplicates;
 } NETCLONE_PUMP_CONTEXT;
 STATIC NETCLONE_PUMP_CONTEXT *gNcActiveRxPump=NULL;
+STATIC VOID NcRxPublishFloor(NETCLONE_PUMP_CONTEXT *P,UINT64 Floor)
+{
+  EFI_TPL OldTpl=gBS->RaiseTPL(TPL_CALLBACK);
+  P->IngressFloor=Floor;
+  P->IngressActive=TRUE;
+  gBS->RestoreTPL(OldTpl);
+}
 
 STATIC UINT64 NetCloneAlignUp64(IN UINT64 Value, IN UINT64 Align)
 {
@@ -3721,7 +3732,25 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
       }
 
       P->ValidDatagrams++;
-      PushOk = NetCloneTankTryPush(P->Tank, Seq, DataSize, RxData, NETCLONE_HEADER_SIZE, PayloadLen);
+      /* Filter only admitted real data records. Control and EOF are
+       * deliberately excluded. Never tag an unretained packet. */
+      if(P->IngressActive && (DataSize==NC_STREAM_ZERO_1M_MARKER ||
+           (DataSize>0u && DataSize<=NETCLONE_MAX_PAYLOAD)))
+      {
+        UINT32 Decision=NcRxIngressDecision(P->IngressTags,P->IngressSlots,
+                                            P->IngressFloor,Seq);
+        if(Decision!=NC_RX_ADMIT)
+        {
+          if(Decision==NC_RX_OLD)P->IngressOld++;else P->IngressDuplicates++;
+          gBS->SignalEvent(RxData->RecycleSignal);
+          NcRxRearm(P,Slot);
+          continue;
+        }
+        PushOk=NetCloneTankTryPush(P->Tank,Seq,DataSize,RxData,NETCLONE_HEADER_SIZE,PayloadLen);
+        if(PushOk)NcRxIngressRetained(P->IngressTags,P->IngressSlots,P->IngressFloor,Seq);
+      }
+      else
+        PushOk = NetCloneTankTryPush(P->Tank, Seq, DataSize, RxData, NETCLONE_HEADER_SIZE, PayloadLen);
 
       // Always recycle immediately to keep the NIC drained.
       gBS->SignalEvent(RxData->RecycleSignal);
@@ -4507,6 +4536,7 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
 {
   UINT64 LastProgressUs=0ull,LastWorstExpected=0ull,LastWorstBytes=0ull,LastNoticeUs=0ull;
   NC_RECOVERY_STATE Recovery;
+  BOOLEAN EarlyHold=FALSE;
   ZeroMem(&Recovery,sizeof(Recovery));
   if(C==NULL || C->Cache==NULL || C->Stats==NULL ||
      !C->Stats->McastSending ||
@@ -4518,6 +4548,7 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
   {
     UINTN I,J;
     UINT32 Lagging=0u,RecoveryKey,Unfinished;
+    BOOLEAN EarlyLagging=FALSE;
     UINT64 WorstExpected=NextSeq,RecoveryExpected,WorstBytes;
     BOOLEAN HasReport;
     for(I=0u;I<C->Stats->AuthorizedCount;I++)
@@ -4532,6 +4563,13 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
         {
           Expected=P->ExpectedSeq;
           if(P->RxWindowSlots!=0u)ReceiverSlots=P->RxWindowSlots;
+          {
+            UINT32 NowMs=(UINT32)(NetCloneGetTimeUs()/1000ull);
+            if((UINT32)(NowMs-P->LastReportMs)<2500u &&
+               NcReplayEarlyHold(NextSeq,Expected,
+                                (UINT32)(NowMs-P->LastForwardMs),EarlyHold))
+              EarlyLagging=TRUE;
+          }
           break;
         }
       }
@@ -4544,7 +4582,10 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
                         NC_REPLAY_RESERVE_SLOTS,LastProgressUs!=0ull))
         Lagging++;
     }
-    if(Lagging==0u)
+    if(EarlyLagging && !EarlyHold)
+      Print(L"REPLAY_EARLY_STALL_HOLD next=%lu slowest=%lu\n",NextSeq,WorstExpected);
+    EarlyHold=EarlyLagging;
+    if(Lagging==0u && !EarlyHold)
     {
       if(gNcBatchRepair!=NULL)NcBatchRecoveryClear(gNcBatchRepair);
       return EFI_SUCCESS;
@@ -14482,6 +14523,14 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     goto ExitRun;
   }
 
+  {
+    UINT64 *Tags=AllocateZeroPool((UINTN)gNcClientReorderSlots*sizeof(UINT64));
+    EFI_TPL OldTpl=gBS->RaiseTPL(TPL_CALLBACK);
+    Pump.IngressTags=Tags;
+    Pump.IngressSlots=Tags!=NULL?gNcClientReorderSlots:0u;
+    gBS->RestoreTPL(OldTpl);
+    Print(L"RX_INGRESS_DEDUP slots=%u\n",Pump.IngressSlots);
+  }
   gNcActiveRxPump=&Pump;
   // Physical safety: firmware may own the NVMe controller. No controller
   // reset or PCI MMIO during standard restores. Use firmware BlockIo/BlockIo2.
@@ -14762,6 +14811,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
               (UINT32)AsyncDisk.InFlight,BytesWritten>>20);
           Print(L"CLIENT_RX_SERVICE_5S appDrains=%lu completed=%lu maxBatch=%lu rearmErrors=%lu slots=%u\n",
               Pump.AppDrains,Pump.CompletedTokens,Pump.MaxCompletedPerDrain,Pump.ReceiveRearmErrors,(UINT32)RxRingCount);
+          Print(L"CLIENT_RX_DEDUP_5S floor=%lu old=%lu duplicate=%lu\n",
+                 Pump.IngressFloor,Pump.IngressOld,Pump.IngressDuplicates);
           Print(L"CLIENT_REPAIR_TIMING_5S gapRttUs=%u attempts=%u retryUs=%u diskMode=%s overflow=%lu\n",
               gNcBatchRttUs,gNcBatchAttempts,NcBatchRetryUs(gNcBatchRttUs,gNcBatchAttempts),
               AsyncDisk.BlockIo2!=NULL?L"ASYNC":L"SYNC",(UINT64)Tank.CriticalOverflow);
@@ -15094,6 +15145,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       if (!RealStreamStarted)
       {
         RealStreamStarted = TRUE;
+        NcRxPublishFloor(&Pump,ExpectedSeq);
         LastRealProgressUs = NetCloneGetTimeUs();
       }
       PayloadOffset = NETCLONE_HEADER_SIZE;
@@ -15331,6 +15383,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         ReorderBaseIndex = (ReorderBaseIndex + 1u) & Mask;
       }
 
+      if(Pump.IngressFloor!=ExpectedSeq)NcRxPublishFloor(&Pump,ExpectedSeq);
       // Consume the Tank record only after we've copied it into the reorder window.
       NetCloneTankConsumeCurrent(&Tank, &TankHdr);
     }
@@ -15386,6 +15439,11 @@ ExitRun:
     (VOID) gBS->SetTimer(PumpEvent, TimerCancel, 0);
     gBS->CloseEvent(PumpEvent);
     PumpEvent = NULL;
+  }
+  if(Pump.IngressTags!=NULL)
+  {
+    FreePool(Pump.IngressTags);
+    Pump.IngressTags=NULL;
   }
   /* The timer no longer reposts packets. Explicitly cancel outstanding
    * UDP4 RX before destroying event callbacks, ring storage, or RAM tank. */

@@ -67,6 +67,15 @@ class TestReplayWindowIntegration(unittest.TestCase):
         self.assertIn("!NcBatchRecoveryAllows(gNcBatchRepair,Seq)",S)
         self.assertIn("REPLAY_REPAIR_CREDIT",S)
         self.assertIn("NetCloneTankUsedBytes(&Tank)==0ull",S)
+    def test_ingress_filter_does_not_ack_unretained_data(self):
+        self.assertIn("if(PushOk)NcRxIngressRetained",S)
+        self.assertIn("NcRxIngressDecision(P->IngressTags",S)
+        self.assertIn("NcRxPublishFloor(&Pump,ExpectedSeq)",S)
+        self.assertIn("if(Lagging==0u && !EarlyHold)",S)
+        self.assertIn("NcReplayEarlyHold(NextSeq,Expected",S)
+        self.assertIn("CLIENT_RX_DEDUP_5S",S)
+        self.assertLess(S.index("gBS->CloseEvent(PumpEvent)",S.index("ExitRun:")),
+                        S.index("FreePool(Pump.IngressTags)"))
     def test_replay_margin_enforced(self):
         self.assertIn("#define NC_REPLAY_RESERVE_SLOTS 1024u",W)
         self.assertIn("Distance>=(UINT64)(CacheSlots-Reserve)",W)

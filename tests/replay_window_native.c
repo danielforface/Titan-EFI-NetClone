@@ -45,6 +45,27 @@ int main(void) {
   assert(!NcFinalRecoveryDue(1500000ull,500000ull,100ull,100ull));
   assert(!NcFinalRecoveryDue(1500000ull,500000ull,101ull,100ull));
   assert(!NcFinalRecoveryDue(499999ull,500000ull,99ull,100ull));
+  {
+    UINT64 Tags[8]={0};
+    assert(NcRxIngressDecision(Tags,8u,0ull,0ull)==NC_RX_ADMIT);
+    NcRxIngressRetained(Tags,8u,0ull,0ull);
+    assert(NcRxIngressDecision(Tags,8u,0ull,0ull)==NC_RX_DUPLICATE);
+    assert(NcRxIngressDecision(Tags,8u,1ull,0ull)==NC_RX_OLD);
+    assert(NcRxIngressDecision(Tags,8u,1ull,8ull)==NC_RX_ADMIT);
+    NcRxIngressRetained(Tags,8u,1ull,8ull);
+    assert(NcRxIngressDecision(Tags,8u,1ull,8ull)==NC_RX_DUPLICATE);
+    assert(NcRxIngressDecision(Tags,8u,1ull,16ull)==NC_RX_ADMIT);
+    NcRxIngressRetained(Tags,8u,1ull,16ull);
+    assert(NcRxIngressDecision(Tags,8u,1ull,8ull)==NC_RX_DUPLICATE);
+    assert(NcRxIngressDecision(Tags,0u,9ull,8ull)==NC_RX_OLD);
+    assert(NcRxIngressDecision(Tags,0u,9ull,9ull)==NC_RX_ADMIT);
+  }
+  assert(!NcReplayEarlyHold(3000ull,0ull,749u,0));
+  assert(NcReplayEarlyHold(3000ull,0ull,750u,0));
+  assert(NcReplayEarlyHold(3000ull,2488ull,0u,1));
+  assert(!NcReplayEarlyHold(3000ull,2489ull,0u,1));
+  assert(!NcReplayEarlyHold(3000ull,2990ull,1000u,0));
+  puts("RX_INGRESS_RETAINED_DEDUP_AND_EARLY_STALL_PASS");
   puts("FINAL_FEEDBACK_GRACE_AND_EOF_ONLY_GAP_PASS");
   puts("SILENT_SUFFIX_RECOVERY_CREDIT_AND_WATCHDOG_PASS");
   puts("REPLAY_WINDOW_27_CLIENTS_NO_EVICTION_PASS");
