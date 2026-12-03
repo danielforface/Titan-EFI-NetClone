@@ -29,3 +29,10 @@ efi: | build
 	objcopy --remove-section .comment build/selftest-efi.o
 	ld -mi386pep --subsystem 10 --entry efi_main --image-base 0x400000 --enable-reloc-section -o build/TITAN_NEXT_DIAGNOSTIC.EFI build/titan-efi.o build/sha256-efi.o build/selftest-efi.o build/reloc-efi.o
 	objdump -p build/TITAN_NEXT_DIAGNOSTIC.EFI
+
+.PHONY: capture-efi
+capture-efi: efi
+	$(CC) $(CFLAGS) -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-red-zone -fpie -c uefi/capture.c -o build/capture-efi.o
+	objcopy --remove-section .comment build/capture-efi.o
+	ld -mi386pep --subsystem 10 --entry efi_main --image-base 0x400000 --enable-reloc-section -o build/TITAN_NEXT_CAPTURE.EFI build/titan-efi.o build/sha256-efi.o build/capture-efi.o build/reloc-efi.o
+	objdump -p build/TITAN_NEXT_CAPTURE.EFI

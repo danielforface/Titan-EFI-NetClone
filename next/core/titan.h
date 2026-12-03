@@ -34,6 +34,10 @@ int tn_unpack(tn_packet *h,const uint8_t *buf,size_t n);
 size_t tn_encode_scratch(size_t n);
 int tn_encode_exact(const uint8_t *in,size_t n,unsigned sector,uint8_t *out,size_t cap,void *scratch,size_t scratch_len,unsigned *codec,size_t *stored);
 int tn_decode(unsigned codec,const uint8_t *in,size_t n,uint8_t *out,size_t expanded);
+typedef struct { uint32_t h[8]; uint64_t bytes; uint8_t buf[64]; size_t used; } tn_sha256_ctx;
+void tn_sha256_init(tn_sha256_ctx *c);
+void tn_sha256_update(tn_sha256_ctx *c,const void *data,size_t n);
+void tn_sha256_final(tn_sha256_ctx *c,uint8_t out[32]);
 void tn_sha256(const void *data,size_t n,uint8_t out[32]);
 int tn_equal(const void *a,const void *b,size_t n);
 /* Validated, canonical manifest; entries remain in caller-owned memory. */

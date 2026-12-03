@@ -54,3 +54,38 @@ jobs:
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/async28.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  capture-uefi:
+    name: Real UEFI capture to smaller FAT32 and byte-exact verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: next
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install QEMU, OVMF and FAT32 test tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf dosfstools mtools
+      - name: Build capture-only EFI and independent host verifier
+        run: |
+          make all capture-efi
+      - name: Real UEFI capture, refusal and independent expanded SHA-256
+        run: python3 -m tests.qemu_capture --output build/qemu-capture.json
+      - name: Prepare qualified capture-only field candidate
+        run: |
+          cd build
+          sha256sum TITAN_NEXT_CAPTURE.EFI qemu-capture.json > CAPTURE_SHA256SUMS
+      - name: Upload small capture-only EFI and synthetic evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: TITAN-NEXT-CAPTURE-X64
+          path: |
+            next/build/TITAN_NEXT_CAPTURE.EFI
+            next/build/qemu-capture.json
+            next/build/CAPTURE_SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

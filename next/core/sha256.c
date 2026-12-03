@@ -10,14 +10,26 @@ static void block(uint32_t *h,const uint8_t *p){
  for(i=0;i<64;i++){t=z+(rr(e,6)^rr(e,11)^rr(e,25))+((e&f)^(~e&g))+K[i]+w[i];u=(rr(a,2)^rr(a,13)^rr(a,22))+((a&b)^(a&c)^(b&c));z=g;g=f;f=e;e=d+t;d=c;c=b;b=a;a=t+u;}
  h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=z;
 }
-void tn_sha256(const void *data,size_t n,uint8_t out[32]){
- uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
- const uint8_t *p=data;uint64_t bits=(uint64_t)n*8;uint8_t last[128];size_t i,len;
- while(n>=64){block(h,p);p+=64;n-=64;}
+void tn_sha256_init(tn_sha256_ctx *c){
+ static const uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+ unsigned i;for(i=0;i<8;i++)c->h[i]=h[i];c->bytes=0;c->used=0;
+}
+void tn_sha256_update(tn_sha256_ctx *c,const void *data,size_t n){
+ const uint8_t *p=data;size_t take,i;c->bytes+=(uint64_t)n;
+ if(c->used){take=64-c->used;if(take>n)take=n;for(i=0;i<take;i++)c->buf[c->used+i]=p[i];c->used+=take;if(take){p+=take;n-=take;}if(c->used==64){block(c->h,c->buf);c->used=0;}}
+ while(n>=64){block(c->h,p);p+=64;n-=64;}
+ for(i=0;i<n;i++)c->buf[c->used+i]=p[i];
+ c->used+=n;
+}
+void tn_sha256_final(tn_sha256_ctx *c,uint8_t out[32]){
+ uint64_t bits=c->bytes*8;uint8_t last[128];size_t i,len;
  for(i=0;i<128;i++)last[i]=0;
- for(i=0;i<n;i++)last[i]=p[i];
- last[n]=0x80;len=n<56?64:128;
+ for(i=0;i<c->used;i++)last[i]=c->buf[i];
+ last[c->used]=0x80;len=c->used<56?64:128;
  for(i=0;i<8;i++)last[len-1-i]=(uint8_t)(bits>>(8*i));
- block(h,last);if(len==128)block(h,last+64);
- for(i=0;i<32;i++)out[i]=(uint8_t)(h[i/4]>>(24-8*(i%4)));
+ block(c->h,last);if(len==128)block(c->h,last+64);
+ for(i=0;i<32;i++)out[i]=(uint8_t)(c->h[i/4]>>(24-8*(i%4)));
+}
+void tn_sha256(const void *data,size_t n,uint8_t out[32]){
+ tn_sha256_ctx c;tn_sha256_init(&c);tn_sha256_update(&c,data,n);tn_sha256_final(&c,out);
 }
