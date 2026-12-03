@@ -48,7 +48,7 @@ ERROR_PATTERNS = [
     re.compile(r"\bERROR\b", re.IGNORECASE),
     re.compile(r"\bE[0-9A-Fa-f]{4}\b"),
     re.compile(r"\bFAIL\b", re.IGNORECASE),
-    re.compile(r"\bTIMEOUT\b", re.IGNORECASE),
+    re.compile(r"\b(?:EFI_TIMEOUT|timed out|timeout)\b(?!\s*=\s*0\b)", re.IGNORECASE),
     re.compile(r"NetClone failed", re.IGNORECASE),
 ]
 
@@ -571,8 +571,52 @@ def _wait_tail_any(stats: dict, needles: list[str], timeout_s: float) -> str:
     raise TimeoutError(f"Timed out waiting for any serial marker: {needles!r}")
 
 
+def _match_unique_virtual_disk(stats: dict, expected_bytes: int) -> str:
+    """Select the disposable data disk by expected size, never by arbitrary index.
+
+    Unlike the old hard-coded index '1', this fails closed when the FAT
+    staging volume is indistinguishable from the virtual data disk.
+    """
+    tail = stats.get("tail", b"").decode("utf-8", errors="ignore").replace("\r", "\n")
+    candidates = re.findall(
+        r"(?m)^\s*\[(\d)\]\s+(\d+)\s+MiB\s+BlockSize=",
+        tail,
+    )
+    expected_mib = expected_bytes // (1024 * 1024)
+    matches = [index for index, mib in candidates if int(mib) == expected_mib]
+    matches = sorted(set(matches))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Cannot uniquely identify disposable disk of {expected_mib} MiB "
+            f"(observed={candidates}, matched={matches}); refusing writes"
+        )
+    return matches[0]
+
+
 def _send_keys(sock: socket.socket, text: str) -> None:
     sock.sendall(text.encode("utf-8", errors="ignore"))
+
+
+def _fleet_station_progress(server_text: str, ip: str) -> dict:
+    """Accept only named firmware rows matching a registered NCNM identity."""
+    names = set(re.findall(
+        r"(?m)^PROVISION_NAME_REGISTERED ip=" + re.escape(ip)
+        + r" name=([A-Z0-9-]{1,15})\b", server_text))
+    rows = re.findall(
+        r"(?m)^" + re.escape(ip)
+        + r"\s+([A-Z0-9-]{1,15})\s+\[[#.]+\]\s+(\d{1,3})%\s+([A-Z*]+)",
+        server_text)
+    valid = [(name, int(percent), state) for name, percent, state in rows
+             if int(percent) <= 100 and name in names]
+    values = [percent for _, percent, _ in valid]
+    return {
+        "samples": len(values),
+        "max_percent": max(values) if values else 0,
+        "monotonic": values == sorted(values),
+        "flushed": any(percent == 100 and state == "FLUSHED*"
+                       for _, percent, state in valid),
+        "registered_name": sorted(names),
+    }
 
 
 def _scan_patterns(path: Path) -> dict:
@@ -582,6 +626,20 @@ def _scan_patterns(path: Path) -> dict:
 
     txt = path.read_text("utf-8", errors="ignore")
 
+    # A retry is not a terminal failure, but only a proven successful
+    # forward ledger can authorize ignoring its *exact* diagnostic line.
+    # Never suppress other errors, failed recovery, or missing ledger.
+    retry = re.findall(
+        r"(?m)^TX_RETRY_RESULT accepted=(\d+) recovered=(\d+) exhausted=(\d+) pollFaults=(\d+)\s*$", txt)
+    ledger = re.findall(
+        r"(?m)^TX_PIPE_RESULT submitted=(\d+) completed=(\d+) [^\r\n]* status=Success\s*$", txt)
+    if len(retry) == 1 and len(ledger) == 1:
+        accepted, recovered, exhausted, _ = map(int, retry[0])
+        submitted, completed = map(int, ledger[0])
+        if submitted > 0 and submitted == completed and exhausted == 0 and accepted >= recovered:
+            txt = re.sub(
+                r"(?m)^TX_(?:FORWARD|SUBMIT)_RETRY seq=\d+ attempt=\d+ status=(?:Device Error|Timeout|Out of Resources|Not Ready)[ \t]*\r?$",
+                "", txt)
     for pat in ERROR_PATTERNS:
         if pat.search(txt):
             res["errors"].append(pat.pattern)
@@ -645,6 +703,9 @@ def qemu_cmd(
         netdev,
         "-device",
         f"virtio-net-pci,netdev=net0,mac={mac}",
+        # Capture this virtual NIC's traffic for transport fault localization.
+        "-object",
+        f"filter-dump,id=netdump,netdev=net0,file={LOGS_DIR / (name + '_net.pcap')}",
         "-drive",
         f"if=virtio,format=raw,file={disk_img}",
         "-drive",
@@ -679,6 +740,11 @@ def main() -> int:
     ap.add_argument("--build-cmd", default="build.cmd" if _is_windows() else "./build.sh")
     ap.add_argument("--timeout", type=int, default=240, help="Max seconds to wait for test")
     ap.add_argument("--clients", type=int, choices=[1, 2], default=2, help="Number of client VMs (1 or 2)")
+    ap.add_argument("--sparse-image", action="store_true", help="Test sequenced v2 zero extents with disposable sparse source")
+    ap.add_argument("--async-client1", action="store_true", help="Opt client1 into firmware BlockIo2 (when supported)")
+    ap.add_argument("--gui-probe", action="store_true", help="Open real GOP server cockpit, screenshot it, then return to CLI before cloning")
+    ap.add_argument("--gui-monitor-port", type=int, default=5099)
+    ap.add_argument("--silent-suffix-fault", action="store_true", help="Test-only TCP Ethernet bridge: drop data suffix until recovery head; lose first EOF")
     ap.add_argument(
         "--auto-enable-network-stack",
         action="store_true",
@@ -706,6 +772,33 @@ def main() -> int:
         raise FileNotFoundError("Missing disks. Run setup_env.py first.")
     if args.clients == 2 and not dest2_img.is_file():
         raise FileNotFoundError("Missing dest2.img for 2-client run. Re-run setup_env.py.")
+
+    if args.sparse_image:
+        import struct
+        total = source_img.stat().st_size
+        if total < 6 * 1024 * 1024 or total % 512 != 0:
+            raise ValueError("--sparse-image requires a >=6 MiB, sector-aligned source")
+        prefix = 1024 * 1024
+        hole = 4 * 1024 * 1024
+        with source_img.open("r+b") as f:
+            f.seek(prefix)
+            f.write(b"\x00" * hole)
+        with source_img.open("rb") as f:
+            beginning = f.read(prefix)
+            f.seek(prefix + hole)
+            ending = f.read()
+        sparse_path = VMFS_SERVER / "source.img"
+        with sparse_path.open("wb") as out:
+            out.write(struct.pack("<8sIIQ", b"NCLSPRS1", 1, 512, total))
+            out.write(struct.pack("<II", 1, len(beginning)))
+            out.write(beginning)
+            out.write(struct.pack("<II", 0, hole))
+            out.write(struct.pack("<II", 1, len(ending)))
+            out.write(ending)
+            out.write(struct.pack("<II", 2, 0))
+        print(f"[qemu] v2 sparse source: {total} expanded bytes, "
+              f"{sparse_path.stat().st_size} stored bytes, 4MiB ZERO",
+              flush=True)
 
     server_vars = OVMF_DIR / "OVMF_SERVER_VARS.fd"
     client_vars = OVMF_DIR / "OVMF_CLIENT_VARS.fd"
@@ -757,6 +850,11 @@ def main() -> int:
         mac="52:54:00:12:34:01",
         mem_mb=args.mem_mb,
     )
+    if args.gui_probe:
+        # No OS desktop: QEMU HMP screenshots its virtual UEFI GOP framebuffer.
+        # The monitor is a diagnostic socket, NOT a NetClone product service.
+        at = server_cmd.index("-monitor")
+        server_cmd[at + 1] = f"tcp:127.0.0.1:{args.gui_monitor_port},server,nowait"
     client_cmd = qemu_cmd(
         name="netclone-client1",
         firmware=firmware,
@@ -770,6 +868,10 @@ def main() -> int:
         mac="52:54:00:12:34:02",
         mem_mb=args.mem_mb,
     )
+
+    if args.gui_probe:
+        at = client_cmd.index("-monitor")
+        client_cmd[at+1] = f"tcp:127.0.0.1:{args.gui_monitor_port+1},server,nowait"
 
     client2_cmd: list[str] | None = None
     if args.clients == 2:
@@ -786,6 +888,30 @@ def main() -> int:
             mac="52:54:00:12:34:03",
             mem_mb=args.mem_mb,
         )
+
+    loss_bridge = None
+    if args.silent_suffix_fault:
+        if args.clients != 2 or source_img.stat().st_size < 64 * 1024 * 1024 or args.sparse_image:
+            raise ValueError("silent suffix test requires two clients and >=64MiB RAW")
+        from tools.qemu_loss_bridge import LossBridge
+        loss_bridge = LossBridge(3)
+        for cmd, port in zip((server_cmd, client_cmd, client2_cmd), loss_bridge.ports):
+            cmd[cmd.index("-netdev")+1] = f"socket,id=net0,connect=127.0.0.1:{port}"
+
+    # Verify guest boot media is exact for this scenario BEFORE powering on.
+    # A prior case may have left mutable QEMU VVFAT staging inconsistent.
+    staged_expected = _sha256(Path("NetCloneApp.efi"))
+    for boot_dir in [VMFS_SERVER, VMFS_CLIENT] + ([VMFS_CLIENT2] if args.clients == 2 else []):
+        staged = boot_dir / "NetCloneApp.efi"
+        if not staged.is_file() or _sha256(staged) != staged_expected:
+            raise RuntimeError(f"Guest UEFI staging mismatch: {staged}")
+        # If BOOTX64.EFI is the native app (no Shell), require exact equality.
+        fallback = boot_dir / "EFI" / "BOOT" / "BOOTX64.EFI"
+        if not fallback.is_file():
+            raise RuntimeError(f"Missing firmware bootstrap: {fallback}")
+        if fallback.stat().st_size == Path("NetCloneApp.efi").stat().st_size and _sha256(fallback) != staged_expected:
+            raise RuntimeError(f"Unexpected EFI bootstrap binary: {fallback}")
+    print("[qemu] scenario boot staging SHA256 verified", flush=True)
 
     print("[qemu] server:")
     print(" ", " ".join(map(str, server_cmd)))
@@ -809,6 +935,8 @@ def main() -> int:
     client2_out_f = client2_qemu_stdout.open("wb")
     client2_err_f = client2_qemu_stderr.open("wb")
 
+    if loss_bridge is not None:
+        loss_bridge.start()
     server_p = subprocess.Popen(server_cmd, cwd=Path.cwd(), stdout=server_out_f, stderr=server_err_f)
     time.sleep(0.2)  # let server create listener
     client1_p = subprocess.Popen(client_cmd, cwd=Path.cwd(), stdout=client1_out_f, stderr=client1_err_f)
@@ -849,22 +977,143 @@ def main() -> int:
             if args.clients == 2:
                 _wait_tail(client2_stats, "NetClone v", timeout_s=45)
 
-            _wait_tail(server_stats, "Choice (1-4):", timeout_s=45)
-            _wait_tail(client1_stats, "Choice (1-4):", timeout_s=45)
+            _wait_tail(server_stats, "Choice (1-6):", timeout_s=45)
+            _wait_tail(client1_stats, "Choice (1-6):", timeout_s=45)
+            if args.gui_probe:
+                # New PXE-safe boot: text first; GOP is never invoked before
+                # the operator explicitly presses G. QEMU confirms both paths.
+                _send_keys(client1_sock,"g")
+                time.sleep(0.85)
+                client_gui = LOGS_DIR / "client_gui_launcher.ppm"
+                if client_gui.exists():
+                    client_gui.unlink()
+                with socket.create_connection(("127.0.0.1", args.gui_monitor_port+1), timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {client_gui.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.7)
+                    try:
+                        hmp=mon.recv(8192).decode("utf-8",errors="replace")
+                        if "Error" in hmp or "error" in hmp:
+                            raise RuntimeError("Client GUI screendump HMP failure: "+hmp[-200:])
+                    except socket.timeout:
+                        pass
+                data = client_gui.read_bytes()
+                if len(data)<100000 or not data.startswith(b"P6") or b"\xae\x91\xff" not in data:
+                    raise RuntimeError("UEFI client graphical role launcher was not drawn in GOP")
+                print("[qemu] UEFI CLIENT GUI LAUNCHER PASS: PXE G opt-in / violet GOP pixels",flush=True)
+                # From this point the graphics must remain the sole owner of
+                # the framebuffer across an actual *role -> verify* change.
+                # Firmware Print() diagnostics are captured, not overlaid.
+                _send_keys(client1_sock,"3")
+                time.sleep(1.0)
+                verification_shot=LOGS_DIR/"client_gui_verify_transition.ppm"
+                if verification_shot.exists():
+                    verification_shot.unlink()
+                with socket.create_connection(("127.0.0.1",args.gui_monitor_port+1),timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {verification_shot.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.7)
+                    try:
+                        hmp=mon.recv(8192).decode("utf-8",errors="replace")
+                        if "Error" in hmp or "error" in hmp:
+                            raise RuntimeError("Client GUI transition screenshot failed: "+hmp[-200:])
+                    except socket.timeout:
+                        pass
+                changed=verification_shot.read_bytes()
+                if len(changed)!=len(data) or b"\xae\x91\xff" not in changed:
+                    raise RuntimeError("Role -> verification lost graphical mode")
+                pixels_different=sum(1 for x,y in zip(data,changed) if x!=y)
+                if pixels_different<10000:
+                    raise RuntimeError("Role -> verification produced no distinct graphical screen")
+                print(f"[qemu] GUI CONTINUITY PASS: {pixels_different} changed framebuffer bytes, no CLI handoff",flush=True)
+                _send_keys(client1_sock,"g")
+                _wait_tail(client1_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
+                print("[qemu] PXE GOP -> CONSOLE PASS: G is explicit and consumed",flush=True)
             if args.clients == 2:
-                _wait_tail(client2_stats, "Choice (1-4):", timeout_s=45)
+                _wait_tail(client2_stats, "Choice (1-6):", timeout_s=45)
 
             # Client(s): restore from network stream.
-            _send_keys(client1_sock, "3")
+            if not args.gui_probe:
+                _send_keys(client1_sock, "3")
             if client2_sock is not None:
                 _send_keys(client2_sock, "3")
+            _wait_tail(client1_stats, "Choose 1 or 2 (explicit", timeout_s=45)
+            _send_keys(client1_sock, "2")  # VERIFY read-back on client 1.
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Choose 1 or 2 (explicit", timeout_s=45)
+                _send_keys(client2_sock, "1")
+
+            # V1 boot audit is an explicit separate, read-only post-copy
+            # decision. In a two-client run, exercise it on client 2 (the
+            # synthetic image has no Windows GPT, so it must report an audit
+            # error WITHOUT changing the independent clone/Flush outcome).
+            _wait_tail(client1_stats, "Post-restore boot audit:", timeout_s=45)
+            _send_keys(client1_sock, "1")  # skip for verified client 1
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Post-restore boot audit:", timeout_s=45)
+                _send_keys(client2_sock, "2")  # post-copy read-only audit
+            _wait_tail(client1_stats, "Network receiver storage engine:", timeout_s=45)
+            _send_keys(client1_sock, "2" if args.async_client1 else "1")
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Network receiver storage engine:", timeout_s=45)
+                _send_keys(client2_sock, "1")
+
+            # Each named PXE receiver explicitly enters identity BEFORE
+            # authorizing any destructive target disk. No automatic hostname.
+            _wait_tail(client1_stats, "Client hostname (for example LAB-01)", timeout_s=45)
+            _send_keys(client1_sock, "LAB-01\r")
+            _wait_tail(client1_stats, "CLIENT_NAME_SELECTED=LAB-01", timeout_s=45)
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Client hostname (for example LAB-01)", timeout_s=45)
+                _send_keys(client2_sock, "LAB-02\r")
+                _wait_tail(client2_stats, "CLIENT_NAME_SELECTED=LAB-02", timeout_s=45)
 
             # Client(s): choose target disk.
             _wait_tail(client1_stats, "Choice (press 0-", timeout_s=45)
-            _send_keys(client1_sock, "1")
+            _send_keys(client1_sock, _match_unique_virtual_disk(client1_stats, dest1_img.stat().st_size))
             if client2_sock is not None:
                 _wait_tail(client2_stats, "Choice (press 0-", timeout_s=45)
-                _send_keys(client2_sock, "1")
+                _send_keys(client2_sock, _match_unique_virtual_disk(client2_stats, dest2_img.stat().st_size))
+
+            # Destructive target confirmation is intentionally separate from
+            # selecting the disk number; never bypass this in firmware.
+            _wait_tail(client1_stats, "Press uppercase W to authorize", timeout_s=45)
+            if args.gui_probe:
+                # An unknown physical disk is RED and write-disabled in GOP.
+                # G is required to expose the true UEFI device path first.
+                _send_keys(client1_sock,"g")
+                time.sleep(0.7)
+                erase_gui=LOGS_DIR/"client_gui_erase.ppm"
+                if erase_gui.exists():
+                    erase_gui.unlink()
+                with socket.create_connection(("127.0.0.1", args.gui_monitor_port+1), timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {erase_gui.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.7)
+                    try:
+                        hmp=mon.recv(8192).decode("utf-8",errors="replace")
+                        if "Error" in hmp or "error" in hmp:
+                            raise RuntimeError("Client erase view HMP failure: "+hmp[-200:])
+                    except socket.timeout:
+                        pass
+                data=erase_gui.read_bytes()
+                if len(data)<100000 or not data.startswith(b"P6"):
+                    raise RuntimeError("No UEFI graphical target-review screen")
+                # Red indicates the W authorization is intentionally blocked
+                # by missing model/serial; violet is normal verified identity.
+                blocked=b"\xfa\x71\x7b" in data
+                known=b"\xae\x91\xff" in data
+                if not (blocked or known):
+                    raise RuntimeError("Unsafe/unknown GUI confirmation palette")
+                print("[qemu] TARGET GUI PASS: "+("UNKNOWN-DISK BLOCKED" if blocked else "IDENTIFIED-DISK W") ,flush=True)
+                _send_keys(client1_sock,"g")
+                _wait_tail(client1_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
+                if blocked:
+                    _wait_tail(client1_stats,"DISK IDENTITY INCOMPLETE: hardware path",timeout_s=15)
+            _send_keys(client1_sock, "W")
+            if client2_sock is not None:
+                _wait_tail(client2_stats, "Press uppercase W to authorize", timeout_s=45)
+                _send_keys(client2_sock, "W")
 
             # If UDP4 is missing, clients will error out immediately.
             for stats in [client1_stats, client2_stats] if args.clients == 2 else [client1_stats]:
@@ -873,6 +1122,32 @@ def main() -> int:
 
             # Server: enter server mode.
             _send_keys(server_sock, "4")
+            _wait_tail(server_stats, "Choose 1 or 2 (explicit", timeout_s=45)
+            if args.gui_probe:
+                # Server text-safe startup; inspect source wizard only after
+                # an explicit G, then use G to resume visible CLI automation.
+                _send_keys(server_sock,"g")
+                time.sleep(0.75)
+                server_wizard = LOGS_DIR / "server_gui_source_wizard.ppm"
+                if server_wizard.exists():
+                    server_wizard.unlink()
+                with socket.create_connection(("127.0.0.1", args.gui_monitor_port), timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {server_wizard.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.7)
+                    try:
+                        hmp = mon.recv(8192).decode("utf-8", errors="replace")
+                        if "Error" in hmp or "error" in hmp:
+                            raise RuntimeError("UEFI server wizard screendump failed: " + hmp[-200:])
+                    except socket.timeout:
+                        pass
+                frame = server_wizard.read_bytes()
+                if len(frame) < 100000 or not frame.startswith(b"P6") or b"\x57\xe0\xd9" not in frame:
+                    raise RuntimeError("Server preflight wizard is missing cyan role-specific GOP pixels")
+                print("[qemu] UEFI SERVER SOURCE WIZARD PASS: cyan role-specific GOP", flush=True)
+                _send_keys(server_sock,"g")
+                _wait_tail(server_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
+            _send_keys(server_sock, "2")
 
             # Server: pick volume.
             _wait_tail(server_stats, "Choice (press 0-", timeout_s=45)
@@ -891,14 +1166,140 @@ def main() -> int:
             )
             if marker != "Press 'S'":
                 raise RuntimeError("Server could not start UDP4 (UEFI Network Stack likely disabled)")
-            _send_keys(server_sock, "s")
 
-            # Wait for completion or timeout.
-            while time.time() - start_ts < args.timeout:
-                c1_done = _tail_has(client1_stats, "End of stream received")
-                c2_done = True if args.clients == 1 else _tail_has(client2_stats, "End of stream received")
-                if c1_done and c2_done:
+            if args.gui_probe:
+                # Opening a REAL EFI framebuffer dashboard must not kill DHCP,
+                # TFTP, READY or the native CLI used for destructive approval.
+                # UART output intentionally stops when graphics owns GOP.
+                # Therefore UI_MODE=GRAPHIC_FIRST_G is NOT observable in
+                # serial output when the transition succeeds. Only verify
+                # actual firmware-rendered graphics, never a print marker.
+                _send_keys(server_sock, "g")
+                screenshot = LOGS_DIR / "server_gui.ppm"
+                image = b""
+                for attempt in range(32):
+                    if screenshot.exists():
+                        screenshot.unlink()
+                    with socket.create_connection(("127.0.0.1", args.gui_monitor_port), timeout=5) as mon:
+                        mon.settimeout(5)
+                        mon.sendall(f"screendump {screenshot.resolve()}\n".encode("utf-8"))
+                        time.sleep(0.24)
+                        try:
+                            reply=mon.recv(8192).decode("utf-8",errors="replace")
+                            if "Error" in reply or "error" in reply:
+                                raise RuntimeError(f"HMP screendump error: {reply[-250:]}")
+                        except socket.timeout:
+                            pass
+                    if screenshot.exists() and screenshot.stat().st_size >= 100_000:
+                        image = screenshot.read_bytes()
+                        if image.startswith(b"P6") and b"\x57\xe0\xd9" in image:
+                            break
+                    time.sleep(0.36)
+                else:
+                    raise RuntimeError(
+                        "UEFI server never rendered verified TITAN cyan GOP "
+                        "pixels in 32 framebuffer snapshots; CLI cannot pass")
+                print(f"[qemu] GOP UI PASS: firmware display screenshot {screenshot.stat().st_size} bytes",flush=True)
+                # Inspect an actual non-default tab: the image library is
+                # generated from EFI_FILE_INFO of the selected source volume.
+                _send_keys(server_sock, "4")
+                time.sleep(0.7)
+                library_shot = LOGS_DIR / "server_gui_images.ppm"
+                if library_shot.exists():
+                    library_shot.unlink()
+                with socket.create_connection(("127.0.0.1", args.gui_monitor_port), timeout=5) as mon:
+                    mon.settimeout(5)
+                    mon.sendall(f"screendump {library_shot.resolve()}\n".encode("utf-8"))
+                    time.sleep(0.9)
+                    try:
+                        reply = mon.recv(8192).decode("utf-8", errors="replace")
+                        if "Error" in reply or "error" in reply:
+                            raise RuntimeError(f"Image catalog screenshot failed: {reply[-250:]}")
+                    except socket.timeout:
+                        pass
+                if not library_shot.is_file() or library_shot.stat().st_size != screenshot.stat().st_size:
+                    raise RuntimeError("No valid image catalog screenshot from GOP")
+                images_frame = library_shot.read_bytes()
+                different = sum(a != b for a, b in zip(images_frame, image))
+                if different < 3000:
+                    raise RuntimeError("Image-library tab did not repaint firmware GOP framebuffer")
+                catalog = re.search(r"GUI_IMAGE_CATALOG count=(\d+)", server_log.read_text(encoding="utf-8",errors="ignore"))
+                if catalog is None or int(catalog.group(1)) < 1:
+                    raise RuntimeError("No real .img catalogue discovered from EFI filesystem")
+                print(f"[qemu] GOP IMAGE LIBRARY PASS: {catalog.group(1)} source images, {different} changed screenshot bytes", flush=True)
+                _send_keys(server_sock, "g")
+                _wait_tail(server_stats, "GUI_EXIT_CONSOLE", timeout_s=10)
+
+            # Negative safety proof on real UEFI firmware: even if both clients
+            # are already READY, a quorum of nine can never be satisfied by the
+            # two provisioned VMs. S MUST refuse to transmit.
+            _send_keys(server_sock, "n")
+            _wait_tail(server_stats, "Required ready client count (1-128), then Enter:", timeout_s=15)
+            _send_keys(server_sock, "9\r")
+            _wait_tail(server_stats, "REQUIRED_READY=9", timeout_s=15)
+            _send_keys(server_sock, "s")
+            _wait_tail(server_stats, "WAITING_FOR_READY active=", timeout_s=15)
+            print("[qemu] PASS: firmware refused multicast below READY quorum", flush=True)
+
+            # PXE/DHCP are active; now configure actual receiver quorum and
+            # await both RX pumps and registered READY heartbeats.
+            _send_keys(server_sock, "n")
+            _wait_tail(server_stats, "Required ready client count (1-128), then Enter:", timeout_s=15)
+            _send_keys(server_sock, str(args.clients) + "\r")
+            _wait_tail(server_stats, f"REQUIRED_READY={args.clients}", timeout_s=15)
+
+            ready_marker = "Waiting for stream (Calibration Mode or Real Stream)..."
+            _wait_tail(client1_stats, ready_marker, timeout_s=75)
+            if args.clients == 2:
+                _wait_tail(client2_stats, ready_marker, timeout_s=75)
+
+            ready_count_marker = f"READY_ACTIVE={args.clients} REQUIRED={args.clients}"
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                _send_keys(server_sock, "r")
+                try:
+                    _wait_tail(server_stats, ready_count_marker, timeout_s=1.0)
                     break
+                except TimeoutError:
+                    continue
+            else:
+                raise TimeoutError(f"Server never registered {args.clients} READY clients")
+
+            print("[qemu] DHCP active and all UEFI READY clients registered; sending", flush=True)
+            _send_keys(server_sock, "s")
+            _wait_tail(server_stats, "PROVISION_NAME_REGISTERED", timeout_s=20)
+            _wait_tail(server_stats, "READY_QUORUM_OK=", timeout_s=15)
+
+            # Do not terminate the virtual machines at EOF. The firmware
+            # still has to commit its final disk buffer, verify the declared
+            # expanded byte count, FlushBlocks, and publish receiver progress.
+            # Even when earlier disk writes happen, require final FlushBlocks
+            # and receiver-confirmed exact bytes before accepting success.
+            full_hash_key_sent = False
+            while time.time() - start_ts < args.timeout:
+                if (client2_sock is not None and not full_hash_key_sent
+                        and _tail_has(client2_stats, "BOOT_FORENSIC_FULL_DISK_PROMPT:")):
+                    _send_keys(client2_sock, "h")  # Read-only full 24 MiB hashing
+                    full_hash_key_sent = True
+                c1_done = (_tail_has(client1_stats, "CLONING COMPLETE.")
+                           and _tail_has(client1_stats, "PROVISION_JOB_STAGED name=LAB-01")) and _tail_has(client1_stats, "NETWORK_READBACK_MATCH_RECEIVED_BYTES")
+                c2_done = True if args.clients == 1 else (
+                    _tail_has(client2_stats, "CLONING COMPLETE.")
+                    and _tail_has(client2_stats, "PROVISION_JOB_STAGED name=LAB-02")
+                    and _tail_has(client2_stats, "BOOT_AUDIT_POST_RESTORE=")
+                    and _tail_has(client2_stats, "BOOT_FORENSIC_FULL_DISK_SHA256=")
+                )
+                if c1_done and c2_done:
+                    server_log_text = server_log.read_text(encoding="utf-8", errors="ignore")
+                    enrolled = list(dict.fromkeys(re.findall(
+                        r"READY_REGISTERED (\d+\.\d+\.\d+\.\d+)", server_log_text
+                    )))
+                    flushed = [
+                        ip for ip in enrolled[: args.clients]
+                        if _fleet_station_progress(server_log_text, ip)["flushed"]
+                    ]
+                    if len(flushed) == args.clients:
+                        break
 
                 p_done = server_p.poll() is not None and client1_p.poll() is not None
                 if args.clients == 2 and client2_p is not None:
@@ -911,6 +1312,8 @@ def main() -> int:
 
     finally:
         stop_evt.set()
+        if loss_bridge is not None:
+            loss_bridge.close()
         if server_sock is not None:
             try:
                 server_sock.close()
@@ -954,11 +1357,127 @@ def main() -> int:
     dst2_hash = _sha256(dest2_img) if args.clients == 2 else ""
 
     integrity_ok = (src_hash == dst1_hash) and (True if args.clients == 1 else src_hash == dst2_hash)
+    forensic_full_digest = ""
+    if args.clients == 2:
+        forensic_logs = client2_log.read_text(encoding="utf-8", errors="ignore")
+        matches = re.findall(r"BOOT_FORENSIC_FULL_DISK_SHA256=([0-9a-f]{64})", forensic_logs)
+        forensic_full_digest = matches[-1] if matches else ""
+    forensic_full_ok = (args.clients == 1 or forensic_full_digest == src_hash)
+    # The 24MiB QEMU fixture is synthetic RAW, not a GPT disk.  Its
+    # post-restore GPT failure is expected; the deep ESP walker must fail
+    # closed instead of dereferencing stale firmware partition handles.
+    with source_img.open("rb") as image_fp:
+        image_fp.seek(512)
+        raw_fixture_without_gpt = image_fp.read(8) != b"EFI PART"
+    forensic_preflight_safe = (
+        args.clients == 1
+        or not raw_fixture_without_gpt
+        or "BOOT_FORENSIC_DEEP_SKIPPED_INVALID_GPT" in forensic_logs
+    )
+    # A firmware-owned UDP4 receive token must be canceled before the
+    # application frees its event notification context, otherwise OVMF can
+    # fault later in the provisioning or read-only audit path.
+    rx_teardown_ok = all(
+        "RX_TEARDOWN_OK" in p.read_text(encoding="utf-8", errors="ignore")
+        for p in ([client1_log] + ([client2_log] if args.clients == 2 else []))
+    )
+
+    # The native UEFI client must not accept an unqualified EOF.
+    # This test uses a raw image; its expanded byte count is its file length.
+    expected_stream_marker = f"STREAM_EXPECTED_BYTES={source_img.stat().st_size}"
+    contract_clients = [client1_log] + ([client2_log] if args.clients == 2 else [])
+    stream_length_announced = all(
+        expected_stream_marker in path.read_text(encoding="utf-8", errors="ignore")
+        for path in contract_clients
+    )
     logs_ok = not server_scan["errors"] and not client1_scan["errors"] and (True if args.clients == 1 else not client2_scan["errors"])
-    success = (run_error is None) and integrity_ok and logs_ok
+    firmware_client1 = client1_log.read_text(encoding="utf-8", errors="ignore")
+    async_state = (
+        "ACTIVE" if "BLOCKIO2_MODE=ACTIVE" in firmware_client1 else
+        "FALLBACK" if "BLOCKIO2_MODE=UNAVAILABLE fallback SYNC" in firmware_client1 else
+        "SYNC" if "BLOCKIO2_MODE=SYNC" in firmware_client1 else "UNKNOWN"
+    )
+    async_ok = (
+        not args.async_client1 or (
+            "STORAGE_REQUEST=ASYNC_OPT_IN" in firmware_client1 and
+            async_state in ("ACTIVE", "FALLBACK") and
+            (async_state != "ACTIVE" or
+             ("ASYNC_WRITE_SUBMITTED" in firmware_client1 and
+              "ASYNC_WRITE_COMMITTED" in firmware_client1))
+        )
+    )
+    zero_marker_ok = not args.sparse_image or (
+        "SERVER_ZERO_RUN_V2" in server_log.read_text(encoding="utf-8", errors="ignore")
+        and all("RECEIVER_ZERO_RUN_V2" in path.read_text(encoding="utf-8", errors="ignore")
+                for path in [client1_log] + ([client2_log] if args.clients == 2 else []))
+    )
+    # The old 8MiB test could complete without a meaningful extended
+    # stream of disk writes. Require observed in-stream writes strictly
+    # before the end of a >=16MiB image on EACH UEFI receiver.
+    image_mib = source_img.stat().st_size // (1024 * 1024)
+    midstream_writes: dict[str, list[int]] = {}
+    for path in contract_clients:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        midstream_writes[path.stem] = [
+            int(x) for x in re.findall(r"Written\s+(\d+)\s+MiB", text)
+            if 0 < int(x) < image_mib
+        ]
+    midstream_disk_writes_ok = (
+        image_mib < 16 or
+        all(samples for samples in midstream_writes.values())
+    )
+
+    # Verify native UEFI visual evidence from the actual server serial log,
+    # not from a synthetic HTML mock or the server's own TX byte counter.
+    server_text = server_log.read_text(encoding="utf-8", errors="ignore")
+    # The SHA-256 implementation running in actual UEFI firmware must agree
+    # with independent Python hashlib on the RAW source image. This is source
+    # preflight evidence, NOT a client-side disk verification or authentication.
+    firmware_digests = re.findall(
+        r"IMAGE_EXPANDED_SHA256=([0-9a-fA-F]{64})", server_text
+    )
+    firmware_source_digest_ok = (
+        len(firmware_digests) == 1
+        and firmware_digests[0].lower() == src_hash.lower()
+    )
+    ready_ips = list(dict.fromkeys(re.findall(
+        r"READY_REGISTERED (\d+\.\d+\.\d+\.\d+)", server_text
+    )))
+    fleet_ui: dict[str, object] = {"clients": {}, "has_progress": False}
+    for ip in ready_ips[: args.clients]:
+        fleet_ui["clients"][ip] = _fleet_station_progress(server_text, ip)
+    fleet_ui["has_progress"] = (
+        "FLEET WRITE PROGRESS:" in server_text
+        and len(fleet_ui["clients"]) == args.clients
+        and all(station["samples"] > 0 and station["max_percent"] > 0
+                and station["monotonic"] and len(station["registered_name"]) == 1
+                for station in fleet_ui["clients"].values())
+    )
+    fleet_ui["has_flushed_receipts"] = (
+        len(fleet_ui["clients"]) == args.clients
+        and all(station["flushed"] for station in fleet_ui["clients"].values())
+    )
+    fault_evidence = loss_bridge.evidence() if loss_bridge is not None else {}
+    fault_ok = loss_bridge is None or (
+        fault_evidence["dropped"] >= 256 and fault_evidence["head_markers"] > 0
+        and fault_evidence["eof_dropped"] == 2 and not fault_evidence["error"]
+        and "REPLAY_WINDOW_HOLD" in server_text
+        and "REPLAY_ACTIVE_RECOVERY" in server_text)
+    if loss_bridge is not None:
+        print("SILENT_SUFFIX_QEMU_FAULT", fault_evidence, "pass", fault_ok, flush=True)
+    success = (
+        fault_ok and (run_error is None) and integrity_ok and forensic_full_ok
+        and forensic_preflight_safe and rx_teardown_ok and logs_ok
+        and stream_length_announced and firmware_source_digest_ok and zero_marker_ok
+        and midstream_disk_writes_ok and async_ok
+        and fleet_ui["has_progress"]
+        and fleet_ui["has_flushed_receipts"]
+    )
 
     report = {
         "success": success,
+        "fault_injection": fault_evidence,
+        "fault_recovery_ok": fault_ok,
         "error": run_error or "",
         "duration_s": duration_s,
         "qemu": {
@@ -982,11 +1501,28 @@ def main() -> int:
             "client2_qemu_stdout": str(client2_qemu_stdout) if args.clients == 2 else "",
             "client2_qemu_stderr": str(client2_qemu_stderr) if args.clients == 2 else "",
         },
+        "fleet_ui": fleet_ui,
+        "async_disk": {"requested": args.async_client1, "state": async_state,
+                       "observed_submission_completion": async_ok},
+        "midstream_disk_writes": {
+            "observed_on_all_receivers": midstream_disk_writes_ok,
+            "samples_mib": midstream_writes,
+        },
+        "stream_length_contract": {
+            "expected_expanded_bytes": source_img.stat().st_size,
+            "announced_to_all_clients": stream_length_announced,
+        },
         "integrity": {
             "source_sha256": src_hash,
+            "firmware_expanded_source_sha256": firmware_digests[0] if firmware_digests else "",
+            "firmware_digest_matches_source": firmware_source_digest_ok,
             "client1_dest_sha256": dst1_hash,
             "client2_dest_sha256": dst2_hash,
             "match_all": integrity_ok,
+            "client2_full_disk_audit_sha256": forensic_full_digest,
+            "read_only_full_disk_sha_matches_source": forensic_full_ok,
+            "read_only_non_gpt_preflight_failed_closed": forensic_preflight_safe,
+            "all_receivers_udp_rx_quiesced": rx_teardown_ok,
         },
         "counters": {
             "server": {k: v for k, v in server_stats.items() if k != "tail"},
@@ -1006,6 +1542,24 @@ def main() -> int:
     if args.clients == 2:
         print(f"Client2 log: {client2_log}")
     print(f"Integrity match all: {integrity_ok}")
+    print("QEMU_GATE_EVIDENCE", json.dumps({
+        "logs_ok": logs_ok, "server_patterns": server_scan,
+        "client1_patterns": client1_scan, "client2_patterns": client2_scan,
+        "firmware_source_digest_ok": firmware_source_digest_ok,
+        "forensic_full_ok": forensic_full_ok, "rx_teardown_ok": rx_teardown_ok,
+        "stream_length_announced": stream_length_announced,
+        "zero_marker_ok": zero_marker_ok, "midstream_disk_writes_ok": midstream_disk_writes_ok,
+        "async_ok": async_ok, "fault_ok": fault_ok, "run_error": run_error,
+    }), flush=True)
+    if not success:
+        for path in [server_log] + contract_clients:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            diagnostic = [line for line in lines if re.search(
+                r"REPLAY_|TX_(?:PIPE|RETRY|FORWARD|SUBMIT)|NET_REPAIR_5S|BATCH_REPAIR_5S|NET_PERF_5S|CLIENT_PRESSURE_5S|CLIENT_REPAIR_TIMING_5S|STREAM_RECOVERY|STREAM_ABORT|DISK_FLUSHED|CLONING COMPLETE|\bERROR\b|\bFAIL\b", line, re.I)]
+            print("QEMU_FAILURE_TAIL", path, flush=True)
+            for line in diagnostic[-35:]:
+                print(line, flush=True)
+    print(f"UEFI per-client fleet progress: {fleet_ui}")
 
     return 0 if success else 1
 

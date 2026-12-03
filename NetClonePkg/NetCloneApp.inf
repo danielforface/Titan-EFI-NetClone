@@ -8,6 +8,9 @@
 
 [Sources]
   NetCloneApp.c
+  NetCloneServerGui.c
+  NetCloneBootAudit.c
+  NetCloneBootForensics.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -17,6 +20,7 @@
   BaseMemoryLib
   CompilerIntrinsicsLib
   UefiApplicationEntryPoint
+  PrintLib
   UefiLib
   UefiBootServicesTableLib
   UefiRuntimeServicesTableLib
@@ -26,14 +30,19 @@
 [Protocols]
   gEfiBlockIoProtocolGuid
   gEfiBlockIo2ProtocolGuid
+  gEfiDiskInfoProtocolGuid
+  gEfiNvmExpressPassThruProtocolGuid
   gEfiDhcp4ProtocolGuid
   gEfiDhcp4ServiceBindingProtocolGuid
   gEfiLoadedImageProtocolGuid
   gEfiPciIoProtocolGuid
   gEfiGraphicsOutputProtocolGuid
+  gEfiSimplePointerProtocolGuid
+  gEfiAbsolutePointerProtocolGuid
   gEfiIp4Config2ProtocolGuid
   gEfiPxeBaseCodeProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
+  gEfiPartitionInfoProtocolGuid
   gEfiSimpleNetworkProtocolGuid
   gEfiUdp4ServiceBindingProtocolGuid
   gEfiUdp4ProtocolGuid
@@ -41,3 +50,10 @@
 [Guids]
   gEfiFileInfoGuid
   gEfiPartTypeUnusedGuid
+  gEfiPartTypeSystemPartGuid
+  gEfiGlobalVariableGuid
+  gEfiDiskInfoAhciInterfaceGuid
+  gEfiDiskInfoIdeInterfaceGuid
+  gEfiDiskInfoUsbInterfaceGuid
+  gEfiDiskInfoScsiInterfaceGuid
+  gEfiFileSystemInfoGuid

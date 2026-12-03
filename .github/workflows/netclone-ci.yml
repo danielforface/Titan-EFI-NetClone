@@ -1,0 +1,331 @@
+name: NetClone CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Push and PR events for the same branch must not consume duplicate runners.
+# A newer commit invalidates previous build and QEMU results anyway.
+concurrency:
+  group: netclone-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  python-transport:
+    name: Transport protocol tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python syntax validation
+        run: python -m compileall -q server tests setup_env.py test_runner.py
+      - name: Deterministic transport and safety tests
+        run: python -m unittest discover -s tests -v
+      - name: Validate Windows provisioning PowerShell script syntax
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $files = @('windows/provisioning/Install-TitanProvisioning.ps1', 'windows/provisioning/Apply-TitanIdentity.ps1')
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -ne 0) { throw ("PowerShell syntax failed: $f - " + ($errors | Out-String)) }
+          }
+          Write-Host "TITAN_WINDOWS_AGENT_PARSE_PASS"
+      - name: Native 128-client adaptive flow governor tests
+        if: runner.os == 'Linux'
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/governor_native.c -o /tmp/netclone-governor
+          /tmp/netclone-governor
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/perf_telemetry_native.c -o /tmp/netclone-perf
+          /tmp/netclone-perf
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/fastpath_native.c -o /tmp/netclone-fastpath
+          /tmp/netclone-fastpath
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/bottleneck_native.c -o /tmp/netclone-bottleneck
+          /tmp/netclone-bottleneck
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/pacer_budget_native.c -o /tmp/netclone-pacer-budget
+          /tmp/netclone-pacer-budget
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/capture_name_native.c -o /tmp/netclone-capture-name
+          /tmp/netclone-capture-name
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/capture_plan_native.c -o /tmp/netclone-capture-plan
+          /tmp/netclone-capture-plan
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/repair_schedule_native.c -o /tmp/netclone-repair-schedule
+          /tmp/netclone-repair-schedule
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/replay_window_native.c -o /tmp/netclone-replay-window
+          /tmp/netclone-replay-window
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/governor_repair_storm_native.c -o /tmp/netclone-gov-storm
+          /tmp/netclone-gov-storm
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/field_pacing_native.c -o /tmp/netclone-field-pacing
+          /tmp/netclone-field-pacing
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/governor_observed_native.c -o /tmp/netclone-governor-observed
+          /tmp/netclone-governor-observed
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/group_repair_native.c -o /tmp/netclone-group-repair
+          /tmp/netclone-group-repair
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/batch_repair_native.c -o /tmp/netclone-batch-repair
+          /tmp/netclone-batch-repair
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/tx_ledger_native.c -o /tmp/netclone-tx-ledger
+          /tmp/netclone-tx-ledger
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/tx_pipeline_native.c -o /tmp/netclone-tx-pipeline
+          /tmp/netclone-tx-pipeline
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/tx_window_native.c -o /tmp/netclone-tx-window
+          /tmp/netclone-tx-window
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/stream_contract_native.c -o /tmp/netclone-stream-contract
+          /tmp/netclone-stream-contract
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/sparse_eof_native.c -o /tmp/netclone-sparse-eof
+          /tmp/netclone-sparse-eof
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/boot_audit_native.c -o /tmp/netclone-boot-audit
+          /tmp/netclone-boot-audit
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/boot_forensics_native.c -o /tmp/netclone-boot-forensics
+          /tmp/netclone-boot-forensics
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/provision_native.c -o /tmp/netclone-provision
+          /tmp/netclone-provision
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/image_manifest_native.c -o /tmp/netclone-manifest
+          /tmp/netclone-manifest
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/hardware_policy_native.c -o /tmp/netclone-hardware-policy
+          /tmp/netclone-hardware-policy
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/restore_guard_native.c -o /tmp/netclone-restore-guard
+          /tmp/netclone-restore-guard
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/verification_policy_native.c -o /tmp/netclone-verify-policy
+          /tmp/netclone-verify-policy
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/zero_run_native.c -o /tmp/netclone-zero-run
+          /tmp/netclone-zero-run
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/pxe_boot_native.c -o /tmp/netclone-pxe-boot
+          /tmp/netclone-pxe-boot
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/async_buffer_native.c -o /tmp/netclone-async-buffer
+          /tmp/netclone-async-buffer
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/server_gui_model_native.c -o /tmp/netclone-server-gui
+          /tmp/netclone-server-gui
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/gui_keymap_native.c -o /tmp/netclone-gui-keymap
+          /tmp/netclone-gui-keymap
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/gui_damage_model_native.c -o /tmp/netclone-gop-plan
+          /tmp/netclone-gop-plan
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/gui_damage_native.c -o /tmp/netclone-gop-damage
+          /tmp/netclone-gop-damage
+      - name: Native per-client progress and 50/128 station dashboard math
+        if: runner.os == 'Linux'
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/progress_native.c -o /tmp/netclone-progress
+          /tmp/netclone-progress
+
+  uefi-edk2-build:
+    name: EDK II X64 RELEASE GCC5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install EDK II toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git python3 python3-setuptools uuid-dev nasm acpica-tools
+      - name: Checkout pinned EDK II
+        run: |
+          git clone --depth 1 --branch edk2-stable202505 https://github.com/tianocore/edk2.git "$RUNNER_TEMP/edk2"
+          git -C "$RUNNER_TEMP/edk2" submodule update --init --recursive --depth 1
+      - name: Build EDK II BaseTools and NetCloneApp.efi
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C "$RUNNER_TEMP/edk2/BaseTools" -j 2
+          cp -a NetClonePkg "$RUNNER_TEMP/edk2/NetClonePkg"
+          export WORKSPACE="$RUNNER_TEMP/edk2"
+          export PACKAGES_PATH="$WORKSPACE"
+          cd "$WORKSPACE"
+          # EDK II edksetup.sh references unset optional env variables.
+          set +u
+          source edksetup.sh BaseTools
+          set -u
+          build -a X64 -p NetClonePkg/NetClonePkg.dsc -b RELEASE -t GCC5 -n 2
+          cp Build/NetClonePkg/RELEASE_GCC5/X64/NetCloneApp.efi "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
+          file "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
+          sha256sum "$GITHUB_WORKSPACE/NetCloneApp-CI.efi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: NetCloneApp-CI.efi
+          if-no-files-found: error
+          retention-days: 14
+
+  qemu-uefi-e2e:
+    name: QEMU OVMF two-client byte-exact restore
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: .
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+      - name: Prepare disposable test disks
+        run: |
+          cp NetCloneApp-CI.efi NetCloneApp.efi
+          python setup_env.py --source-mb 24 --dest-mb 24
+      - name: Two-client multicast restore and source/destination SHA-256 comparison
+        run: |
+          python test_runner.py --no-build --clients 2 --timeout 180 --gui-probe
+          cp virtual_lab/report.json virtual_lab/report_raw.json
+          cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_raw.txt
+          cp virtual_lab/logs/client_log.txt virtual_lab/logs/client_raw.txt
+          cp virtual_lab/logs/client2_log.txt virtual_lab/logs/client2_raw.txt
+          # Regenerate disposable QEMU FAT staging and OVMF VARS between
+          # scenarios. QEMU #204: an old VVFAT boot attempt returned Load Error
+          # then fell through to PXE before TITAN's main() even ran.
+          python setup_env.py --source-mb 24 --dest-mb 24
+          python test_runner.py --no-build --clients 2 --timeout 180 --sparse-image --async-client1
+          cp virtual_lab/report.json virtual_lab/report_sparse.json
+          cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_sparse.txt
+          python setup_env.py --source-mb 24 --dest-mb 24
+          python test_runner.py --no-build --clients 1 --timeout 180
+          cp virtual_lab/report.json virtual_lab/report_one_client.json
+          grep -q 'STREAM_TRANSPORT=UNICAST_SINGLE' virtual_lab/logs/server_log.txt
+          grep -q 'TRANSFER_GRANT_RECEIVED' virtual_lab/logs/client_log.txt
+          cp virtual_lab/logs/server_log.txt virtual_lab/logs/server_unicast.txt
+          cp virtual_lab/logs/client_log.txt virtual_lab/logs/client_unicast.txt
+          # Prove asynchronous data path really ran; serial fallback alone
+          # must not accidentally qualify a change to the new pipeline.
+          python - <<'PY'
+          import pathlib, re
+          header = pathlib.Path("NetClonePkg/NetCloneUdpTxPipeline.h").read_text()
+          max_capacity = int(re.search(r"(?m)^#define NC_TX_PIPE_DEPTH (\d+)u$", header).group(1))
+          for name in ("server_raw.txt", "server_sparse.txt", "server_unicast.txt"):
+              log = (pathlib.Path("virtual_lab/logs") / name).read_text(errors="replace")
+              active = re.findall(r"TX_PIPE_ACTIVE depth=(\d+)", log)
+              assert len(active) == 1, (name, "missing or ambiguous pipeline activation", active)
+              results = re.findall(r"TX_PIPE_RESULT submitted=(\d+) completed=(\d+) maxActive=(\d+) backpressureUs=(\d+) polls=(\d+) windowPeak=(\d+) windowFinal=(\d+) backoffs=(\d+) capacity=(\d+) status=Success\b", log)
+              assert len(results) == 1, (name, "missing or ambiguous successful terminal ledger", results)
+              sent, done, pending, wait, polls, peak, final, backoffs, capacity = map(int, results[0])
+              assert 4 <= capacity <= max_capacity and capacity == int(active[0]), (name, "capacity mismatch", capacity, active)
+              assert sent > 0 and sent == done and 0 <= pending <= peak <= capacity and 1 <= final <= peak, (name, "invalid ledger/window", results)
+              assert "TX_PIPE_UNAVAILABLE" not in log and "FATAL_TX_PIPE_UNDRAINED" not in log, (name, "fallback or unsafe drain")
+              print("TX_PIPE_QEMU_PASS", name, "submitted", sent, "max_active", pending, "capacity", capacity, "window_peak", peak)
+          PY
+          # Explain speed using actual firmware counters, not theoretical PHY.
+          # The analysis is observation-only and does not relax integrity gates.
+          python tools/diagnose_bottleneck.py virtual_lab/logs/server_raw.txt virtual_lab/logs/server_sparse.txt virtual_lab/logs/server_unicast.txt --output virtual_lab/bottleneck_diagnosis.json
+          # Independent read-only source-image evidence; never selects a
+          # destructive target or triggers a multicast network transfer.
+          python setup_env.py --source-mb 24 --dest-mb 24
+          python virtual_lab/image_hash_probe.py
+      - name: Upload QEMU report and text logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetClone-QEMU-Diagnostics
+          path: |
+            virtual_lab/report.json
+            virtual_lab/report_raw.json
+            virtual_lab/report_sparse.json
+            virtual_lab/report_one_client.json
+            virtual_lab/report_image_hash.json
+            virtual_lab/bottleneck_diagnosis.json
+            virtual_lab/logs/*.txt
+            virtual_lab/logs/*.ppm
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Bound synthetic QEMU captures on failure
+        if: failure()
+        run: python tools/bounded_pcap.py virtual_lab/logs /tmp/titan-bounded-pcap
+      - name: Upload bounded Ethernet packet captures on QEMU failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetClone-Failed-Network-PCAPs
+          path: /tmp/titan-bounded-pcap/
+          if-no-files-found: ignore
+          retention-days: 1
+
+  qemu-silent-suffix:
+    name: QEMU silent suffix + lost EOF byte-exact recovery
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: .
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+      - name: Two-client silent suffix and EOF fault injection
+        run: |
+          cp NetCloneApp-CI.efi NetCloneApp.efi
+          python setup_env.py --source-mb 64 --dest-mb 64
+          python test_runner.py --no-build --clients 2 --timeout 360 --silent-suffix-fault
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NetClone-QEMU-Silent-Suffix
+          path: |
+            virtual_lab/report.json
+            virtual_lab/logs/*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Bound synthetic QEMU captures on failure
+        if: failure()
+        run: python tools/bounded_pcap.py virtual_lab/logs /tmp/titan-bounded-pcap
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: NetClone-QEMU-Silent-Suffix-PCAP
+          path: /tmp/titan-bounded-pcap/
+          if-no-files-found: ignore
+          retention-days: 1
+
+
+  qemu-capture-capacity:
+    name: QEMU real capture to smaller FAT32 target
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: .
+      - name: Install QEMU and FAT32 tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf dosfstools mtools
+      - name: Real UEFI capture and independent expanded SHA-256
+        run: |
+          cp NetCloneApp-CI.efi NetCloneApp.efi
+          python setup_env.py --source-mb 24 --dest-mb 24
+          python virtual_lab/capture_capacity_probe.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NetClone-QEMU-Capture
+          path: |
+            virtual_lab/report_capture.json
+            virtual_lab/logs/capture_*.txt
+          if-no-files-found: ignore
+          retention-days: 14
