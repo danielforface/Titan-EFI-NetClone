@@ -241,14 +241,17 @@ jobs:
             virtual_lab/logs/*.ppm
           if-no-files-found: ignore
           retention-days: 14
-      - name: Upload full Ethernet packet captures on QEMU failure
+      - name: Bound synthetic QEMU captures on failure
+        if: failure()
+        run: python tools/bounded_pcap.py virtual_lab/logs /tmp/titan-bounded-pcap
+      - name: Upload bounded Ethernet packet captures on QEMU failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: NetClone-Failed-Network-PCAPs
-          path: virtual_lab/logs/*.pcap
+          path: /tmp/titan-bounded-pcap/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 1
 
   qemu-silent-suffix:
     name: QEMU silent suffix + lost EOF byte-exact recovery
@@ -282,13 +285,16 @@ jobs:
             virtual_lab/logs/*.txt
           if-no-files-found: ignore
           retention-days: 14
+      - name: Bound synthetic QEMU captures on failure
+        if: failure()
+        run: python tools/bounded_pcap.py virtual_lab/logs /tmp/titan-bounded-pcap
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: NetClone-QEMU-Silent-Suffix-PCAP
-          path: virtual_lab/logs/*.pcap
+          path: /tmp/titan-bounded-pcap/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 1
 
 
   qemu-capture-capacity:
