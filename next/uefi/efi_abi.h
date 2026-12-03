@@ -33,7 +33,8 @@ struct bs {
  status(EFIAPI *monotonic)(uint64_t *);
  void *Stall;
  status(EFIAPI *watchdog)(size_t,uint64_t,size_t,const ch16 *);
- void *ConnectController,*DisconnectController,*OpenProtocol,*CloseProtocol,*OpenProtocolInformation,*ProtocolsPerHandle;
+ status(EFIAPI *connect)(handle,handle *,void *,uint8_t);
+ void *DisconnectController,*OpenProtocol,*CloseProtocol,*OpenProtocolInformation,*ProtocolsPerHandle;
  status(EFIAPI *locate_handles)(uint32_t,const guid *,void *,size_t *,handle **);
  status(EFIAPI *locate_protocol)(const guid *,void *,void **);
 };

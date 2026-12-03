@@ -51,7 +51,7 @@ def vm(root,src,dest,mode,efi):
          "-drive",f"if=pflash,format=raw,readonly=on,file={code}","-drive",f"if=pflash,format=raw,file={vars}",
          "-drive",f"if=none,id=boot,format=raw,file=fat:rw:{boot}","-device","virtio-blk-pci,drive=boot,bootindex=1",
          "-drive",f"if=none,id=source,format=raw,readonly=on,file={src}","-device","virtio-blk-pci,drive=source",
-         "-drive",f"if=none,id=target,format=raw,file={dest}","-device","virtio-blk-pci,drive=target",
+         "-drive",f"if=none,id=target,format=raw,cache=writethrough,file={dest}","-device","virtio-blk-pci,drive=target",
          "-chardev",f"socket,id=serial,host=127.0.0.1,port={port},server=on,wait=on","-serial","chardev:serial"]
     con=None; sock=None
     with (root/f"{mode}-qemu.txt").open("wb") as err:
@@ -77,7 +77,14 @@ def vm(root,src,dest,mode,efi):
                 con.wait("REFUSED SAME PHYSICAL DISK",20)
                 return
             con.wait("IMAGE NAME",30);con.send("capture")
+            con.wait("MODE 0=NEW 1=RESUME",30);con.send(1 if mode=="resume" else 0)
             con.wait("TYPE CAPTURE TO AUTHORIZE",30);con.send("CAPTURE")
+            if mode=="interrupted":
+                con.wait("CAPTURE_BYTES=33554432",180)
+                proc.kill();proc.wait(10)
+                return
+            if mode=="resume":
+                con.wait("RESUME_VERIFIED_CHUNKS=",180)
             if mode in ("overwrite","full"):con.wait("CAPTURE_FAILED",180)
             else:con.wait("CAPTURE_COMMITTED SOURCE_SHA256=",220)
             con.wait("DONE - press Enter",20)
@@ -113,6 +120,16 @@ def main():
         again=extract(dest,root,"second")
         assert {p.name:filehash(p).hex() for p in again.iterdir() if p.is_file()}==original
         assert filehash(src).hex()==expected
+        resumed_dest=root/"resumed-target.raw"
+        with resumed_dest.open("wb") as f:f.truncate(64*MIB)
+        run("mkfs.fat","-F","32","-n","CAPTURE",str(resumed_dest))
+        vm(root,src,resumed_dest,"interrupted",efi)
+        assert subprocess.run(["mdir","-i",str(resumed_dest),"::/capture/manifest.tix"],capture_output=True).returncode!=0
+        vm(root,src,resumed_dest,"resume",efi)
+        resumed=Image(extract(resumed_dest,root,"resumed"))
+        assert resumed.verify()==expected
+        assert resumed.entries==im.entries
+        assert filehash(src).hex()==expected
         full=root/"full.raw";fullhash=fixture(full,True);full_dest=root/"full-target.raw"
         with full_dest.open("wb") as f:f.truncate(64*MIB)
         run("mkfs.fat","-F","32","-n","CAPTURE",str(full_dest))
@@ -121,7 +138,7 @@ def main():
         assert subprocess.run(["mdir","-i",str(full_dest),"::/capture/manifest.tix"],capture_output=True).returncode!=0
         r={"qemu_ovmf":True,"source_readonly":True,"source_sha256":expected,"restored_sha256":expected,
            "logical_bytes":SIZE,"destination_bytes":64*MIB,"image":im.stats(),
-           "same_disk_refused":True,"overwrite_refused":True,"insufficient_space_uncommitted":True,
+           "same_disk_refused":True,"overwrite_refused":True,"insufficient_space_uncommitted":True,"interrupted_capture_resume_verified":True,
            "scope":"real UEFI QEMU Block I/O and FAT32; synthetic files, no physical hardware"}
         print("QEMU_NEXT_CAPTURE_PASS",json.dumps(r),flush=True)
         if a.output:a.output.write_text(json.dumps(r,indent=2)+"\n")
