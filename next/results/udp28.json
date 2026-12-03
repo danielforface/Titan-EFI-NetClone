@@ -1,0 +1,13 @@
+{
+  "clients": 28,
+  "groups": 32,
+  "multicast_datagrams": 2304,
+  "actual_datagrams_received": 64512,
+  "injected_erasures": 5376,
+  "duplicates_rejected": 4096,
+  "corrupt_rejected": 3292,
+  "verified_streams": 28,
+  "source_sha256": "0b4a50e182c3a50e1ebd7b08d453b79861b41ca591228f07d9325f8f449e41c7",
+  "seconds": 1.20758959900013,
+  "scope": "localhost sockets; controlled erasure injection; not physical UEFI or link throughput"
+}

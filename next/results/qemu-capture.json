@@ -1,0 +1,25 @@
+{
+  "qemu_ovmf": true,
+  "source_readonly": true,
+  "source_sha256": "a6e318475d05761e9e1c214dcff842c5f4efabdf6b90382a006c699c4cf0e6de",
+  "restored_sha256": "a6e318475d05761e9e1c214dcff842c5f4efabdf6b90382a006c699c4cf0e6de",
+  "logical_bytes": 100663296,
+  "destination_bytes": 67108864,
+  "image": {
+    "expanded": 100663296,
+    "payload": 25267764,
+    "manifest_bytes": 2432,
+    "chunks": 24,
+    "codecs": {
+      "0": 6,
+      "1": 6,
+      "2": 6,
+      "3": 6
+    }
+  },
+  "same_disk_refused": true,
+  "overwrite_refused": true,
+  "insufficient_space_uncommitted": true,
+  "interrupted_capture_resume_verified": true,
+  "scope": "real UEFI QEMU Block I/O and FAT32; synthetic files, no physical hardware"
+}

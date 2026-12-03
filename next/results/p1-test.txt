@@ -1,0 +1,33 @@
+cc -O3 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -c core/titan.c -o build/titan.o
+cc -O3 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -c core/sha256.c -o build/sha256.o
+nm -u build/titan.o build/sha256.o
+
+build/titan.o:
+                 U tn_sha256
+
+build/sha256.o:
+./build/core_test
+core PASS: 680 erasure patterns, SHA-256, CRC32, packet bounds, decoder rejects invalid input
+python3 -m unittest discover -s tests -v
+test_4kn_last_partial_chunk_and_all_zero (test_image.ImageTests.test_4kn_last_partial_chunk_and_all_zero) ... ok
+test_commit_manifest_corrupt (test_image.ImageTests.test_commit_manifest_corrupt) ... ok
+test_corrupt_payload_detected (test_image.ImageTests.test_corrupt_payload_detected) ... ok
+test_decoder_rejects_invalid (test_image.ImageTests.test_decoder_rejects_invalid) ... ok
+test_exact_all_codecs_multipart_and_no_overwrite (test_image.ImageTests.test_exact_all_codecs_multipart_and_no_overwrite) ... ok
+test_missing_part (test_image.ImageTests.test_missing_part) ... ok
+test_resume_corrupt_acknowledged_chunk (test_image.ImageTests.test_resume_corrupt_acknowledged_chunk) ... ok
+test_resume_source_mutation (test_image.ImageTests.test_resume_source_mutation) ... ok
+test_resume_torn_journal_and_orphan_payload (test_image.ImageTests.test_resume_torn_journal_and_orphan_payload) ... ok
+test_sha_reference_and_lz4 (test_image.ImageTests.test_sha_reference_and_lz4) ... ok
+test_unallocated_nonzero_preserved (test_image.ImageTests.test_unallocated_nonzero_preserved) ... ok
+test_valid_hash_but_invalid_coverage (test_image.ImageTests.test_valid_hash_but_invalid_coverage) ... ok
+test_fec_insufficient_then_repair (test_transport.TransportTests.test_fec_insufficient_then_repair) ... ok
+test_isolated_slow_peer_28 (test_transport.TransportTests.test_isolated_slow_peer_28) ... ok
+test_multicast_actual_28 (test_transport.TransportTests.test_multicast_actual_28) ... ok
+test_receiver_wrong_session_duplicate_corrupt (test_transport.TransportTests.test_receiver_wrong_session_duplicate_corrupt) ... ok
+test_multicast_repair_full_image (test_udp_image.UDPImageTest.test_multicast_repair_full_image) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.466s
+
+OK
