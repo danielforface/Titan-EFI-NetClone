@@ -16,6 +16,7 @@ The current GitHub connector used for writing code **cannot change visibility, r
 - **Actions:** least-privilege workflow tokens, no secrets available to untrusted external-fork PR jobs, review permissions on first-time contributors.
 - **Security / Code security:** enable secret scanning, push protection and private vulnerability reporting if available.
 - **General → Pull Requests:** keep auto-merge disabled for the engineering Draft PR until deliberately approved.
-- **Danger Zone → Change repository visibility:** only after the [publication checklist](PUBLICATION-CHECKLIST.md) is complete, change to **Public** and accept GitHub's warnings.
+- **Visibility:** public as of 3 December 2026. Complete the outstanding [publication audit](PUBLICATION-CHECKLIST.md); do not assume historical content is sanitized.
+- **Actions artifacts:** use 1-day retention and capped synthetic packet samples on failures, text reports for evidence, no customer data or disk images. NEXT CI publishes a compact job summary only.
 
 [GitHub's official instructions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility).
