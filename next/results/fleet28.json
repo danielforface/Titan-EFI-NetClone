@@ -1,0 +1,76 @@
+{
+  "clients": 28,
+  "verified": 28,
+  "primary_min": 3,
+  "primary_max": 8,
+  "primary_healthy": [
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8
+  ],
+  "slow_primary": 3,
+  "restarts": 1,
+  "source_sha256": "6c1c1d1068e381964c1dddde3950e1eae6776928c8032fc94cbda911bbad3cce",
+  "metrics": {
+    "data": 1792,
+    "initial_parity": 160,
+    "shared": 60,
+    "unicast": 1153,
+    "feedback": 148,
+    "suppressed": 636,
+    "duplicate": 516,
+    "deferred": 5,
+    "fec_recovered": 457,
+    "blocks": 28,
+    "samples": [
+      {
+        "chunk": 1,
+        "p90_loss": 0.03553921568627451,
+        "next_parity": 7
+      },
+      {
+        "chunk": 5,
+        "p90_loss": 0.035211267605633804,
+        "next_parity": 7
+      }
+    ],
+    "wire_payload_bytes": 4431000
+  },
+  "elapsed_host_seconds": 1.5491603299997223,
+  "image": {
+    "expanded": 8388608,
+    "payload": 2106488,
+    "manifest_bytes": 896,
+    "chunks": 8,
+    "codecs": {
+      "0": 2,
+      "1": 2,
+      "2": 2,
+      "3": 2
+    }
+  }
+}

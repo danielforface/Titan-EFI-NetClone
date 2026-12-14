@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/License-Source--Available%20%7C%20All%20Rights%20Reserved-3b7778?style=flat-square)](LICENSE)
 [![Engineering CI](https://github.com/danielforface/Titan-EFI-NetClone/actions/workflows/netclone-ci.yml/badge.svg?branch=engineering/network-reliability-001)](https://github.com/danielforface/Titan-EFI-NetClone/actions/workflows/netclone-ci.yml)
 
-[Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md) · [Roadmap](docs/ROADMAP.md) · [Safety](docs/OPERATOR-SAFETY.md) · [Contributing](CONTRIBUTING.md)
+[TITAN NEXT](docs/NEXT.md) · [Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md) · [Roadmap](docs/ROADMAP.md) · [Safety](docs/OPERATOR-SAFETY.md) · [Contributing](CONTRIBUTING.md)
 </div>
 
 ---
@@ -45,6 +45,18 @@ TITAN moves disk imaging, PXE boot services and receiver coordination into a **s
 
 > [!NOTE]
 > **Default branch vs. development:** `main` currently retains a bootstrap code baseline. Most advanced functionality above is under active work in [Draft PR #1](https://github.com/danielforface/Titan-EFI-NetClone/pull/1), not a production release. Consult [project status](docs/PROJECT-STATUS.md) before describing a capability as released.
+
+## TITAN NEXT — independent research track
+
+The long-term engine is now separated from the field engineering line. NEXT
+implements an indexed exact image, native Reed–Solomon repair, bounded
+parallel capture and a durable receiver journal. The file-only laboratory
+uses independent UDP receive workers and verifies every target against the
+source. In a synthetic localhost run, 27 healthy receivers completed the
+primary stream and one completed indexed unicast repairs; all 28 matched
+SHA-256. This is **not** physical UEFI deployment or a released replacement.
+
+[Explore NEXT source, tests and roadmap →](docs/NEXT.md)
 
 ## Screenshots from the test environment
 
@@ -91,6 +103,7 @@ Primary image transport uses UDP port **9000** and multicast group **239.0.0.1**
 
 | Location | Responsibility |
 |:---|:---|
+| [`next/`](next/) | Independent NEXT research engine and file-only validation |
 | [`NetClonePkg/`](NetClonePkg/) | EDK II native UEFI implementation |
 | [`server/`](server/) | Optional Windows/Python server helpers |
 | [`virtual_lab/`](virtual_lab/) | QEMU/OVMF orchestration and reproducible test output |

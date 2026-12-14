@@ -1,0 +1,6 @@
+PE mapped at nonpreferred address 0x7f6e95f66000
+TITAN NEXT / READ-ONLY CORE DIAGNOSTIC
+No disk or network writes.
+PASS: SHA256, CRC32, RS(80,64), packet bounds, ZERO decode.
+This is NOT a disk deployment executable.
+EFI returned 0x0 (mock firmware console)

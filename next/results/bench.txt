@@ -1,0 +1,5 @@
+scalar RS64+8 encode: 309.15 MB/s source bytes
+scalar RS64+16 recover 4 missing: 748.02 MB/s source bytes
+AVX2 RS64+8 encode: 3945.67 MB/s source bytes
+AVX2 RS64+16 recover 4 missing: 5943.37 MB/s source bytes
+scalar SHA256: 291.84 MB/s (digest prefix 04ab)

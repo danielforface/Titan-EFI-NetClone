@@ -1,0 +1,15 @@
+{
+  "clients": 28,
+  "multicast_sent": 240,
+  "multicast_received": 6720,
+  "unicast_sent": 128,
+  "injected_erasures": 1144,
+  "healthy_primary_complete": 27,
+  "slow_primary_chunks": 3,
+  "verified": 28,
+  "logical_bytes": 393216,
+  "payload_bytes": 131866,
+  "source_sha256": "e4b50d8c70d61bdb26464fabe690a09b178e964cf66b7e3ae65a2a5569e39461",
+  "seconds": 0.18233094500010338,
+  "scope": "real localhost multicast and unicast; injected loss; regular files; no physical network benchmark"
+}

@@ -13,6 +13,10 @@ This roadmap is directional. A checked capability is **implemented within the do
 - [x] Source staging/read-ahead, RAM pressure feedback and operator cockpit.
 - [x] Synthetic QEMU RAW/Sparse/Unicast SHA-256 evidence.
 
+### NEXT independent research track
+
+See [NEXT milestones and evidence](NEXT.md). P1 and P2 are laboratory implementations, not firmware qualification. Legacy branch deliverables remain separate.
+
 ### Performance and resilience / not finished
 
 - [ ] Bounded **multi-token TX pipeline** so more than one UDP packet can be outstanding.

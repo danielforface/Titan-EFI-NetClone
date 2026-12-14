@@ -50,3 +50,10 @@ virtual_lab/ovmf/*_VARS.fd
 *.vmdk
 *.vdi
 *.dmg
+
+# NEXT private receiver jobs / packet data (never publish raw field material)
+*.disk
+*.pcap
+*.pcapng
+*.journal
+next/results/test.log
