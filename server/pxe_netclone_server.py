@@ -10,8 +10,11 @@ from typing import Dict, Optional, Tuple
 try:
     # Reuse the existing NetClone multicast sender logic (supports sparse + multipart).
     from multicast_send import iter_image_payloads
+    from reliable_transport import ReliableSender, DEFAULT_CHUNK
 except Exception:  # pragma: no cover
     iter_image_payloads = None
+    ReliableSender = None
+    DEFAULT_CHUNK = 1024
 
 
 # Minimal DHCPv4 + TFTP server intended for a small lab switch.
@@ -335,8 +338,6 @@ class TftpTransfer(threading.Thread):
                     if len(data) < 512:
                         return
                     block = (block + 1) & 0xFFFF
-                    if block == 0:
-                        block = 1
         finally:
             sock.close()
 
@@ -346,9 +347,9 @@ class TftpTransfer(threading.Thread):
         while name.startswith("/"):
             name = name[1:]
 
-        full = os.path.abspath(os.path.join(self.root, name))
-        root_abs = os.path.abspath(self.root)
-        if not full.startswith(root_abs):
+        full = os.path.realpath(os.path.join(self.root, name))
+        root_abs = os.path.realpath(self.root)
+        if os.path.commonpath((full, root_abs)) != root_abs:
             return None
         if not os.path.isfile(full):
             return None
@@ -364,7 +365,7 @@ class TftpServer(threading.Thread):
         super().__init__(daemon=True)
         self.bind_ip = bind_ip
         self.root = root
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
 
     def run(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -372,7 +373,7 @@ class TftpServer(threading.Thread):
         sock.bind((self.bind_ip, 69))
 
         try:
-            while not self._stop.is_set():
+            while not self._stop_event.is_set():
                 data, addr = sock.recvfrom(2048)
                 if len(data) < 4:
                     continue
@@ -398,7 +399,7 @@ class TftpServer(threading.Thread):
             sock.close()
 
     def stop(self):
-        self._stop.set()
+        self._stop_event.set()
 
 
 def dhcp_loop(bind_ip: str, dhcp: DhcpServer):
@@ -434,43 +435,38 @@ def multicast_send_loop(
     ttl: int,
     iface: Optional[str],
     sleep_ms: int,
+    rate_mbps: float = 20.0,
+    repair_grace: float = 5.0,
 ):
-    if iter_image_payloads is None:
-        raise RuntimeError("multicast_send.py is not available")
+    if iter_image_payloads is None or ReliableSender is None:
+        raise RuntimeError("NetClone sender module is not available")
+    if not 1 <= chunk <= 1460:
+        raise ValueError("IPv4 1500-MTU payload must be 1..1460 bytes")
+    if sleep_ms < 0:
+        raise ValueError("negative sleep interval")
 
-    max_payload = 2048 - 12
-    if chunk <= 0 or chunk > max_payload:
-        raise ValueError(f"chunk must be 1..{max_payload}")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as tx:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as control:
+            tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, struct.pack("B", ttl))
+            if iface:
+                tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface))
+            control.bind((iface or "0.0.0.0", 9001))
+            sender = ReliableSender(
+                tx, control, group=group, port=port, chunk_size=chunk,
+                max_mbps=rate_mbps, min_mbps=min(rate_mbps, 1.0),
+                drain_seconds=repair_grace,
+            )
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, struct.pack("B", ttl))
-    if iface:
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface))
+            def payloads():
+                for payload in iter_image_payloads(image, chunk):
+                    yield payload
+                    if sleep_ms:
+                        time.sleep(sleep_ms / 1000.0)
 
-    print(f"\nMulticast sender started: {image}")
-    print(f"  dest: {group}:{port}  chunk={chunk}  ttl={ttl}")
-    if iface:
-        print(f"  iface: {iface}")
-
-    seq = 0
-    sent = 0
-    last_report = 0
-
-    for payload in iter_image_payloads(image, chunk):
-        hdr = struct.pack(">QI", seq, len(payload))
-        sock.sendto(hdr + payload, (group, port))
-        seq += 1
-        sent += len(payload)
-        if sent - last_report >= 256 * 1024 * 1024:
-            print(f"Multicast progress: {sent / (1024 * 1024):.0f} MiB")
-            last_report = sent
-        if sleep_ms > 0:
-            time.sleep(sleep_ms / 1000.0)
-
-    eof = struct.pack(">QI", seq, 0)
-    sock.sendto(eof, (group, port))
-    print("Multicast done (EOF sent).")
-
+            print(f"Multicast: {image} -> {group}:{port} rate<= {rate_mbps:g} Mbps", flush=True)
+            stats = sender.stream(payloads())
+            print(f"Multicast sent={stats.data_bytes} repair={stats.repair_sent}"
+                  f" missed={stats.repair_misses}; verify destination hashes", flush=True)
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="NetClone minimal PXE server (DHCP + TFTP)")
@@ -495,7 +491,9 @@ def main() -> int:
     ap.add_argument("--image", default=None, help="Optional image to multicast-send automatically")
     ap.add_argument("--mcast-group", default="239.0.0.1", help="Multicast group IPv4")
     ap.add_argument("--mcast-port", type=int, default=9000, help="Multicast UDP port (must match NetClone)")
-    ap.add_argument("--mcast-chunk", type=int, default=1536, help="Multicast payload bytes per packet")
+    ap.add_argument("--mcast-chunk", type=int, default=DEFAULT_CHUNK, help="MTU-safe payload bytes per packet")
+    ap.add_argument("--mcast-rate-mbps", type=float, default=20.0, help="Maximum wire Mbps")
+    ap.add_argument("--mcast-repair-grace", type=float, default=5.0, help="Late NACK repair window in seconds")
     ap.add_argument("--mcast-ttl", type=int, default=16, help="Multicast TTL")
     ap.add_argument("--mcast-iface", default=None, help="Optional outgoing interface IPv4")
     ap.add_argument("--mcast-sleep-ms", type=int, default=0, help="Optional sleep per packet")
@@ -552,6 +550,8 @@ def main() -> int:
                 ttl=args.mcast_ttl,
                 iface=args.mcast_iface,
                 sleep_ms=args.mcast_sleep_ms,
+                rate_mbps=args.mcast_rate_mbps,
+                repair_grace=args.mcast_repair_grace,
             ),
             daemon=True,
         ).start()

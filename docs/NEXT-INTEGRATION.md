@@ -1,0 +1,7 @@
+# TITAN integration: mature product shell + NEXT indexed engine
+
+Base: certified legacy PR #1, 2db6f2e2 (CI #357). NEXT PR #8 remains a laboratory/reference, not a replacement launcher.
+
+This integration keeps the six-role main menu, EDK II, GOP renderer, dashboard, PXE/DHCP/TFTP, boot audits, Windows provisioning and legacy RAW/NCLSPRS1 reader/writer. It adds an in-process TITANIX1 source adapter to the existing multipart reader. The same selection, local restore, expanded-image hash and network server can consume a committed bundle directly. There is no intermediate expanded file. The adapter verifies the manifest, index geometry, part lengths, stored and expanded hashes and whole source hash before returning synthetic EOF. Real zero extents use the existing ZERO wire optimization. The network transport is still the legacy wire protocol, not NEXT FEC. Physical performance is not claimed. Local target selection requires exact geometry for indexed images. Legacy policies remain unchanged. New legacy capture still writes NCLSPRS1; future indexed capture and object/FEC transport must be added behind the same product shell with independent qualification. No production deployment until the new HEAD passes all checks.
+
+Image picker and server catalogue enumerate both legacy .img files and committed root TITANIX1 directories. Metadata inspection does not substitute for full payload verification. No menu, visual asset, or workflow from the standalone experimental launcher is substituted.

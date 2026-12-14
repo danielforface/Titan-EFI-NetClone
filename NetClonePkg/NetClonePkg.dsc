@@ -35,4 +35,4 @@
   CompilerIntrinsicsLib|MdePkg/Library/CompilerIntrinsicsLib/CompilerIntrinsicsLib.inf
 
 [Components]
-  NetClonePkg\NetCloneApp.inf
+  NetClonePkg/NetCloneApp.inf
