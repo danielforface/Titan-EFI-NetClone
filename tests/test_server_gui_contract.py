@@ -20,12 +20,17 @@ class GuiContract(unittest.TestCase):
         self.assertIn("NcGuiValidSurface",GUI)
     def test_real_catalog_is_read_only_and_bounded(self):
         self.assertIn("NcGuiScanImageCatalog(Root,&Stats,ImgPath)",APP)
-        self.assertIn("Root->Read(Root,&Length,Info)",APP)
-        self.assertIn("Root->SetPosition(Root,0ull)",APP)
-        self.assertIn("NC_GUI_IMAGE_MAX",APP)
-        self.assertIn("GuiImageTruncated",APP)
-        self.assertIn("NetCloneProbeLogicalImage(Root,Path,&Expanded)",APP)
-        self.assertIn("metadata only; no SHA",APP)
+        scan=APP[APP.index("static EFI_STATUS NcScanImagePicks("):APP.index("/* Disk identity is obtained")]
+        self.assertIn("Root->Read(Root,&N,Info)",scan)
+        self.assertIn("Root->SetPosition(Root,0)",scan)
+        self.assertIn("NC_GUI_IMAGE_MAX",scan)
+        self.assertIn("GuiImageTruncated",scan)
+        self.assertIn("NetCloneProbeLogicalImage(Root,Path,&Logical)",scan)
+        self.assertIn("NcIxOpen(Root,Path,&R)",scan)
+        self.assertIn("if(*Count>=Limit)",scan)
+        self.assertNotIn("EFI_FILE_MODE_WRITE",scan)
+        self.assertNotIn("->Write(",scan)
+        self.assertIn("metadata only; no full SHA",scan)
         self.assertIn("NcGuiCatalog(",GUI)
     def test_server_source_wizard_has_distinct_role_palette(self):
         self.assertIn("Screen.IsServer=(BOOLEAN)(Scope!=NcGuiScopeLauncher && !gNcGuiClientRole)",APP)

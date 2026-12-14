@@ -10618,13 +10618,14 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
       }else AsciiSPrint(Id,sizeof(Id),"UNKNOWN");
       AsciiSPrint(Snapshot[Index].Title,sizeof(Snapshot[Index].Title),"%a",Model);
       AsciiSPrint(Snapshot[Index].Description,sizeof(Snapshot[Index].Description),"%lu MiB | Sector %u | %a",Capacity>>20,M->BlockSize,Serial);
-      AsciiSPrint(Snapshot[Index].Meta,sizeof(Snapshot[Index].Meta),"ID:%a %a",Id,M->RemovableMedia?"REMOVABLE":"FIXED");
+      KnownRows[Index]=(BOOLEAN)(KnownRows[Index]&&HasPath[Index]);
+      AsciiSPrint(Snapshot[Index].Meta,sizeof(Snapshot[Index].Meta),"ID:%a %a",Id,!KnownRows[Index]?"CHECK CONSOLE":(M->RemovableMedia?"REMOVABLE":"FIXED"));
     }
     for(;;){
       EFI_INPUT_KEY Key;UINTN First=Page*NC_PICK_PAGE,Shown=CandidateCount-First;
       CHAR8 Heading[64];
       if(Shown>NC_PICK_PAGE)Shown=NC_PICK_PAGE;
-      if(!gNcGui.Enabled&&Page&&gST&&gST->ConOut)(VOID)gST->ConOut->ClearScreen(gST->ConOut);
+      if(!gNcGui.Enabled&&gST&&gST->ConOut)(VOID)gST->ConOut->ClearScreen(gST->ConOut);
       Print(L"\n%s (0-%u). No automatic default. Page %u/%u\n",gNcBootAuditSelection?L"BOOT AUDIT / READ ONLY":L"Select physical disk",(UINT32)(Shown-1),(UINT32)(Page+1),(UINT32)((CandidateCount+NC_PICK_PAGE-1)/NC_PICK_PAGE));
       for(Index=0;Index<Shown;Index++){
         UINTN J=First+Index;EFI_BLOCK_IO_MEDIA *M=CandidateBios[J]->Media;
@@ -11481,7 +11482,7 @@ STATIC EFI_STATUS NetClonePickImageFileFromRoot(IN EFI_FILE_PROTOCOL *Root, OUT 
   UINTN First=Page*NC_PICK_PAGE,Shown=Count-First,I;EFI_INPUT_KEY K;NC_GUI_FLOW_ITEM Rows[NC_PICK_PAGE];CHAR8 Heading[64];
   if(Shown>NC_PICK_PAGE)Shown=NC_PICK_PAGE;
   ZeroMem(Rows,sizeof(Rows));
-  if(!gNcGui.Enabled&&Page&&gST&&gST->ConOut)(VOID)gST->ConOut->ClearScreen(gST->ConOut);
+  if(!gNcGui.Enabled&&gST&&gST->ConOut)(VOID)gST->ConOut->ClearScreen(gST->ConOut);
   Print(L"\nSelect image file (0-%u): page %u/%u\n",(UINT32)(Shown-1),(UINT32)(Page+1),(UINT32)((Count+NC_PICK_PAGE-1)/NC_PICK_PAGE));
   for(I=0;I<Shown;I++){
    NC_IMAGE_PICK *E=&Items[First+I];
