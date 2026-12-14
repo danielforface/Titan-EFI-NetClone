@@ -10126,69 +10126,73 @@ STATIC BOOLEAN NetCloneEndsWithInsensitive(IN CONST CHAR16 *Str, IN CONST CHAR16
 /* Bounded, read-only scan of image files from the already-selected source
  * volume. Runs before opening PXE services; never scans in the hot RX loop.
  * An OK probe confirms basic image metadata, NOT byte integrity. */
+/* A single metadata path for the picker and the existing server dashboard.
+ * Indexed images are directories, not a replacement GUI. */
+#define NC_PICK_MAX 128u
+#define NC_PICK_PAGE 5u
+typedef struct {
+ CHAR16 *Path;UINT64 Stored,Expanded;BOOLEAN MetadataOk,Indexed;
+} NC_IMAGE_PICK;
+static VOID NcFreeImagePicks(NC_IMAGE_PICK *Items,UINTN Count){
+ for(UINTN I=0;I<Count;I++)if(Items[I].Path)FreePool(Items[I].Path);
+}
+static EFI_STATUS NcScanImagePicks(EFI_FILE_PROTOCOL *Root,NC_IMAGE_PICK *Items,UINTN Limit,UINTN *Count){
+ EFI_STATUS S;EFI_FILE_INFO *Info;UINTN N,Scanned=0;
+ *Count=0;S=Root->SetPosition(Root,0);if(EFI_ERROR(S))return S;
+ Info=AllocateZeroPool(4096u);if(!Info)return EFI_OUT_OF_RESOURCES;
+ for(;;){
+  CHAR16 *Path=NULL;UINTN Len=0,Cap;BOOLEAN Indexed=FALSE;UINT64 Logical=0,Stored=0;
+  N=4096u;S=Root->Read(Root,&N,Info);if(EFI_ERROR(S)||!N)break;
+  if(++Scanned>8192u||N>4096u||N<OFFSET_OF(EFI_FILE_INFO,FileName)+sizeof(CHAR16)){S=EFI_COMPROMISED_DATA;break;}
+  Cap=(N-OFFSET_OF(EFI_FILE_INFO,FileName))/sizeof(CHAR16);
+  while(Len<Cap&&Info->FileName[Len])Len++;
+  if(!Len||Len>=Cap||Len>255u)continue;
+  if(Info->Attribute&EFI_FILE_DIRECTORY){
+   Path=NcIxCatalogPath(Root,Info,N);
+   if(!Path)continue;
+   Indexed=TRUE;
+  }else{
+   if(!NetCloneEndsWithInsensitive(Info->FileName,L".img"))continue;
+   Path=AllocateZeroPool((Len+2u)*sizeof(CHAR16));
+   if(!Path){S=EFI_OUT_OF_RESOURCES;break;}
+   Path[0]=L'\\';CopyMem(Path+1,Info->FileName,(Len+1u)*sizeof(CHAR16));
+   Stored=Info->FileSize;
+  }
+  if(*Count>=Limit){FreePool(Path);S=EFI_OUT_OF_RESOURCES;break;}
+  if(Indexed){
+   NC_IX_READER *R=NULL;
+   EFI_STATUS Probe=NcIxOpen(Root,Path,&R);
+   if(!EFI_ERROR(Probe)){
+    Logical=R->Manifest.bytes;
+    for(UINT64 I=0;I<R->Manifest.count;I++){NC_IX_OBJECT O;if(NcIxManifestAt(&R->Manifest,I,&O)){Probe=EFI_COMPROMISED_DATA;break;}Stored+=O.stored;}
+    NcIxClose(R);
+   }
+   Items[*Count].MetadataOk=(BOOLEAN)!EFI_ERROR(Probe);
+  }else Items[*Count].MetadataOk=(BOOLEAN)!EFI_ERROR(NetCloneProbeLogicalImage(Root,Path,&Logical));
+  Items[*Count].Path=Path;Items[*Count].Stored=Stored;Items[*Count].Expanded=Logical;Items[*Count].Indexed=Indexed;(*Count)++;
+ }
+ FreePool(Info);
+ if(EFI_ERROR(S)){NcFreeImagePicks(Items,*Count);*Count=0;}
+ return S;
+}
 STATIC VOID NcGuiScanImageCatalog(IN EFI_FILE_PROTOCOL *Root,
                                   IN OUT NETCLONE_SERVER_STATS *S,
                                   IN CONST CHAR16 *Active)
 {
-  EFI_FILE_INFO *Info;
-  UINTN BufferSize=4096u, Iterations=0u;
-  EFI_STATUS Status;
-  if (Root==NULL || S==NULL) return;
-  S->GuiImageCount=0u;
-  S->GuiImageTruncated=0u;
-  ZeroMem(S->GuiImages,sizeof(S->GuiImages));
-  Status=Root->SetPosition(Root,0ull);
-  if (EFI_ERROR(Status)) return;
-  Info=AllocateZeroPool(BufferSize);
-  if(Info==NULL) return;
-  for(Iterations=0u;Iterations<1024u;Iterations++)
-  {
-    UINTN Length=BufferSize,NameCap,NameLen=0u;
-    CHAR16 Path[NC_GUI_IMAGE_NAME+2u];
-    NC_GUI_IMAGE *E;
-    UINT64 Expanded=0ull;
-    Status=Root->Read(Root,&Length,Info);
-    if(Status==EFI_BUFFER_TOO_SMALL)
-    {
-      /* Skip oversized directory entries safely; never parse a partial
-       * variable-length EFI_FILE_INFO allocation. */
-      S->GuiImageTruncated=1u;
-      break;
-    }
-    if(EFI_ERROR(Status) || Length==0u) break;
-    if(Length<OFFSET_OF(EFI_FILE_INFO,FileName)+sizeof(CHAR16) ||
-       (Info->Attribute&EFI_FILE_DIRECTORY)!=0u) continue;
-    NameCap=(Length-OFFSET_OF(EFI_FILE_INFO,FileName))/sizeof(CHAR16);
-    for(NameLen=0u;NameLen<NameCap && Info->FileName[NameLen]!=0;NameLen++) {}
-    if(NameLen==0u || NameLen>=NameCap || NameLen>=NC_GUI_IMAGE_NAME)
-    {
-      S->GuiImageTruncated=1u;
-      continue;
-    }
-    if(!NetCloneEndsWithInsensitive(Info->FileName,L".img")) continue;
-    if(S->GuiImageCount>=NC_GUI_IMAGE_MAX)
-    {
-      S->GuiImageTruncated=1u;
-      break;
-    }
-    E=&S->GuiImages[S->GuiImageCount++];
-    NcGuiAscii(E->Name,sizeof(E->Name),Info->FileName);
-    E->FirstPartBytes=Info->FileSize;
-    ZeroMem(Path,sizeof(Path));
-    Path[0]=L'\\';
-    CopyMem(Path+1,Info->FileName,(NameLen+1u)*sizeof(CHAR16));
-    Status=NetCloneProbeLogicalImage(Root,Path,&Expanded);
-    if(!EFI_ERROR(Status))
-    {
-      E->MetadataOk=TRUE;
-      E->ExpandedBytes=Expanded;
-    }
-    E->Selected=(BOOLEAN)(Active!=NULL && StrCmp(Path,Active)==0);
-  }
-  if(Iterations>=1024u) S->GuiImageTruncated=1u;
-  FreePool(Info);
-  Print(L"GUI_IMAGE_CATALOG count=%u truncated=%u (metadata only; no SHA)\\n",
-        S->GuiImageCount,S->GuiImageTruncated);
+ NC_IMAGE_PICK *Items;UINTN Count=0,I;
+ if(!Root||!S)return;
+ S->GuiImageCount=0u;S->GuiImageTruncated=0u;ZeroMem(S->GuiImages,sizeof(S->GuiImages));
+ Items=AllocateZeroPool(NC_PICK_MAX*sizeof(*Items));if(!Items)return;
+ if(EFI_ERROR(NcScanImagePicks(Root,Items,NC_PICK_MAX,&Count))){S->GuiImageTruncated=1u;FreePool(Items);return;}
+ for(I=0;I<Count&&I<NC_GUI_IMAGE_MAX;I++){
+  NC_GUI_IMAGE *E=&S->GuiImages[S->GuiImageCount++];
+  NcGuiAscii(E->Name,sizeof(E->Name),Items[I].Path+1);
+  E->FirstPartBytes=Items[I].Stored;E->ExpandedBytes=Items[I].Expanded;E->MetadataOk=Items[I].MetadataOk;
+  E->Selected=(BOOLEAN)(Active&&StrCmp(Items[I].Path,Active)==0);
+ }
+ if(I<Count)S->GuiImageTruncated=1u;
+ NcFreeImagePicks(Items,Count);FreePool(Items);
+ Print(L"GUI_IMAGE_CATALOG count=%u truncated=%u (metadata only; no full SHA)\n",S->GuiImageCount,S->GuiImageTruncated);
 }
 
 /* Disk identity is obtained from firmware only. Raw disks cannot in general
@@ -11448,164 +11452,44 @@ Done:
 
 STATIC EFI_STATUS NetClonePickImageFileFromRoot(IN EFI_FILE_PROTOCOL *Root, OUT CHAR16 **OutPath)
 {
-  EFI_STATUS Status;
-  EFI_FILE_INFO *Info;
-  UINTN InfoSize;
-  CHAR16 *Names[10];
-  UINT64 StoredBaseBytes[10];
-  UINTN NameCount;
-  UINTN Index;
-
-  if ((Root == NULL) || (OutPath == NULL))
-  {
-    return EFI_INVALID_PARAMETER;
+ EFI_STATUS Status;NC_IMAGE_PICK *Items;UINTN Count=0,Page=0;
+ if(!Root||!OutPath)return EFI_INVALID_PARAMETER;
+ *OutPath=NULL;
+ Items=AllocateZeroPool(NC_PICK_MAX*sizeof(*Items));if(!Items)return EFI_OUT_OF_RESOURCES;
+ Status=NcScanImagePicks(Root,Items,NC_PICK_MAX,&Count);
+ if(EFI_ERROR(Status))goto Done;
+ if(!Count){Print(L"No .img files or committed TITANIX1 bundles found in volume root.\n");Status=EFI_NOT_FOUND;goto Done;}
+ for(;;){
+  UINTN First=Page*NC_PICK_PAGE,Shown=Count-First,I;EFI_INPUT_KEY K;NC_GUI_FLOW_ITEM Rows[NC_PICK_PAGE];CHAR8 Heading[64];
+  if(Shown>NC_PICK_PAGE)Shown=NC_PICK_PAGE;
+  ZeroMem(Rows,sizeof(Rows));
+  if(!gNcGui.Enabled&&Page&&gST&&gST->ConOut)(VOID)gST->ConOut->ClearScreen(gST->ConOut);
+  Print(L"\nSelect image file (0-%u): page %u/%u\n",(UINT32)(Shown-1),(UINT32)(Page+1),(UINT32)((Count+NC_PICK_PAGE-1)/NC_PICK_PAGE));
+  for(I=0;I<Shown;I++){
+   NC_IMAGE_PICK *E=&Items[First+I];
+   Print(L"  [%u] %s %s\n",(UINT32)I,E->Path+1,E->MetadataOk?L"":L"[BLOCKED]");
+   Print(L"      %s stored%s=%lu MiB logical=%lu MiB\n",E->Indexed?L"TITANIX1":L"RAW/SPARSE",E->Indexed?L"":L" first-part",E->Stored>>20,E->Expanded>>20);
+   NcGuiAscii(Rows[I].Title,sizeof(Rows[I].Title),E->Path+1);
+   AsciiSPrint(Rows[I].Description,sizeof(Rows[I].Description),"%a | STORED %lu / LOGICAL %lu MiB",
+     E->Indexed?"TITANIX1":"RAW/SPARSE",E->Stored>>20,E->Expanded>>20);
+   AsciiSPrint(Rows[I].Meta,sizeof(Rows[I].Meta),"%a",E->MetadataOk?"INDEX / METADATA OK":"BLOCKED / INVALID");
   }
-
-  *OutPath = NULL;
-  for (Index = 0; Index < 10; Index++)
-  {
-    Names[Index] = NULL;
-  }
-  NameCount = 0;
-
-  Status = Root->SetPosition(Root, 0);
-  if (EFI_ERROR(Status))
-  {
-    return Status;
-  }
-
-  InfoSize = 2048;
-  Info = AllocateZeroPool(InfoSize);
-  if (Info == NULL)
-  {
-    return EFI_OUT_OF_RESOURCES;
-  }
-
-  for (;;)
-  {
-    UINTN ReadSize = InfoSize;
-    Status = Root->Read(Root, &ReadSize, Info);
-    if (EFI_ERROR(Status))
-    {
-      break;
-    }
-    if (ReadSize == 0)
-    {
-      Status = EFI_SUCCESS;
-      break;
-    }
-
-    if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0)
-    {
-      continue;
-    }
-    if (Info->FileName[0] == 0)
-    {
-      continue;
-    }
-
-    if (NetCloneEndsWithInsensitive(Info->FileName, L".img"))
-    {
-      if (NameCount < 10)
-      {
-        Names[NameCount] = AllocateCopyPool(StrSize(Info->FileName), Info->FileName);
-        if (Names[NameCount] != NULL)
-        {
-          StoredBaseBytes[NameCount] = Info->FileSize;
-          NameCount++;
-        }
-      }
-    }
-  }
-
-  FreePool(Info);
-
-  if (EFI_ERROR(Status))
-  {
-    for (Index = 0; Index < NameCount; Index++)
-    {
-      if (Names[Index] != NULL)
-        FreePool(Names[Index]);
-    }
-    return Status;
-  }
-
-  if (NameCount == 0)
-  {
-    Print(L"No .img files found in the volume root.\n");
-    return EFI_NOT_FOUND;
-  }
-
-  Print(L"\nSelect image file (0-%u):\n", (UINT32)(NameCount - 1));
-  for (Index = 0; Index < NameCount; Index++)
-  {
-    Print(L"  [%u] %s   first-part=%lu MiB (not expanded size)\n",
-          (UINT32)Index, Names[Index], StoredBaseBytes[Index] >> 20);
-  }
-
-  Print(L"Choice (press 0-%u): ", (UINT32)(NameCount - 1));
-  {
-    NC_GUI_FLOW_ITEM ImageRows[10];
-    ZeroMem(ImageRows,sizeof(ImageRows));
-    for(Index=0u;Index<NameCount;Index++)
-    {
-      NcGuiAscii(ImageRows[Index].Title,sizeof(ImageRows[Index].Title),Names[Index]);
-      AsciiSPrint(ImageRows[Index].Description,sizeof(ImageRows[Index].Description),
-                 "FIRST PART: %lu MiB. LOGICAL IMAGE SIZE PROBED NEXT.",
-                 StoredBaseBytes[Index]>>20);
-      AsciiSPrint(ImageRows[Index].Meta,sizeof(ImageRows[Index].Meta),
-                 "IMAGE %u",(UINT32)Index);
-    }
-    NcGuiPresentOperator(NcGuiScopeImage,"SELECT IMAGE",
-          "LOCAL MULTIPART / RAW / SPARSE IMAGE",
-          "FILE SIZE IS NOT RESTORED DISK SIZE; STRUCTURAL CHECKS FOLLOW",
-          ImageRows,NameCount,0ull,0ull,FALSE);
-  }
-  EFI_INPUT_KEY Key = NetCloneReadKey();
-  Print(L"%c\n", (Key.UnicodeChar == 0) ? L'\n' : Key.UnicodeChar);
-
-  if (!(Key.UnicodeChar >= L'0' && Key.UnicodeChar <= (CHAR16)(L'0' + (NameCount - 1))))
-  {
-    for (Index = 0; Index < NameCount; Index++)
-    {
-      if (Names[Index] != NULL)
-        FreePool(Names[Index]);
-    }
-    return EFI_INVALID_PARAMETER;
-  }
-
-  Index = (UINTN)(Key.UnicodeChar - L'0');
-  *OutPath = AllocateZeroPool(StrSize(Names[Index]) + sizeof(CHAR16));
-  if (*OutPath == NULL)
-  {
-    for (Index = 0; Index < NameCount; Index++)
-    {
-      if (Names[Index] != NULL)
-        FreePool(Names[Index]);
-    }
-    return EFI_OUT_OF_RESOURCES;
-  }
-
-  // Root relative path: "\\<name>"
-  (*OutPath)[0] = L'\\';
-  CopyMem(*OutPath + 1, Names[Index], StrSize(Names[Index]));
-  {
-    UINT64 Logical = 0ull;
-    EFI_STATUS Inspect = NetCloneProbeLogicalImage(Root, *OutPath, &Logical);
-    if (!EFI_ERROR(Inspect))
-      Print(L"IMAGE_SELECTED first-part=%lu MiB expanded=%lu MiB bytes=%lu\n",
-            StoredBaseBytes[Index] >> 20, Logical >> 20, Logical);
-    else
-      Print(L"IMAGE_INSPECTION_FAILED=%r (will reject on preflight)\n", Inspect);
-  }
-
-  for (Index = 0; Index < NameCount; Index++)
-  {
-    if (Names[Index] != NULL)
-      FreePool(Names[Index]);
-  }
-
-  return EFI_SUCCESS;
+  AsciiSPrint(Heading,sizeof(Heading),"SELECT IMAGE / PAGE %u OF %u",(UINT32)(Page+1),(UINT32)((Count+NC_PICK_PAGE-1)/NC_PICK_PAGE));
+  NcGuiPresentOperator(NcGuiScopeImage,Heading,"RAW / SPARSE / NEXT INDEXED IMAGES",
+      "N/P OR PAGE UP/DOWN | NUMBER SELECTS | ESC CANCELS",Rows,Shown,0ull,0ull,FALSE);
+  Print(L"N/P next/previous page; Esc cancels.\nChoice (press 0-%u): ",(UINT32)(Shown-1));
+  K=NetCloneReadKey();
+  if(K.ScanCode==SCAN_PAGE_DOWN||K.UnicodeChar==L'n'||K.UnicodeChar==L'N'){if(First+Shown<Count)Page++;continue;}
+  if(K.ScanCode==SCAN_PAGE_UP||K.UnicodeChar==L'p'||K.UnicodeChar==L'P'){if(Page)Page--;continue;}
+  if(K.UnicodeChar<L'0'||K.UnicodeChar>(CHAR16)(L'0'+Shown-1)){Status=EFI_ABORTED;break;}
+  I=First+(UINTN)(K.UnicodeChar-L'0');
+  if(!Items[I].MetadataOk){Print(L"IMAGE_METADATA_BLOCKED\n");continue;}
+  *OutPath=Items[I].Path;Items[I].Path=NULL;
+  Print(L"IMAGE_SELECTED first-part=%lu MiB expanded=%lu MiB bytes=%lu\n",Items[I].Stored>>20,Items[I].Expanded>>20,Items[I].Expanded);
+  Status=EFI_SUCCESS;break;
+ }
+Done:
+ NcFreeImagePicks(Items,Count);FreePool(Items);return Status;
 }
 
 
