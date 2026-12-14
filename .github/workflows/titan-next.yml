@@ -89,3 +89,37 @@ jobs:
             next/build/CAPTURE_SHA256SUMS
           if-no-files-found: error
           retention-days: 14
+
+
+  local-restore-uefi:
+    name: NEXT actual UEFI capture and local restore to nonzero target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: next
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install real firmware laboratory
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf dosfstools mtools
+      - name: Build experimental EFI
+        run: make all deploy-efi
+      - name: Real capture and byte-exact local restore, negative tests
+        run: python3 -m tests.qemu_restore --output build/qemu-restore.json
+      - name: Store small experimental local candidate and evidence
+        run: |
+          cd build
+          sha256sum TITAN_NEXT_EXPERIMENTAL.EFI qemu-restore.json > LOCAL_SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: TITAN-NEXT-EXPERIMENTAL-LOCAL-X64
+          path: |
+            next/build/TITAN_NEXT_EXPERIMENTAL.EFI
+            next/build/qemu-restore.json
+            next/build/LOCAL_SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
