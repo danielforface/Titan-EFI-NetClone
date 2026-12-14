@@ -72,7 +72,7 @@ jobs:
           sudo apt-get install -y qemu-system-x86 ovmf dosfstools mtools
       - name: Build capture-only EFI and independent host verifier
         run: |
-          make all capture-efi
+          make all deploy-efi
       - name: Real UEFI capture, refusal and independent expanded SHA-256
         run: python3 -m tests.qemu_capture --output build/qemu-capture.json
       - name: Prepare qualified capture-only field candidate

@@ -18,7 +18,7 @@ typedef struct conin conin;
 typedef struct {uint16_t scan,unicode;} key;
 struct conin {void *reset;status(EFIAPI *read)(conin *,key *);void *wait;};
 typedef struct conout conout;
-struct conout {void *reset;status(EFIAPI *print)(conout *,const ch16 *);};
+struct conout {void *reset;status(EFIAPI *print)(conout *,const ch16 *);void *test,*query,*setmode,*attribute;status(EFIAPI *clear)(conout *);};
 typedef struct bs bs;
 struct bs {
  table_header hdr;
@@ -47,7 +47,7 @@ typedef struct {
  uint32_t block,align;uint64_t last;
 } media;
 typedef struct bio bio;
-struct bio {uint64_t revision;media *m;void *reset;status(EFIAPI *read)(bio *,uint32_t,uint64_t,size_t,void *);void *write,*flush;};
+struct bio {uint64_t revision;media *m;void *reset;status(EFIAPI *read)(bio *,uint32_t,uint64_t,size_t,void *);status(EFIAPI *write)(bio *,uint32_t,uint64_t,size_t,const void *);status(EFIAPI *flush)(bio *);};
 typedef struct file file;
 struct file {
  uint64_t revision;

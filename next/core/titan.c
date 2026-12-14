@@ -160,7 +160,16 @@ int tn_rx_offer(tn_rx *r,const uint8_t *buf,size_t n){
 int tn_rx_finish(tn_rx *r,const tn_gf *g,void *scratch,size_t bytes){
  int n;if(!r||r->received<r->k)return -1;n=tn_fec_recover(g,r->k,r->r,r->bytes,r->symbols,r->present,scratch,bytes);if(n>0)r->received+=(uint16_t)n;return n;
 }
-static int iszero(const uint8_t *p,size_t n){size_t i;uint8_t x=0;for(i=0;i<n;i++)x|=p[i];return x==0;}
+/* Early-exit, alignment-safe zero detection. Nonzero sectors are common.
+ * Byte assembly avoids unaligned/aliasing UB on freestanding builds. */
+static int iszero(const uint8_t *p,size_t n){
+ while(n>=8u){
+  if((p[0]|p[1]|p[2]|p[3]|p[4]|p[5]|p[6]|p[7])!=0)return 0;
+  p+=8;n-=8;
+ }
+ while(n--)if(*p++)return 0;
+ return 1;
+}
 static size_t sparse_encode(const uint8_t *in,size_t n,size_t sector,uint8_t *out,size_t cap){
  size_t i=0,at=4;uint32_t runs=0;
  while(i<n){
@@ -210,12 +219,16 @@ int tn_encode_exact(const uint8_t *in,size_t n,unsigned sector,uint8_t *out,size
  size_t q;uint8_t *tmp=scratch;uint32_t *hash;
  if(!in||!out||!tmp||!codec||!stored||!n||n>TN_MAX_CHUNK||cap<n||(sector!=512&&sector!=4096)||n%sector||sb<tn_encode_scratch(n)||(uintptr_t)tmp%4)return -1;
  if(iszero(in,n)){*codec=TN_ZERO;*stored=0;return 0;}
- *codec=TN_RAW;*stored=n;copy(out,in,n);
- q=sparse_encode(in,n,sector,tmp,n);
- if(q&&q<*stored){copy(out,tmp,q);*codec=TN_SPARSE;*stored=q;}
+ *codec=TN_RAW;*stored=n;
+ /* Write candidates into the final buffer only when they win. An
+  * incompressible chunk now incurs one RAW copy, not one upfront copy
+  * followed by another. */
+ q=sparse_encode(in,n,sector,out,n);
+ if(q&&q<*stored){*codec=TN_SPARSE;*stored=q;}
  hash=(uint32_t*)(tmp+n);
  q=lz4_encode(in,n,tmp,*stored,hash);
  if(q&&q<*stored){copy(out,tmp,q);*codec=TN_LZ4;*stored=q;}
+ if(*codec==TN_RAW)copy(out,in,n);
  return 0;
 }
 int tn_job_begin(tn_job *j,const tn_manifest *m,const uint8_t image[32],uint64_t session,uint64_t target,uint64_t size,unsigned sector,int authorized,uint8_t *bits,size_t cap){
