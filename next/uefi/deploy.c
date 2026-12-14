@@ -56,11 +56,11 @@ static void bundle_close(bundle *b){
  if(b->manifest)BS->free(b->manifest);
  z(b,sizeof(*b));
 }
-static status bundle_open(bundle *b,volume *v,const char *name){
+static status bundle_open(bundle *b,volume *v,const ch16 *name){
  file *f=0;status s,c;uint64_t bytes;
  z(b,sizeof(*b));b->partid=UINT32_MAX;
  if(!volume_bound(v,0))return ERR(13);
- if((s=v->s->volume(v->s,&b->root))||(s=openf(b->root,name,MODE_R,0,&b->dir))||
+ if((s=v->s->volume(v->s,&b->root))||(s=b->root->open(b->root,&b->dir,name,MODE_R,0))||
     (s=openf(b->dir,"manifest.tix",MODE_R,0,&f)))goto done;
  s=file_size(f,&bytes);if(s)goto done;
  if(bytes<128||bytes>MAX_INDEX+128ull){s=ERR(7);goto done;}
@@ -80,6 +80,7 @@ done:
  if(s)bundle_close(b);
  return s;
 }
+#include "image_catalog.h"
 static status bundle_payload(bundle *b,const tn_object *o,uint8_t *payload){
  status s;char name[18];
  if(!o->stored)return 0;
@@ -132,14 +133,14 @@ static status full_readback(disk *d,const uint8_t id[32],const tn_manifest *m,ui
  tn_sha256_final(&hash,h);return tn_equal(h,m->source,32)?0:ERR(7);
 }
 static status local_restore(void){
- bundle b;int vi,di,policy;char name[33];disk *d;status s=ERR(21);uint8_t id[32],digest[32];void *raw0=0,*payload0=0;uint8_t *raw,*payload;size_t align;
+ bundle b;int vi,di,policy;disk *d;status s=ERR(21);uint8_t id[32],digest[32];void *raw0=0,*payload0=0;uint8_t *raw,*payload;size_t align;
  tn_sha256_ctx hash;z(&b,sizeof(b));
  vi=browser(1);if(vi<0)return ERR(21);
- print("IMAGE DIRECTORY NAME: ");if(line(name,sizeof(name))||!name_ok(name))return ERR(2);
- if((s=bundle_open(&b,&volumes[vi],name)))goto done;
+ if((s=catalog_open((unsigned)vi,&b)))goto done;
  print("MANIFEST_OK LOGICAL=");num(b.m.bytes);print(" SECTOR=");num(b.m.sector);print(" SOURCE_SHA256=");hex(b.m.source,32);print("\r\n");
  di=browser(0);if(di<0){s=ERR(21);goto done;}d=&disks[di];
- policy=choice("RESTORE POLICY 0=VERIFY (preflight + disk readback), 1=FAST (object hash + flush): ",2);
+ {const char *const policies[]={"VERIFY - full preflight and target readback","FAST - object hashes and flush, no target readback"};
+ policy=operator_choice("RESTORE POLICY MENU","RESTORE POLICY: ",policies,2);}
  if(policy<0){s=ERR(21);goto done;}
  if(!confirm_disk(d,&b.m,&disks[volumes[vi].parent],id)){print("REFUSED TARGET IDENTITY/GEOMETRY/PROTECTION\r\n");s=ERR(15);goto done;}
  align=d->align>4096?d->align:4096;
@@ -179,8 +180,10 @@ static status experimental_capture(void){
  if(same_disk(&disks[src],&disks[volumes[dst].parent])||volumes[dst].readonly){
   print("REFUSED SAME DISK OR READONLY DESTINATION\r\n");return ERR(15);
  }
- print("IMAGE NAME (letters/digits/_/-, 1-32 chars): ");if(line(name,sizeof(name))||!name_ok(name))return ERR(2);
- resume=choice("MODE 0=NEW 1=RESUME (Enter): ",2);if(resume<0)return ERR(21);
+ {const char *const modes[]={"NEW - create a new named image","RESUME - select an interrupted capture"};
+ resume=operator_choice("CAPTURE MODE","MODE 0=NEW 1=RESUME: ",modes,2);if(resume<0)return ERR(21);}
+ if(resume){status s=catalog_resume((unsigned)dst,name);if(s)return s;}
+ else {print("IMAGE NAME (letters/digits/_/-, 1-32 chars): ");if(line(name,sizeof(name))||!name_ok(name))return ERR(2);}
  print("SOURCE=");num((unsigned)src);print(" DESTINATION=");num((unsigned)dst);
  print(" TYPE CAPTURE TO AUTHORIZE: ");
  if(line(confirm,sizeof(confirm))||!tn_equal(confirm,"CAPTURE",7)||confirm[7])return ERR(21);
@@ -192,8 +195,8 @@ status EFIAPI efi_main(handle image,systab *st){
  int mode;status s;
  if(!st||!st->boot||!st->out||!st->in)return ERR(2);
  ST=st;BS=st->boot;BS->watchdog(0,0,0,0);
- print("\r\nTITAN NEXT / EXPERIMENTAL ENGINE\r\n0 CAPTURE | 1 LOCAL RESTORE | 2 LAN SERVER | 3 LAN CLIENT\r\n");
- mode=choice("OPERATION: ",4);
+ {const char *const operations[]={"CAPTURE   | create or resume a disk image","LOCAL RESTORE   | choose existing image and target","LAN SERVER   | distribute an indexed image","LAN CLIENT   | receive and verify a disk image"};
+ picker_graphics=1;mode=operator_choice("MAIN MENU / EXPERIMENTAL","OPERATION: ",operations,4);}
  if(mode<0||mode>3)return ERR(21);
  if(!snapshot_boot(image)&&mode!=0){print("REFUSED BOOT DEVICE ID UNKNOWN\r\n");return ERR(15);}
  nd=nv=0;z(identities,sizeof(identities));connect_storage();if((s=scan()))return s;

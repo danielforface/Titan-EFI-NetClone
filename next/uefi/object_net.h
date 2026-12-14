@@ -136,11 +136,10 @@ static status server_object(server_state *s,uint64_t cid,ip4 to){
  return 0;
 }
 static status lan_server(void){
- int vi,expected,pace;char name[33];bundle b;server_state *s=0;status e=ERR(21),c;
+ int vi,expected,pace;bundle b;server_state *s=0;status e=ERR(21),c;
  z(&b,sizeof(b));
  vi=browser(1);if(vi<0)return ERR(21);
- print("IMAGE DIRECTORY NAME: ");if(line(name,sizeof(name))||!name_ok(name))return ERR(2);
- if((e=bundle_open(&b,&volumes[vi],name)))goto done;
+ if((e=catalog_open((unsigned)vi,&b)))goto done;
  expected=choice("REQUIRED CLIENTS (1-128): ",129);if(expected<1){e=ERR(21);goto done;}
  pace=choice("PACING MICROSECONDS PER DATAGRAM (0-5000): ",5001);if(pace<0){e=ERR(21);goto done;}
  if((e=BS->alloc(4,sizeof(*s),(void **)&s)))goto done;

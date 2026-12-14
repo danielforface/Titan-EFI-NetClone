@@ -6,6 +6,24 @@ import argparse,json,re,shutil,socket,subprocess,tempfile,time
 from pathlib import Path
 from .qemu_capture import firmware,Console,fixture,vm,extract,run,MIB,SIZE,ANSI
 from host.image import Image,filehash
+def select_catalog(con,exercise=False):
+    seen=set();blocked=set();chosen=None;returning=False
+    log=con.wait("IMAGE INDEX:",30)
+    for _ in range(32):
+        page=log.rsplit("IMAGE CATALOG",1)[-1]
+        matches=re.findall(r"IMAGE \[(\d+)\] (INDEX OK|RESUME ONLY|IMPORT REQUIRED|INVALID / BLOCKED) \| ([^\n\r]+)",page)
+        for idx,state,name in matches:
+            seen.add(state)
+            if state=="INDEX OK" and name.strip().casefold()=="capture":chosen=idx
+            if exercise and state!="INDEX OK" and state not in blocked:
+                con.send(idx);con.wait("IMAGE_NOT_SELECTABLE",30)
+                log=con.wait("IMAGE INDEX:",30);blocked.add(state)
+        if chosen is not None and (not exercise or {"RESUME ONLY","IMPORT REQUIRED","INVALID / BLOCKED"}<=blocked):
+            if any(idx==chosen and state=="INDEX OK" for idx,state,_ in matches):
+                con.send(chosen);return
+            returning=True
+        con.send("P" if returning else "N");log=con.wait("IMAGE INDEX:",30)
+    raise AssertionError(f"catalog missing selectable capture or states {seen}: {log[-3000:]}")
 def restore_vm(root,dest,target,mode,efi):
     code,template=firmware();vars=root/f"restore-{mode}.vars";shutil.copyfile(template,vars)
     boot=root/f"restore-{mode}-boot";(boot/"EFI/BOOT").mkdir(parents=True);shutil.copyfile(efi,boot/"EFI/BOOT/BOOTX64.EFI")
@@ -38,11 +56,12 @@ def restore_vm(root,dest,target,mode,efi):
             con.wait("OPERATION:",60);con.send(1)
             log=con.wait("IMAGE VOLUME INDEX:",30)
             if mode=="verify":
+                con.send("G");con.wait("IMAGE VOLUME INDEX:",30)
                 con.send("G");con.wait("PICKER_GOP_RENDER_OK",30)
                 log=con.text
             matches=sorted(set(re.findall(r"VOLUME \[(\d+)\] PARENT=\d+ FREE=\d+ LABEL=CAPTURE ID=",log)))
             if len(matches)!=1:raise AssertionError(f"ambiguous image volume: {log[-3000:]}")
-            con.send(matches[0]);con.wait("IMAGE DIRECTORY NAME:",30);con.send("capture")
+            con.send(matches[0]);select_catalog(con,exercise=(mode=="verify"))
             log=con.wait("TARGET DISK INDEX:",30)
             for _ in range(12):
                 page=log.rsplit("PHYSICAL DISKS",1)[-1]
@@ -73,7 +92,21 @@ def main():
         run("mkfs.fat","-F","32","-n","CAPTURE",str(dest))
         vm(root,src,dest,"exact",Path("build/TITAN_NEXT_EXPERIMENTAL.EFI").resolve(),experimental=True)
         bundle=extract(dest,root,"first");assert Image(bundle).verify()==expected
+        run("mmd","-i",str(dest),"::/pending")
+        run("mcopy","-i",str(dest),str(bundle/"capture.header"),"::/pending/capture.header")
+        run("mcopy","-i",str(dest),str(bundle/"capture.journal"),"::/pending/capture.journal")
+        run("mmd","-i",str(dest),"::/broken")
+        bad=root/"manifest.tix";bad.write_bytes(b"bad manifest")
+        run("mcopy","-i",str(dest),str(bad),"::/broken/manifest.tix")
+        old=root/"old.img";old.write_bytes(b"NCLSPRS1"+bytes(128))
+        run("mcopy","-i",str(dest),str(old),"::/old.img")
         efi=Path("build/TITAN_NEXT_EXPERIMENTAL.EFI").resolve()
+        resume_dest=root/"resume-fat.raw"
+        with resume_dest.open("wb") as f:f.truncate(64*MIB)
+        run("mkfs.fat","-F","32","-n","CAPTURE",str(resume_dest))
+        vm(root,src,resume_dest,"interrupted",efi,experimental=True)
+        vm(root,src,resume_dest,"resume",efi,experimental=True)
+        assert Image(extract(resume_dest,root,"resumed")).verify()==expected
         def target(mode):
             t=root/f"{mode}.raw"
             with t.open("wb") as f:
@@ -90,7 +123,7 @@ def main():
         t=target("corrupt");before=filehash(t).hex();restore_vm(root,dest,t,"corrupt",efi)
         assert filehash(t).hex()==before
         assert filehash(src).hex()==expected
-        result={"qemu_ovmf":True,"verified_and_fast_restores_byte_exact":True,"prefilled_target_zero_runs":True,"wrong_target_id_refused":True,"gop_picker_toggle_exercised":True,"multi_page_picker_exercised":True,"same_executable_capture_and_restore":True,"corrupt_image_preflight_no_write":True,"source_sha256":expected,"scope":"synthetic file drives, not physical deployment"}
+        result={"qemu_ovmf":True,"verified_and_fast_restores_byte_exact":True,"prefilled_target_zero_runs":True,"wrong_target_id_refused":True,"gop_picker_toggle_exercised":True,"image_catalog_states_and_blocked_selection":True,"catalog_resume_byte_exact":True,"multi_page_picker_exercised":True,"same_executable_capture_and_restore":True,"corrupt_image_preflight_no_write":True,"source_sha256":expected,"scope":"synthetic file drives, not physical deployment"}
         print("QEMU_NEXT_LOCAL_RESTORE_PASS",json.dumps(result),flush=True)
         if a.output:a.output.write_text(json.dumps(result,indent=2)+"\n")
 if __name__=="__main__":main()

@@ -80,8 +80,16 @@ def vm(root,src,dest,mode,efi,experimental=False):
             if mode=="same":
                 con.wait("REFUSED SAME PHYSICAL DISK",20)
                 return
-            con.wait("IMAGE NAME",30);con.send("capture")
-            con.wait("MODE 0=NEW 1=RESUME",30);con.send(1 if mode=="resume" else 0)
+            if experimental:
+                con.wait("MODE 0=NEW 1=RESUME",30);con.send(1 if mode=="resume" else 0)
+                if mode=="resume":
+                    log=con.wait("IMAGE INDEX:",30)
+                    m=re.findall(r"IMAGE \[(\d+)\] RESUME ONLY \| capture",log,re.I)
+                    assert len(set(m))==1;con.send(m[0])
+                else:con.wait("IMAGE NAME",30);con.send("capture")
+            else:
+                con.wait("IMAGE NAME",30);con.send("capture")
+                con.wait("MODE 0=NEW 1=RESUME",30);con.send(1 if mode=="resume" else 0)
             con.wait("TYPE CAPTURE TO AUTHORIZE",30);con.send("CAPTURE")
             if mode=="interrupted":
                 con.wait("CAPTURE_BYTES=33554432",180)

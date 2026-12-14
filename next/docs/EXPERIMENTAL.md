@@ -25,14 +25,13 @@ Restore requires an exact target geometry and explicit path-ID confirmation,
 followed by ERASE. Do not disable Secure Boot on production machines merely
 to test; use an isolated test machine with recoverable settings.
 
-- 0 CAPTURE: select source disk, distinct writable destination volume, new
-  directory name, 0 NEW or 1 RESUME, then literal CAPTURE.
-- 1 LOCAL RESTORE: select image volume and directory, exact target disk,
+- 0 CAPTURE: select source disk, distinct writable destination volume, 0 NEW (enter a new image name) or 1 RESUME (choose an interrupted image from the catalogue), then literal CAPTURE.
+- 1 LOCAL RESTORE: select image volume and the existing image from its catalogue, exact target disk,
   0 VERIFY or 1 FAST. Type the displayed 16-hex target path ID, then ERASE.
   VERIFY scans the image before writing and reads the target back. FAST
   still verifies each object, whole expanded stream and Flush; no target
   readback, so it is not a physical verification claim.
-- 2 LAN SERVER: select image volume and directory, enter expected clients,
+- 2 LAN SERVER: select image volume and the existing image from its catalogue, enter expected clients,
   manual pacing (microseconds per UDP datagram; 0 = no explicit delay),
   and a unique random 32-hex-character shared session key.
 - 3 LAN CLIENT: enter a unique host number 2–254 and the same session key,
@@ -41,7 +40,7 @@ to test; use an isolated test machine with recoverable settings.
   receiver, then two receivers. Start with conservative manual pacing
   rather than assuming 0 is safe on every firmware.
 
-Disk/volume browser: N/P + Enter or Page Up/Down, D followed by a space and
+The four-role main menu, storage and image catalogue use GOP when available; G switches to console. Up/Down moves focus, Enter selects, or enter the visible index. N/P + Enter or Page Up/Down changes pages, D followed by a space and
 the visible index for details, G + Enter to switch text/GOP, X to cancel.
 Model/serial are shown when firmware actually exposes them; path IDs are
 hardware-path fingerprints, not guaranteed permanent drive serial numbers.
@@ -91,3 +90,7 @@ silently changing any sector. Free-but-nonzero NTFS clusters remain present.
 Compact GPT/NTFS policy, physical 4Kn qualification, sustained 512 GB
 benchmark, direct hardware drivers and disk writes on the source never
 belong to this qualification. Do not infer 1 GbE line rate from QEMU.
+
+## Existing-image catalogue
+
+After selecting a filesystem volume, NEXT enumerates its root for TITANIX1 bundles and `.img`/`.raw` import candidates. INDEX OK means manifest structure and part lengths passed; payload verification still occurs in the operation. RESUME ONLY, INVALID / BLOCKED and IMPORT REQUIRED cannot be deployed. A chosen manifest is opened again and its hash compared to the catalogue snapshot. Resume selects a pending capture and still performs original source/journal validation. New captures alone ask for a new name. No nested-directory search or direct legacy decoding is claimed. The catalogue is bounded and fails explicitly rather than silently dropping entries. The capture-only artifact is not the four-role application. Use only the final all-gates experimental artifact.
