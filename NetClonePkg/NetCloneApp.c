@@ -2359,10 +2359,12 @@ STATIC EFI_STATUS NetCloneMpReaderInitInternal(
     return EFI_INVALID_PARAMETER;
   }
 
-  if(!CaptureVerification && !NcIxManifestPath(BasePath))
+  if(!CaptureVerification)
   {
-    Status=NcCapturePending(Root,BasePath);
-    if(EFI_ERROR(Status))return Status;
+    if(!NcIxManifestPath(BasePath)){
+      Status=NcCapturePending(Root,BasePath);
+      if(EFI_ERROR(Status))return Status;
+    }
   }
   ZeroMem(R, sizeof(*R));
   R->Root = Root;
@@ -10514,8 +10516,8 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
   UINTN HandleCount;
   UINTN Index;
   EFI_BLOCK_IO_PROTOCOL *BlockIo;
-  EFI_HANDLE Candidates[10];
-  EFI_BLOCK_IO_PROTOCOL *CandidateBios[10];
+  EFI_HANDLE Candidates[64];
+  EFI_BLOCK_IO_PROTOCOL *CandidateBios[64];
   UINTN CandidateCount;
 
   if ((OutHandle == NULL) || (OutBlockIo == NULL))
@@ -10536,7 +10538,7 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
     return Status;
   }
 
-  for (Index = 0; Index < HandleCount && CandidateCount < 10; Index++)
+  for (Index = 0; Index < HandleCount; Index++)
   {
     BlockIo = NULL;
     Status = gBS->HandleProtocol(Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
@@ -10574,6 +10576,7 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
       continue;
     }
 
+    if(CandidateCount>=64u){FreePool(Handles);Print(L"DISK_LIST_TOO_LARGE; no automatic truncation\n");return EFI_OUT_OF_RESOURCES;}
     Candidates[CandidateCount] = Handles[Index];
     CandidateBios[CandidateCount] = BlockIo;
     CandidateCount++;
@@ -10589,89 +10592,92 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
     return EFI_NOT_FOUND;
   }
 
-  Print(L"\n%s (0-%u). No automatic default.\n",gNcBootAuditSelection?L"BOOT AUDIT / READ ONLY":L"Select physical disk",(UINT32)(CandidateCount - 1));
   {
-    for (Index = 0; Index < CandidateCount; Index++)
-    {
-      UINT64 Blocks = CandidateBios[Index]->Media->LastBlock + 1;
-      UINT64 Bytes = Blocks * CandidateBios[Index]->Media->BlockSize;
-      Print(L"  [%u] %lu MiB  BlockSize=%u IoAlign=%u\n",
-            (UINT32)Index,
-            Bytes / (1024ull * 1024ull),
-            CandidateBios[Index]->Media->BlockSize,
-            CandidateBios[Index]->Media->IoAlign);
-      NetClonePrintDiskIdentity(Candidates[Index], CandidateBios[Index]);
-      NetClonePrintDiskMountedVolumes(Candidates[Index]);
-     }
-
-    Print(L"Choice (press 0-%u, Enter is not accepted): ", (UINT32)(CandidateCount - 1));
-    {
-      NC_GUI_FLOW_ITEM Items[10];
-      ZeroMem(Items,sizeof(Items));
-      for(Index=0u;Index<CandidateCount;Index++)
-      {
-        CHAR8 Model[52],Serial[25];
-        BOOLEAN IdentityOk=NcGuiDiskIdentify(Candidates[Index],Model,sizeof(Model),
-                                               Serial,sizeof(Serial));
-        UINT64 Capacity=(CandidateBios[Index]->Media->LastBlock+1ull) *
-                         CandidateBios[Index]->Media->BlockSize;
-        AsciiSPrint(Items[Index].Title,sizeof(Items[Index].Title),"%a",Model);
-        AsciiSPrint(Items[Index].Description,sizeof(Items[Index].Description),
-              "%lu MiB | Sector %u | MediaId %u | %a",
-              Capacity>>20,CandidateBios[Index]->Media->BlockSize,
-              CandidateBios[Index]->Media->MediaId,Serial);
-        AsciiSPrint(Items[Index].Meta,sizeof(Items[Index].Meta),"%a",
-              IdentityOk?"IDENTIFIED":"CHECK CONSOLE");
-        if(IdentityOk)
-        {
-          EFI_DEVICE_PATH_PROTOCOL *DevicePath=DevicePathFromHandle(Candidates[Index]);
-          CHAR16 *FullPath=DevicePath!=NULL?
-              ConvertDevicePathToText(DevicePath,TRUE,TRUE):NULL;
-          if(FullPath!=NULL)
-          {
-            CHAR8 PathAscii[144];
-            UINTN Len;
-            NcGuiAscii(PathAscii,sizeof(PathAscii),FullPath);
-            Len=AsciiStrLen(PathAscii);
-            AsciiSPrint(Items[Index].Meta,sizeof(Items[Index].Meta),
-                       "PATH:%a",PathAscii+(Len>35u?Len-35u:0u));
-            FreePool(FullPath);
-          }
-        }
+    UINTN Chosen=0,Page=0;
+    BOOLEAN Detail=FALSE;
+    /* Keep the original GOP renderer; cache the same identity strings used
+     * by the text page. Page indices are explicit, never a default Enter. */
+    NC_GUI_FLOW_ITEM Snapshot[64];
+    BOOLEAN KnownRows[64];
+    UINT32 MediaIds[64],Sectors[64];UINT64 LastBlocks[64];
+    UINT8 PathHashes[64][32];BOOLEAN HasPath[64];
+    ZeroMem(Snapshot,sizeof(Snapshot));ZeroMem(PathHashes,sizeof(PathHashes));
+    for(Index=0;Index<CandidateCount;Index++){
+      CHAR8 Model[52],Serial[25],Id[17];UINT64 Capacity;
+      EFI_DEVICE_PATH_PROTOCOL *Dp=DevicePathFromHandle(Candidates[Index]);
+      EFI_BLOCK_IO_MEDIA *M=CandidateBios[Index]->Media;
+      KnownRows[Index]=NcGuiDiskIdentify(Candidates[Index],Model,sizeof(Model),Serial,sizeof(Serial));
+      MediaIds[Index]=M->MediaId;Sectors[Index]=M->BlockSize;LastBlocks[Index]=M->LastBlock;
+      Capacity=M->BlockSize&&M->LastBlock<~(UINT64)0/M->BlockSize?(M->LastBlock+1ull)*M->BlockSize:0ull;
+      HasPath[Index]=(BOOLEAN)(Dp&&IsDevicePathValid(Dp,4096u));
+      if(HasPath[Index]){
+        STATIC CONST CHAR8 Hex[]="0123456789abcdef";
+        NcIxSha(Dp,GetDevicePathSize(Dp),PathHashes[Index]);
+        for(UINTN J=0;J<8u;J++){Id[2u*J]=Hex[PathHashes[Index][J]>>4];Id[2u*J+1u]=Hex[PathHashes[Index][J]&15u];}
+        Id[16]=0;
+      }else AsciiSPrint(Id,sizeof(Id),"UNKNOWN");
+      AsciiSPrint(Snapshot[Index].Title,sizeof(Snapshot[Index].Title),"%a",Model);
+      AsciiSPrint(Snapshot[Index].Description,sizeof(Snapshot[Index].Description),"%lu MiB | Sector %u | %a",Capacity>>20,M->BlockSize,Serial);
+      AsciiSPrint(Snapshot[Index].Meta,sizeof(Snapshot[Index].Meta),"ID:%a %a",Id,M->RemovableMedia?"REMOVABLE":"FIXED");
+    }
+    for(;;){
+      EFI_INPUT_KEY Key;UINTN First=Page*NC_PICK_PAGE,Shown=CandidateCount-First;
+      CHAR8 Heading[64];
+      if(Shown>NC_PICK_PAGE)Shown=NC_PICK_PAGE;
+      if(!gNcGui.Enabled&&Page&&gST&&gST->ConOut)(VOID)gST->ConOut->ClearScreen(gST->ConOut);
+      Print(L"\n%s (0-%u). No automatic default. Page %u/%u\n",gNcBootAuditSelection?L"BOOT AUDIT / READ ONLY":L"Select physical disk",(UINT32)(Shown-1),(UINT32)(Page+1),(UINT32)((CandidateCount+NC_PICK_PAGE-1)/NC_PICK_PAGE));
+      for(Index=0;Index<Shown;Index++){
+        UINTN J=First+Index;EFI_BLOCK_IO_MEDIA *M=CandidateBios[J]->Media;
+        UINT64 Bytes=M->BlockSize&&M->LastBlock<~(UINT64)0/M->BlockSize?(M->LastBlock+1ull)*M->BlockSize:0ull;
+        Print(L"  [%u] %lu MiB  BlockSize=%u IoAlign=%u\n",(UINT32)Index,Bytes>>20,M->BlockSize,M->IoAlign);
+        Print(L"      %a | %a\n      %a / MediaId=%u\n",Snapshot[J].Title,Snapshot[J].Description,Snapshot[J].Meta,M->MediaId);
       }
-      NcGuiPresentOperator(NcGuiScopeDisk,
-          Destructive?"CHOOSE DISK TO ERASE":(gNcBootAuditSelection?"BOOT AUDIT / READ ONLY":"SELECT SOURCE DISK"),
-          "PHYSICAL DISKS / NEVER AUTOPICK",
-          "MODEL, CAPACITY, SECTOR AND SERIAL SHOWN WHEN FIRMWARE REPORTS THEM",
-          Items,CandidateCount,0ull,0ull,Destructive);
+      AsciiSPrint(Heading,sizeof(Heading),"%a / PAGE %u OF %u",Destructive?"CHOOSE DISK TO ERASE":(gNcBootAuditSelection?"BOOT AUDIT":"SELECT SOURCE DISK"),(UINT32)(Page+1),(UINT32)((CandidateCount+NC_PICK_PAGE-1)/NC_PICK_PAGE));
+      NcGuiPresentOperator(NcGuiScopeDisk,Heading,"PHYSICAL DISKS / MODEL / SERIAL / PATH ID",
+           "N/P PAGES | D THEN NUMBER: FULL DETAILS | G MODE | NUMBER SELECTS",
+           Snapshot+First,Shown,0ull,0ull,Destructive);
+      Print(L"N/P page; D then number for full details (no writes).\nChoice (press 0-%u, Enter is not accepted): ",(UINT32)(Shown-1));
+      Key=NetCloneReadKey();
+      if(Key.ScanCode==SCAN_PAGE_DOWN||Key.UnicodeChar==L'n'||Key.UnicodeChar==L'N'){if(First+Shown<CandidateCount)Page++;continue;}
+      if(Key.ScanCode==SCAN_PAGE_UP||Key.UnicodeChar==L'p'||Key.UnicodeChar==L'P'){if(Page)Page--;continue;}
+      if(Key.UnicodeChar==L'D'||Key.UnicodeChar==L'd'){
+        Print(L"Details for which visible disk? ");
+        Key=NetCloneReadKey();Detail=TRUE;
+      }
+      if(Key.UnicodeChar<L'0'||Key.UnicodeChar>(CHAR16)(L'0'+Shown-1)){
+        Print(L"Disk selection cancelled; explicit selection required.\n");return EFI_ABORTED;
+      }
+      Chosen=First+(UINTN)(Key.UnicodeChar-L'0');
+      if(Detail){
+        NC_GUI_FLOW_ITEM Details[10];UINTN Count=1;
+        EFI_DEVICE_PATH_PROTOCOL *Dp=DevicePathFromHandle(Candidates[Chosen]);
+        CHAR16 *Full=Dp?ConvertDevicePathToText(Dp,TRUE,TRUE):NULL;
+        Detail=FALSE;ZeroMem(Details,sizeof(Details));CopyMem(Details,&Snapshot[Chosen],sizeof(Details[0]));
+        NetClonePrintDiskIdentity(Candidates[Chosen],CandidateBios[Chosen]);
+        NetClonePrintDiskMountedVolumes(Candidates[Chosen]);
+        if(Full){
+          UINTN Off=0,Len=StrLen(Full);
+          while(Off<Len&&Count<10u){
+            UINTN Take=Len-Off>50u?50u:Len-Off;
+            for(UINTN J=0;J<Take;J++)Details[Count].Title[J]=(CHAR8)(Full[Off+J]<=126u&&Full[Off+J]>=32u?Full[Off+J]:'?');
+            Off+=Take;Count++;
+          }
+          FreePool(Full);
+        }
+        NcGuiPresentOperator(NcGuiScopeDisk,"DISK DETAILS / READ ONLY","MODEL / SERIAL / HARDWARE PATH","G CONSOLE FOR COMPLETE VOLUME DETAILS | ANY KEY BACK",Details,Count,0ull,0ull,FALSE);
+        Print(L"Any key returns to selection. No disk write authorized.\n");
+        (VOID)NetCloneReadKey();continue;
+      }
+      Print(L"%c\n",Key.UnicodeChar);break;
     }
-    EFI_INPUT_KEY Key = NetCloneReadKey();
-    UINTN Chosen;
-    if (Key.UnicodeChar < L'0' || Key.UnicodeChar > (CHAR16)(L'0' + (CandidateCount - 1)))
-    {
-      Print(L"Disk selection cancelled; explicit selection required.\n");
-      return EFI_ABORTED;
-    }
-    Chosen = (UINTN)(Key.UnicodeChar - L'0');
-    Print(L"%c\n", Key.UnicodeChar);
     if (Destructive)
     {
       EFI_INPUT_KEY Confirm;
       Print(L"WARNING: Disk [%u] will be OVERWRITTEN. Press uppercase W to authorize (w also accepted, no Enter): ", (UINT32)Chosen);
       {
         NC_GUI_FLOW_ITEM Selected;
-        CHAR8 Model[52],Serial[25];
-        BOOLEAN Known;
-        UINT64 Capacity=(CandidateBios[Chosen]->Media->LastBlock+1ull) *
-                          CandidateBios[Chosen]->Media->BlockSize;
-        ZeroMem(&Selected,sizeof(Selected));
-        Known=NcGuiDiskIdentify(Candidates[Chosen],Model,sizeof(Model),
-                                Serial,sizeof(Serial));
-        AsciiSPrint(Selected.Title,sizeof(Selected.Title),"%a",Model);
-        AsciiSPrint(Selected.Description,sizeof(Selected.Description),
-             "%lu MiB / Sector %u / Serial %a",Capacity>>20,
-             CandidateBios[Chosen]->Media->BlockSize,Serial);
-        AsciiSPrint(Selected.Meta,sizeof(Selected.Meta),"DISK %u",(UINT32)Chosen);
+        BOOLEAN Known=KnownRows[Chosen];
+        CopyMem(&Selected,&Snapshot[Chosen],sizeof(Selected));
         if(!Known)
         {
           /* Even if this step starts in text mode, an opt-in G must never
@@ -10704,6 +10710,18 @@ STATIC EFI_STATUS NetCloneSelectTargetDisk(IN BOOLEAN Destructive, OUT EFI_HANDL
       {
         Print(L"Cancelled: destructive write was not authorized.\n");
         return EFI_ABORTED;
+      }
+      {
+        EFI_BLOCK_IO_PROTOCOL *Current=NULL;EFI_DEVICE_PATH_PROTOCOL *Dp=DevicePathFromHandle(Candidates[Chosen]);UINT8 H[32];
+        if(EFI_ERROR(gBS->HandleProtocol(Candidates[Chosen],&gEfiBlockIoProtocolGuid,(VOID **)&Current))||Current!=CandidateBios[Chosen]||
+           !Current->Media||!Current->Media->MediaPresent||Current->Media->ReadOnly||Current->Media->MediaId!=MediaIds[Chosen]||Current->Media->BlockSize!=Sectors[Chosen]||Current->Media->LastBlock!=LastBlocks[Chosen])
+          return EFI_MEDIA_CHANGED;
+        if(HasPath[Chosen]){
+          if(!Dp||!IsDevicePathValid(Dp,4096u))return EFI_MEDIA_CHANGED;
+          NcIxSha(Dp,GetDevicePathSize(Dp),H);if(!NcIxEqual(H,PathHashes[Chosen],32))return EFI_MEDIA_CHANGED;
+        }
+        if((gNcBootVolumeHandle&&!NetCloneImageVolumeIsSeparateDisk(Candidates[Chosen],gNcBootVolumeHandle))||
+           (gNcImageSourceVolumeHandle&&!NetCloneImageVolumeIsSeparateDisk(Candidates[Chosen],gNcImageSourceVolumeHandle)))return EFI_SECURITY_VIOLATION;
       }
       Print(L"Write target confirmed.\n");
     }
@@ -11725,120 +11743,56 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
   }
   else
   {
-    // Restore sparse stream.
-    UINT64 RestoredBytes = 0;
-    ZeroMem(Buf.Aligned, Buf.Size);
-
-    while (RestoredBytes < DiskBytes)
+    /* Coalesce logical records into aligned 4MiB writes.  A DATA read
+     * never contaminates a subsequent ZERO extent.  Progress is based
+     * on completed writes, not merely parsed record lengths. */
+    UINT64 RestoredBytes = 0,WriteCalls=0,Records=0;
+    UINTN Staged=0;
+    while(RestoredBytes<DiskBytes)
     {
       NETCLONE_SPARSE_REC Rec;
-      UINTN ReadSize;
-      UINT64 Remaining;
-
-      ReadSize = sizeof(Rec);
-      Status = NetCloneMpReaderRead(&Mp, &ReadSize, &Rec);
-      if (EFI_ERROR(Status) || (ReadSize != sizeof(Rec)))
-      {
-        Print(L"Sparse record read failed at restored=%lu: %r\n", RestoredBytes, Status);
-        if (!EFI_ERROR(Status))
-        {
-          Status = EFI_DEVICE_ERROR;
+      UINTN ReadSize=sizeof(Rec);
+      UINT64 Left;
+      Status=NetCloneMpReaderRead(&Mp,&ReadSize,&Rec);
+      if(EFI_ERROR(Status)||ReadSize!=sizeof(Rec)||
+         (Rec.Kind!=NETCLONE_REC_ZERO&&Rec.Kind!=NETCLONE_REC_DATA)||
+         !Rec.Length||Rec.Length%BlockSize||(UINT64)Rec.Length>DiskBytes-RestoredBytes){
+        Status=EFI_COMPROMISED_DATA;
+        Print(L"SPARSE_RECORD_REJECTED at=%lu\n",RestoredBytes);break;
+      }
+      Records++;
+      Left=Rec.Length;
+      while(Left){
+        UINTN Take=Buf.Size-Staged;
+        UINT8 *Dest=(UINT8 *)Buf.Aligned+Staged;
+        if((UINT64)Take>Left)Take=(UINTN)Left;
+        if(Rec.Kind==NETCLONE_REC_ZERO)ZeroMem(Dest,Take);
+        else {
+          UINTN Got=Take;
+          Status=NetCloneMpReaderRead(&Mp,&Got,Dest);
+          if(EFI_ERROR(Status)||Got!=Take){Status=EFI_COMPROMISED_DATA;break;}
         }
-        break;
-      }
-
-      if (Rec.Kind == NETCLONE_REC_EOF)
-      {
-        if (RestoredBytes != DiskBytes)
-        {
-          Print(L"Sparse EOF early: restored=%lu expected=%lu\n", RestoredBytes, DiskBytes);
-          Status = EFI_VOLUME_CORRUPTED;
-        }
-        break;
-      }
-
-      if ((Rec.Length == 0) || ((Rec.Length % BlockSize) != 0))
-      {
-        Print(L"Sparse record length invalid: %u (BlockSize=%u)\n", Rec.Length, (UINT32)BlockSize);
-        Status = EFI_VOLUME_CORRUPTED;
-        break;
-      }
-
-      Remaining = DiskBytes - RestoredBytes;
-      if ((UINT64)Rec.Length > Remaining)
-      {
-        Print(L"Sparse record overruns disk bytes: len=%u remaining=%lu\n", Rec.Length, Remaining);
-        Status = EFI_VOLUME_CORRUPTED;
-        break;
-      }
-
-      if (Rec.Kind == NETCLONE_REC_ZERO)
-      {
-        UINT64 ZeroDone = 0;
-        /* DATA reads reuse this buffer; never write stale bytes into ZERO runs. */
-        ZeroMem(Buf.Aligned,Buf.Size);
-        while (ZeroDone < Rec.Length)
-        {
-          UINTN BytesThis = (UINTN)(((UINT64)Rec.Length - ZeroDone) > Buf.Size ? Buf.Size : ((UINT64)Rec.Length - ZeroDone));
-          Status = NetCloneWriteBlocks(BlockIo, &BytesWritten, Buf.Aligned, BytesThis);
-          if (EFI_ERROR(Status))
-          {
-            Print(L"Disk write failed (zero run): %r\n", Status);
-            break;
+        Staged+=Take;RestoredBytes+=Take;Left-=Take;
+        if(Staged==Buf.Size){
+          Status=NetCloneWriteBlocks(BlockIo,&BytesWritten,Buf.Aligned,Staged);
+          if(EFI_ERROR(Status))break;
+          WriteCalls++;Staged=0;
+          NcGuiClientProgress("LOCAL SPARSE RESTORE",BytesWritten,DiskBytes,FALSE,FALSE);
+          if(BytesWritten>=ReportAt){
+            Print(L"Progress: %lu MiB / %lu MiB\n",BytesWritten>>20,DiskBytes>>20);
+            ReportAt=BytesWritten+256ull*1024ull*1024ull;
           }
-          ZeroDone += BytesThis;
-        }
-        if (EFI_ERROR(Status))
-        {
-          break;
         }
       }
-      else if (Rec.Kind == NETCLONE_REC_DATA)
-      {
-        UINT64 DataDone = 0;
-        while (DataDone < Rec.Length)
-        {
-          UINTN BytesThis = (UINTN)(((UINT64)Rec.Length - DataDone) > Buf.Size ? Buf.Size : ((UINT64)Rec.Length - DataDone));
-          UINTN LocalRead = BytesThis;
-          Status = NetCloneMpReaderRead(&Mp, &LocalRead, Buf.Aligned);
-          if (EFI_ERROR(Status) || (LocalRead != BytesThis))
-          {
-            Print(L"Sparse data read failed: %r (read %u/%u)\n", Status, (UINT32)LocalRead, (UINT32)BytesThis);
-            if (!EFI_ERROR(Status))
-            {
-              Status = EFI_DEVICE_ERROR;
-            }
-            break;
-          }
-          Status = NetCloneWriteBlocks(BlockIo, &BytesWritten, Buf.Aligned, BytesThis);
-          if (EFI_ERROR(Status))
-          {
-            Print(L"Disk write failed (data run): %r\n", Status);
-            break;
-          }
-          DataDone += BytesThis;
-        }
-        if (EFI_ERROR(Status))
-        {
-          break;
-        }
-      }
-      else
-      {
-        Print(L"Sparse record kind invalid: %u\n", Rec.Kind);
-        Status = EFI_VOLUME_CORRUPTED;
-        break;
-      }
-
-      RestoredBytes += Rec.Length;
-      DoneBytes = RestoredBytes;
-      NcGuiClientProgress("LOCAL SPARSE RESTORE",DoneBytes,DiskBytes,FALSE,FALSE);
-      if (DoneBytes >= ReportAt)
-      {
-        Print(L"Progress: %lu MiB / %lu MiB\n", DoneBytes / (1024ull * 1024ull), DiskBytes / (1024ull * 1024ull));
-        ReportAt += 256ull * 1024ull * 1024ull;
-      }
+      if(EFI_ERROR(Status))break;
     }
+    if(!EFI_ERROR(Status)&&Staged){
+      Status=NetCloneWriteBlocks(BlockIo,&BytesWritten,Buf.Aligned,Staged);
+      if(!EFI_ERROR(Status))WriteCalls++;
+    }
+    DoneBytes=RestoredBytes;
+    Print(L"LOCAL_SPARSE_BATCH records=%lu writeCalls=%lu committed=%lu status=%r\n",Records,WriteCalls,BytesWritten,Status);
+    if(!EFI_ERROR(Status))NcGuiClientProgress("LOCAL SPARSE RESTORE",BytesWritten,DiskBytes,FALSE,FALSE);
   }
 
   if (!EFI_ERROR(Status) && IsSparse)
