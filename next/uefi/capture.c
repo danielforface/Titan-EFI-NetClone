@@ -21,7 +21,7 @@ typedef struct {void *node;ch16 *(EFIAPI *convert)(const uint8_t *,uint8_t,uint8
 static const guid G_FI={0x09576e92,0x6d3f,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
 static systab *ST;static bs *BS;
 typedef struct {handle h;bio *b;const uint8_t *path;size_t path_len;uint64_t total;uint32_t id,sector,align;} disk;
-typedef struct {handle h;fs *s;unsigned parent;uint64_t free,total;uint32_t block;ch16 label[64];} volume;
+typedef struct {handle h;fs *s;unsigned parent;uint64_t free,total;uint32_t block;unsigned readonly;ch16 label[64];} volume;
 static disk disks[MAX_DISKS];static volume volumes[MAX_DISKS];static unsigned nd,nv;
 static void cp(void *to,const void *from,size_t n){uint8_t *a=to;const uint8_t *b=from;while(n--)*a++=*b++;}
 static void z(void *to,size_t n){uint8_t *a=to;while(n--)*a++=0;}
@@ -57,8 +57,8 @@ static status scan(void){handle *h=0;size_t n=0,i;status s=BS->locate_handles(2,
   if(BS->protocol(h[i],&G_FS,(void **)&f)||BS->protocol(h[i],&G_PATH,(void **)&p)||!(pl=pathlen(p)))continue;
   for(j=0;j<nd;j++)if(prefix(&disks[j],p,pl)){match++;owner=j;}
   if(match!=1||f->volume(f,&root))continue;
-  s=root->getinfo(root,&G_FSI,&sz,info);root->close(root);if(s||sz<38||info[8]||disks[owner].b->m->readonly)continue;
-  if(nv>=MAX_DISKS){BS->free(h);return ERR(9);}volumes[nv].h=h[i];volumes[nv].s=f;volumes[nv].parent=(unsigned)owner;volumes[nv].free=le(info+24,8);volumes[nv].total=le(info+16,8);volumes[nv].block=(uint32_t)le(info+32,4);
+  s=root->getinfo(root,&G_FSI,&sz,info);root->close(root);if(s||sz<38||le(info+24,8)>le(info+16,8))continue;
+  if(nv>=MAX_DISKS){BS->free(h);return ERR(9);}volumes[nv].h=h[i];volumes[nv].s=f;volumes[nv].parent=(unsigned)owner;volumes[nv].free=le(info+24,8);volumes[nv].total=le(info+16,8);volumes[nv].block=(uint32_t)le(info+32,4);volumes[nv].readonly=info[8]||disks[owner].b->m->readonly;
   for(j=0;j<63&&36+2*j+1<sz;j++){volumes[nv].label[j]=(ch16)le(info+36+2*j,2);if(!volumes[nv].label[j])break;}nv++;
  }BS->free(h);return nd&&nv?0:ERR(14);
 }
@@ -175,13 +175,14 @@ static status recover_capture(file *dir,file **journal,uint8_t *idx,uint64_t cou
  if((s=(*journal)->setpos(*journal,newbytes)))return s;
  print("RESUME_VERIFIED_CHUNKS=");num(*start);print("\r\n");return 0;
 }
-static int destination_ok(volume *v){
+static int volume_bound(volume *v,int write){
  disk *d=&disks[v->parent];uint64_t total;fs *f=0;const uint8_t *path=0;size_t n,match=0;
- if(!geometry(d->b,&total)||total!=d->total||d->b->m->id!=d->id||d->b->m->readonly)return 0;
+ if(!geometry(d->b,&total)||total!=d->total||d->b->m->id!=d->id||(write&&(d->b->m->readonly||v->readonly)))return 0;
  if(BS->protocol(v->h,&G_FS,(void **)&f)||f!=v->s||BS->protocol(v->h,&G_PATH,(void **)&path)||!(n=pathlen(path))||!prefix(d,path,n))return 0;
  for(unsigned i=0;i<nd;i++)if(prefix(&disks[i],path,n))match++;
  return match==1;
 }
+static int destination_ok(volume *v){return volume_bound(v,1);}
 /* Compute capacity from firmware free space, not source geometry.
  * For a constrained destination the first source-hash pass also counts
  * the exact encoder output. No directory or pending image is created on

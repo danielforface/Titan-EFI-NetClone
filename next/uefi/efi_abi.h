@@ -33,7 +33,9 @@ struct bs {
  status(EFIAPI *check_event)(void *);
  void *InstallProtocolInterface,*ReinstallProtocolInterface,*UninstallProtocolInterface;
  status(EFIAPI *protocol)(handle,const guid *,void **);
- void *Reserved,*RegisterProtocolNotify,*LocateHandle,*LocateDevicePath,*InstallConfigurationTable,*LoadImage,*StartImage,*Exit,*UnloadImage,*ExitBootServices;
+ void *Reserved,*RegisterProtocolNotify,*LocateHandle;
+ status(EFIAPI *locate_path)(const guid *,const uint8_t **,handle *);
+ void *InstallConfigurationTable,*LoadImage,*StartImage,*Exit,*UnloadImage,*ExitBootServices;
  status(EFIAPI *monotonic)(uint64_t *);
  status(EFIAPI *stall)(size_t);
  status(EFIAPI *watchdog)(size_t,uint64_t,size_t,const ch16 *);

@@ -29,11 +29,14 @@ def restore_vm(root,dest,target,mode,efi):
             sock.settimeout(.25);con=Console(sock)
             con.wait("OPERATION:",60);con.send(1)
             log=con.wait("IMAGE VOLUME INDEX:",30)
-            matches=re.findall(r"VOLUME \[(\d+)\] PARENT=\d+ FREE=\d+ LABEL=CAPTURE ID=",log)
+            if mode=="verify":
+                con.send("G");con.wait("PICKER_GOP_ACTIVE",30)
+                log=con.wait("IMAGE VOLUME INDEX:",30)
+            matches=sorted(set(re.findall(r"VOLUME \[(\d+)\] PARENT=\d+ FREE=\d+ LABEL=CAPTURE ID=",log)))
             if len(matches)!=1:raise AssertionError(f"ambiguous image volume: {log[-3000:]}")
             con.send(matches[0]);con.wait("IMAGE DIRECTORY NAME:",30);con.send("capture")
             log=con.wait("TARGET DISK INDEX:",30)
-            matches=re.findall(r"DISK \[(\d+)\] BYTES="+str(SIZE)+r" SECTOR=512 ID=([0-9a-f]{16}) RW",log)
+            matches=sorted(set(re.findall(r"DISK \[(\d+)\] BYTES="+str(SIZE)+r" SECTOR=512 ID=([0-9a-f]{16}) RW",log)))
             if len(matches)!=1:raise AssertionError(f"ambiguous target: {log[-3000:]}")
             idx,id=matches[0];con.send(idx)
             con.wait("RESTORE POLICY",30);con.send(1 if mode=="fast" else 0)
@@ -73,7 +76,7 @@ def main():
         t=target("corrupt");before=filehash(t).hex();restore_vm(root,dest,t,"corrupt",efi)
         assert filehash(t).hex()==before
         assert filehash(src).hex()==expected
-        result={"qemu_ovmf":True,"verified_and_fast_restores_byte_exact":True,"prefilled_target_zero_runs":True,"wrong_target_id_refused":True,"corrupt_image_preflight_no_write":True,"source_sha256":expected,"scope":"synthetic file drives, not physical deployment"}
+        result={"qemu_ovmf":True,"verified_and_fast_restores_byte_exact":True,"prefilled_target_zero_runs":True,"wrong_target_id_refused":True,"gop_picker_toggle_exercised":True,"corrupt_image_preflight_no_write":True,"source_sha256":expected,"scope":"synthetic file drives, not physical deployment"}
         print("QEMU_NEXT_LOCAL_RESTORE_PASS",json.dumps(result),flush=True)
         if a.output:a.output.write_text(json.dumps(result,indent=2)+"\n")
 if __name__=="__main__":main()

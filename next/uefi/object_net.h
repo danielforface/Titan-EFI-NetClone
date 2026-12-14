@@ -160,7 +160,7 @@ static status lan_server(void){
  s->frozen=1;print("LAN_PRIMARY_BEGIN\r\n");
  for(unsigned j=0;j<3;j++){if((e=ctrl_send(s->n,group,s->secret,C_START,s->session,s->hash,0,0,0,0)))goto done;BS->stall(50000);server_control(s);}
  for(uint64_t cid=0;cid<b.m.count;cid++){
-  if(!destination_ok(&volumes[vi])){e=ERR(13);goto done;}
+  if(!volume_bound(&volumes[vi],0)){e=ERR(13);goto done;}
   if((e=server_object(s,cid,group)))goto done;
   s->primary_objects++;
   if((cid+1)%256u==0||cid+1==b.m.count){print("LAN_PRIMARY_OBJECTS=");num(cid+1);print("\r\n");}

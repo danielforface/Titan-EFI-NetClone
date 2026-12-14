@@ -40,62 +40,14 @@ static int media_still(const disk *d,const uint8_t expected[32]){
  if(BS->protocol(d->h,&G_PATH,(void **)&p)||!(n=pathlen(p)))return 0;
  tn_sha256(p,n,h);return tn_equal(h,expected,32)&&!protected_disk(d);
 }
-static void disk_row(unsigned i){
- const disk *d=&disks[i];uint8_t h[32];disk_id(d,h);
- print("DISK [");num(i);print("] BYTES=");num(d->total);print(" SECTOR=");num(d->sector);
- print(" ID=");hex(h,8);print(d->b->m->readonly?" RO":" RW");
- print(d->b->m->removable?" REMOVABLE":" FIXED");
- if(protected_disk(d))print(" BOOT/PROTECTED");
- print("\r\n");
-}
-static void disk_detail(unsigned i){
- path_text *pt=0;const disk *d=&disks[i];disk_row(i);
- print("MEDIA_ID=");num(d->id);print(" IO_ALIGN=");num(d->align);print("\r\n");
- if(!BS->locate_protocol(&G_TEXT,0,(void **)&pt)&&pt&&pt->convert){
-  ch16 *p=pt->convert(d->path,0,0);if(p){print("PATH=");ST->out->print(ST->out,p);print("\r\n");BS->free(p);}
- }
- for(unsigned j=0;j<nv;j++)if(volumes[j].parent==i){
-  print("VOLUME [");num(j);print("] LABEL=");ST->out->print(ST->out,volumes[j].label);
-  print(" FREE=");num(volumes[j].free);print("\r\n");
- }
-}
 static int decimal(const char *s,unsigned cap){
  unsigned v=0;if(!*s)return -1;
  for(;*s;s++){if(*s<'0'||*s>'9'||v>1000u)return -1;v=v*10u+(unsigned)(*s-'0');}
  return v<cap?(int)v:-1;
 }
-static void volume_row(unsigned i){
- volume *v=&volumes[i];uint8_t h[32];disk_id(&disks[v->parent],h);
- print("VOLUME [");num(i);print("] PARENT=");num(v->parent);print(" FREE=");num(v->free);
- print(" LABEL=");ST->out->print(ST->out,v->label);print(" ID=");hex(h,8);print("\r\n");
-}
-/* Use bounded page rendering rather than firmware scrollback. Selection
- * is only of a visible global index; page movement never authorizes I/O. */
-static int browser(int volumes_mode){
- unsigned count=volumes_mode?nv:nd,page=0;char in[24];
- if(!count)return -1;
- for(;;){
-  unsigned first=page*4u,last=first+4u;
-  if(last>count)last=count;
-  ST->out->clear(ST->out);
-  print(volumes_mode?"IMAGE VOLUMES\r\n":"PHYSICAL DISKS\r\n");
-  for(unsigned i=first;i<last;i++){if(volumes_mode)volume_row(i);else disk_row(i);}
-  print("PAGE ");num(page+1);print("/");num((count+3)/4);print("  N/P pages | D index details | X cancel\r\n");
-  print(volumes_mode?"IMAGE VOLUME INDEX: ":"TARGET DISK INDEX: ");
-  if(line(in,sizeof(in)))return -1;
-  if(tn_equal(in,"X",2)||tn_equal(in,"x",2))return -1;
-  if(tn_equal(in,"N",2)||tn_equal(in,"n",2)){if(last<count)page++;continue;}
-  if(tn_equal(in,"P",2)||tn_equal(in,"p",2)){if(page)page--;continue;}
-  if((in[0]=='D'||in[0]=='d')&&in[1]==' '){
-   int d=decimal(in+2,count);if(d>=0){char back[4];ST->out->clear(ST->out);
-    if(volumes_mode)volume_row((unsigned)d);
-    disk_detail(volumes_mode?volumes[d].parent:(unsigned)d);
-    print("Enter to return\r\n");(void)line(back,sizeof(back));}
-   continue;
-  }
-  {int n=decimal(in,count);if(n>=0&&(unsigned)n>=first&&(unsigned)n<last)return n;}
- }
-}
+
+#include "picker_ui.h"
+static int browser(int volumes_mode){return picker(volumes_mode?1u:0u);}
 typedef struct {file *root,*dir,*part;uint8_t *manifest;size_t size;tn_manifest m;uint32_t partid;uint64_t read_end;} bundle;
 static void bundle_close(bundle *b){
  if(b->part)b->part->close(b->part);
@@ -107,7 +59,7 @@ static void bundle_close(bundle *b){
 static status bundle_open(bundle *b,volume *v,const char *name){
  file *f=0;status s,c;uint64_t bytes;
  z(b,sizeof(*b));b->partid=UINT32_MAX;
- if(!destination_ok(v))return ERR(13);
+ if(!volume_bound(v,0))return ERR(13);
  if((s=v->s->volume(v->s,&b->root))||(s=openf(b->root,name,MODE_R,0,&b->dir))||
     (s=openf(b->dir,"manifest.tix",MODE_R,0,&f)))goto done;
  s=file_size(f,&bytes);if(s)goto done;
@@ -200,7 +152,7 @@ static status local_restore(void){
   print(pass?"RESTORE_WRITE_BEGIN\r\n":"RESTORE_PREFLIGHT_BEGIN\r\n");
   for(uint64_t i=0;i<b.m.count;i++){
    tn_object o;if(tn_manifest_at(&b.m,i,&o)){s=ERR(7);goto done;}
-   if(!destination_ok(&volumes[vi])){s=ERR(13);goto done;}
+   if(!volume_bound(&volumes[vi],0)){s=ERR(13);goto done;}
    {uint8_t *encoded=o.codec==TN_RAW?raw:payload;
     if((s=bundle_payload(&b,&o,encoded)))goto done;
     if(tn_object_decode(&o,encoded,o.stored,raw,CHUNK)){s=ERR(7);goto done;}}
@@ -220,6 +172,20 @@ done:
  bundle_close(&b);
  return s;
 }
+static status experimental_capture(void){
+ int src,dst,resume;char name[33],confirm[16];
+ src=picker(2);if(src<0)return ERR(21);
+ dst=picker(3);if(dst<0)return ERR(21);
+ if(same_disk(&disks[src],&disks[volumes[dst].parent])||volumes[dst].readonly){
+  print("REFUSED SAME DISK OR READONLY DESTINATION\r\n");return ERR(15);
+ }
+ print("IMAGE NAME (letters/digits/_/-, 1-32 chars): ");if(line(name,sizeof(name))||!name_ok(name))return ERR(2);
+ resume=choice("MODE 0=NEW 1=RESUME (Enter): ",2);if(resume<0)return ERR(21);
+ print("SOURCE=");num((unsigned)src);print(" DESTINATION=");num((unsigned)dst);
+ print(" TYPE CAPTURE TO AUTHORIZE: ");
+ if(line(confirm,sizeof(confirm))||!tn_equal(confirm,"CAPTURE",7)||confirm[7])return ERR(21);
+ return capture(&disks[src],&volumes[dst],name,resume);
+}
 #include "udp_efi.h"
 #include "object_net.h"
 status EFIAPI efi_main(handle image,systab *st){
@@ -228,12 +194,11 @@ status EFIAPI efi_main(handle image,systab *st){
  ST=st;BS=st->boot;BS->watchdog(0,0,0,0);
  print("\r\nTITAN NEXT / EXPERIMENTAL ENGINE\r\n0 CAPTURE | 1 LOCAL RESTORE | 2 LAN SERVER | 3 LAN CLIENT\r\n");
  mode=choice("OPERATION: ",4);
- if(mode==0)return tn_capture_entry(image,st);
- if(mode<1||mode>3)return ERR(21);
- if(!snapshot_boot(image)){print("REFUSED BOOT DEVICE ID UNKNOWN\r\n");return ERR(15);}
- nd=nv=0;connect_storage();if((s=scan()))return s;
- s=mode==1?local_restore():mode==2?lan_server():lan_client();
- if(s){print(mode==1?"RESTORE_FAILED status=":"LAN_FAILED status=");num(s);print(" (operation NOT complete)\r\n");}
+ if(mode<0||mode>3)return ERR(21);
+ if(!snapshot_boot(image)&&mode!=0){print("REFUSED BOOT DEVICE ID UNKNOWN\r\n");return ERR(15);}
+ nd=nv=0;z(identities,sizeof(identities));connect_storage();if((s=scan()))return s;
+ s=mode==0?experimental_capture():mode==1?local_restore():mode==2?lan_server():lan_client();
+ if(s){print(mode==0?"CAPTURE_FAILED status=":mode==1?"RESTORE_FAILED status=":"LAN_FAILED status=");num(s);print(" (operation NOT complete)\r\n");}
  print("DONE - press Enter to return\r\n");{char tmp[4];(void)line(tmp,sizeof(tmp));}
  return s;
 }
