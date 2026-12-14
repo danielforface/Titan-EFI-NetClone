@@ -88,9 +88,10 @@ static void disk_view_row(pick_view *v,unsigned i){
  identify_disk(i);disk_id(d,h);l=view_line(v);
  append(l,PICK_COLS,"DISK [");append_num(l,PICK_COLS,i);append(l,PICK_COLS,"] BYTES=");append_num(l,PICK_COLS,d->total);
  append(l,PICK_COLS," SECTOR=");append_num(l,PICK_COLS,d->sector);append(l,PICK_COLS," ID=");append_hex(l,PICK_COLS,h,8);
- append(l,PICK_COLS,d->b->m->readonly?" RO":" RW");append(l,PICK_COLS,d->b->m->removable?" REMOVABLE":" FIXED");
- if(protected_disk(d))append(l,PICK_COLS," BOOT/PROTECTED");
- l=view_line(v);append(l,PICK_COLS,x->type);append(l,PICK_COLS," | ");append(l,PICK_COLS,x->model);append(l,PICK_COLS," | ");append(l,PICK_COLS,x->serial);
+ append(l,PICK_COLS,d->b->m->readonly?" RO":" RW");
+ l=view_line(v);append(l,PICK_COLS,d->b->m->removable?"REMOVABLE ":"FIXED ");
+ if(protected_disk(d))append(l,PICK_COLS,"BOOT/PROTECTED ");
+ append(l,PICK_COLS,x->type);append(l,PICK_COLS," | ");append(l,PICK_COLS,x->model);append(l,PICK_COLS," | ");append(l,PICK_COLS,x->serial);
  l=view_line(v);append(l,PICK_COLS,"CAPACITY ");append_num(l,PICK_COLS,d->total>>20);append(l,PICK_COLS," MiB");
  for(unsigned j=0;j<nv;j++)if(volumes[j].parent==i){append(l,PICK_COLS," | ");append_wide(l,PICK_COLS,volumes[j].label);}
 }
@@ -139,7 +140,7 @@ static const tn_glyph picker_font[] = {
 {')',{8,4,2,2,2,4,8}}, {'\\',{16,8,8,4,2,2,1}},
 {'*',{0,10,4,31,4,10,0}}, {',',{0,0,0,0,12,12,8}}
 };
-static unsigned picker_graphics;
+static unsigned picker_graphics,picker_announced;
 static uint32_t *picker_pixels;
 static gop *picker_gop;
 static unsigned pw,ph;
@@ -175,7 +176,7 @@ static status picker_draw(const pick_view *v,const char *prompt,const char *type
  rect(0,0,pw,ph,0x08121f);rect(0,0,pw,4,0x57e0d9);
  glyph_text(24,18,3,"TITAN NEXT / STORAGE",0xe9f6fb);
  glyph_text(24,48,2,v->title,0x57e0d9);
- scale=pw>=1000?2:1;y=78;row=(ph-148)/(v->count?v->count:1);if(row>30)row=30;if(row<9)row=9;
+ scale=pw>=1000&&ph>=600?2:1;y=78;row=(ph-148)/(v->count?v->count:1);if(row>30)row=30;if(row<9)row=9;
  for(unsigned i=0;i<v->count&&y+row<ph-66;i++,y+=row){
   rect(18,y,pw-36,row-2,i%3u?0x152238:0x21344b);
   glyph_text(28,y+(row>14?4:0),scale,v->lines[i],i%3u?0xc1d1de:0xffffff);
@@ -191,23 +192,29 @@ static void view_print(const pick_view *v,const char *prompt){
 }
 static status picker_input(pick_view *v,const char *prompt,char *out,size_t cap){
  size_t n=0;key k;out[0]=0;view_print(v,prompt);
- if(!picker_graphics)return line(out,cap);
- if(picker_draw(v,prompt,out)){
-  picker_graphics=0;picker_release();print("GOP_UNAVAILABLE\r\n");return line(out,cap);
+ if(picker_graphics){
+  if(picker_draw(v,prompt,out)){
+   picker_graphics=0;picker_release();print("GOP_UNAVAILABLE\r\n");
+  }else if(!picker_announced){
+   picker_announced=1;print("PICKER_GOP_RENDER_OK\r\n");
+   if(picker_draw(v,prompt,out))return ERR(7);
+  }
  }
  for(;;){
   status s=input(&k);if(s)return s;
   if(k.scan==0x17)return ERR(21);
-  if(k.scan==9||k.scan==10){out[0]=k.scan==9?'P':'N';out[1]=0;return 0;} /* Page Up / Down */
+  if(k.scan==1||k.scan==2||k.scan==9||k.scan==10){out[0]=(k.scan==1||k.scan==9)?'P':'N';out[1]=0;return 0;}
   if(k.unicode==13){print("\r\n");return 0;}
-  if(k.unicode==8){if(n)out[--n]=0;}
-  else if(k.unicode>=32&&k.unicode<=126&&n+1<cap){out[n++]=(char)k.unicode;out[n]=0;}
-  if(picker_draw(v,prompt,out)){picker_graphics=0;picker_release();return ERR(7);}
+  if(k.unicode==8){if(n){out[--n]=0;if(!picker_graphics)print("\b \b");}}
+  else if(k.unicode>=32&&k.unicode<=126&&n+1<cap){
+   char c[2]={(char)k.unicode,0};out[n++]=c[0];out[n]=0;if(!picker_graphics)print(c);
+  }
+  if(picker_graphics&&picker_draw(v,prompt,out)){picker_graphics=0;picker_release();return ERR(7);}
  }
 }
 static int picker_toggle(const char *s){
  if(!tn_equal(s,"G",2)&&!tn_equal(s,"g",2))return 0;
- picker_graphics=!picker_graphics;
+ picker_graphics=!picker_graphics;picker_announced=0;
  if(picker_graphics){if(picker_open()){picker_graphics=0;picker_release();print("GOP_UNAVAILABLE\r\n");}else print("PICKER_GOP_ACTIVE\r\n");}
  else picker_release();
  return 1;
@@ -233,25 +240,67 @@ static void detail_view(unsigned di_index){
   break;
  }
 }
+static size_t textlen(const char *s){size_t n=0;while(s[n])n++;return n;}
+static void picker_geometry(unsigned *cols,unsigned *rows){
+ size_t c=80,r=25;conout *out=ST->out;
+ if(out&&out->mode&&out->mode->mode>=0&&out->query){
+  size_t a=0,b=0;if(!out->query(out,(size_t)out->mode->mode,&a,&b)&&a>=40&&b>=12){c=a;r=b;}
+ }
+ /* A common width also fits the narrowest supported GOP surface.
+  * Leave room for cursor, title, footer, and a final CRLF. */
+ *cols=(unsigned)(c>73?72:c-1);*rows=(unsigned)(r>23?18:r-5);
+}
+static unsigned wrapped_count(const pick_view *v,unsigned width){
+ unsigned n=0;for(unsigned j=0;j<v->count;j++){size_t len=textlen(v->lines[j]);n+=(unsigned)(len?(len+width-1)/width:1);}
+ return n;
+}
+static void append_wrapped(pick_view *out,const pick_view *in,unsigned width){
+ for(unsigned j=0;j<in->count;j++){
+  const char *p=in->lines[j];size_t left=textlen(p);
+  if(!left){view_text(out,"");continue;}
+  while(left&&out->count<PICK_LINES){
+   unsigned n=left>width?width:(unsigned)left;char *line=view_line(out);
+   cp(line,p,n);line[n]=0;p+=n;left-=n;
+  }
+ }
+}
 static int picker(unsigned purpose){
  int volume_mode=(purpose==1u||purpose==3u);
- unsigned count=volume_mode?nv:nd,page=0;char in[24];
+ unsigned count=volume_mode?nv:nd,page=0,cols,rows,page_count=0,starts[MAX_DISKS+1];char in[24];
  const char *prompt=purpose==0?"TARGET DISK INDEX: ":purpose==1?"IMAGE VOLUME INDEX: ":purpose==2?"SOURCE DISK INDEX: ":"DESTINATION VOLUME INDEX: ";
  if(!count)return -1;
+ picker_geometry(&cols,&rows);
+ /* Build stable page boundaries from actual rendered row lengths.
+  * No item is hidden merely because a long model/serial wraps. */
+ for(unsigned first=0;first<count;){
+  unsigned last=first,used=0;starts[page_count++]=first;
+  while(last<count){
+   pick_view row;unsigned n;view_init(&row,"");
+   if(volume_mode)volume_view_row(&row,last);else disk_view_row(&row,last);
+   n=wrapped_count(&row,cols);
+   if(last>first&&(used+n>rows||last-first>=4u))break;
+   used+=n;last++;
+  }
+  first=last;
+ }
+ starts[page_count]=count;
  for(;;){
-  pick_view view;unsigned first=page*4u,last=first+4u;
-  if(last>count)last=count;
+  pick_view view;unsigned first=starts[page],last=starts[page+1];
   view_init(&view,volume_mode?"FILESYSTEM VOLUMES":"PHYSICAL DISKS");
-  for(unsigned i=first;i<last;i++){if(volume_mode)volume_view_row(&view,i);else disk_view_row(&view,i);}
-  {char *l=view_line(&view);append(l,PICK_COLS,"PAGE ");append_num(l,PICK_COLS,page+1);append(l,PICK_COLS,"/");append_num(l,PICK_COLS,(count+3)/4);}
-  view_text(&view,"N/P pages | D index details | G GUI/console | X cancel");
+  for(unsigned j=first;j<last;j++){
+   pick_view row;view_init(&row,"");
+   if(volume_mode)volume_view_row(&row,j);else disk_view_row(&row,j);
+   append_wrapped(&view,&row,cols);
+  }
+  {char *l=view_line(&view);append(l,PICK_COLS,"PAGE ");append_num(l,PICK_COLS,page+1);append(l,PICK_COLS,"/");append_num(l,PICK_COLS,page_count);}
+  view_text(&view,"N/P or PgUp/PgDn | D index details | G GUI/console | X cancel");
   if(picker_input(&view,prompt,in,sizeof(in))){picker_release();return -1;}
   if(picker_toggle(in))continue;
   if(tn_equal(in,"X",2)||tn_equal(in,"x",2)){picker_release();return -1;}
-  if(tn_equal(in,"N",2)||tn_equal(in,"n",2)){if(last<count)page++;continue;}
+  if(tn_equal(in,"N",2)||tn_equal(in,"n",2)){if(page+1<page_count)page++;continue;}
   if(tn_equal(in,"P",2)||tn_equal(in,"p",2)){if(page)page--;continue;}
   if((in[0]=='D'||in[0]=='d')&&in[1]==' '){
-   int i=decimal(in+2,count);if(i>=0&&(unsigned)i>=first&&(unsigned)i<last)detail_view(volume_mode?volumes[i].parent:(unsigned)i);
+   int j=decimal(in+2,count);if(j>=0&&(unsigned)j>=first&&(unsigned)j<last)detail_view(volume_mode?volumes[j].parent:(unsigned)j);
    continue;
   }
   {int n=decimal(in,count);if(n>=0&&(unsigned)n>=first&&(unsigned)n<last){

@@ -42,7 +42,7 @@ class Console:
             except socket.timeout:pass
         raise TimeoutError(f"waiting for {token!r}; last console:\n{self.text[-5000:]}")
     def send(self,value):self.sock.sendall(str(value).encode()+b"\r")
-def vm(root,src,dest,mode,efi):
+def vm(root,src,dest,mode,efi,experimental=False):
     code,template=firmware();vars=root/f"{mode}.vars";shutil.copyfile(template,vars)
     boot=root/f"{mode}-boot";(boot/"EFI/BOOT").mkdir(parents=True);shutil.copyfile(efi,boot/"EFI/BOOT/BOOTX64.EFI")
     with socket.socket() as reservation:
@@ -64,12 +64,16 @@ def vm(root,src,dest,mode,efi):
                     time.sleep(.05)
             else:raise TimeoutError("QEMU socket")
             sock.settimeout(.25);con=Console(sock)
-            log=con.wait("SOURCE INDEX",60)
+            if experimental:
+                con.wait("OPERATION:",60);con.send(0)
+                log=con.wait("SOURCE DISK INDEX",60)
+            else:
+                log=con.wait("SOURCE INDEX",60)
             want=64*MIB if mode=="same" else SIZE
             matches=re.findall(r"DISK \[(\d+)\] BYTES="+str(want)+r" SECTOR=",log)
             if len(matches)!=1:raise AssertionError(f"ambiguous source size {want}: {log[-4000:]}")
             con.send(matches[0])
-            log=con.wait("DESTINATION INDEX",30)
+            log=con.wait("DESTINATION VOLUME INDEX" if experimental else "DESTINATION INDEX",30)
             matches=re.findall(r"VOLUME \[(\d+)\] PARENT=(\d+) FREE=\d+ LABEL=CAPTURE",log)
             if len(matches)!=1:raise AssertionError(f"ambiguous CAPTURE volume: {log[-4000:]}")
             con.send(matches[0][0])

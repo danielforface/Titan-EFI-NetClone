@@ -1,8 +1,13 @@
-# TITAN NEXT — P2c / independent engine prototype
+# TITAN NEXT — experimental four-role UEFI engine
 
 **2026-12-03 | Experimental | Not a production replacement**
 
-A standalone clean-room prototype alongside the working TITAN engine. The existing deployment line and field installations are unchanged. The host reference operates on regular disk-image files only. The separate unsigned EFI capture candidate reads a physical source and writes an image bundle to distinct FAT32 media. It does not restore physical disks.
+A standalone clean-room prototype alongside the working TITAN engine. The existing deployment line and field installations are unchanged. The host reference operates on regular disk-image files only. The separate unsigned EFI capture candidate reads a physical source and writes an image bundle to distinct FAT32 media. The separate experimental EFI supports authorized local restore and isolated-LAN deployment; physical field qualification remains outstanding.
+
+## Experimental UEFI operator candidate
+
+See [the field trial procedure](docs/EXPERIMENTAL.md). Build with `make deploy-efi`.
+The final artifact is published only after all laboratory gates pass.
 
 ## UEFI capture candidate
 

@@ -18,7 +18,10 @@ typedef struct conin conin;
 typedef struct {uint16_t scan,unicode;} key;
 struct conin {void *reset;status(EFIAPI *read)(conin *,key *);void *wait;};
 typedef struct conout conout;
-struct conout {void *reset;status(EFIAPI *print)(conout *,const ch16 *);void *test,*query,*setmode,*attribute;status(EFIAPI *clear)(conout *);};
+typedef struct {int32_t maxmode,mode,attribute,column,row;uint8_t cursor_visible;} text_mode;
+struct conout {void *reset;status(EFIAPI *print)(conout *,const ch16 *);void *test;
+ status(EFIAPI *query)(conout *,size_t,size_t *,size_t *);
+ void *setmode,*attribute;status(EFIAPI *clear)(conout *);void *cursor,*enable_cursor;text_mode *mode;};
 typedef struct bs bs;
 struct bs {
  table_header hdr;

@@ -16,6 +16,14 @@ def restore_vm(root,dest,target,mode,efi):
          "-drive",f"if=none,id=source,format=raw,file={dest}","-device","virtio-blk-pci,drive=source",
          "-drive",f"if=none,id=target,format=raw,cache=writethrough,file={target}","-device","virtio-blk-pci,drive=target",
          "-chardev",f"socket,id=serial,host=127.0.0.1,port={port},server=on,wait=on","-serial","chardev:serial"]
+    if mode=="verify":
+        target_pos=cmd.index(f"if=none,id=target,format=raw,cache=writethrough,file={target}")-1
+        extra=[]
+        for i in range(5):
+            dummy=root/f"picker-dummy-{i}.raw"
+            with dummy.open("wb") as f:f.truncate((8+i)*MIB)
+            extra+=["-drive",f"if=none,id=dummy{i},format=raw,file={dummy}","-device",f"virtio-blk-pci,drive=dummy{i}"]
+        cmd[target_pos:target_pos]=extra
     con=None;sock=None
     with (root/f"restore-{mode}-qemu.txt").open("wb") as err:
         proc=subprocess.Popen(cmd,stdout=subprocess.DEVNULL,stderr=err)
@@ -30,14 +38,20 @@ def restore_vm(root,dest,target,mode,efi):
             con.wait("OPERATION:",60);con.send(1)
             log=con.wait("IMAGE VOLUME INDEX:",30)
             if mode=="verify":
-                con.send("G");con.wait("PICKER_GOP_ACTIVE",30)
-                log=con.wait("IMAGE VOLUME INDEX:",30)
+                con.send("G");con.wait("PICKER_GOP_RENDER_OK",30)
+                log=con.text
             matches=sorted(set(re.findall(r"VOLUME \[(\d+)\] PARENT=\d+ FREE=\d+ LABEL=CAPTURE ID=",log)))
             if len(matches)!=1:raise AssertionError(f"ambiguous image volume: {log[-3000:]}")
             con.send(matches[0]);con.wait("IMAGE DIRECTORY NAME:",30);con.send("capture")
             log=con.wait("TARGET DISK INDEX:",30)
-            matches=sorted(set(re.findall(r"DISK \[(\d+)\] BYTES="+str(SIZE)+r" SECTOR=512 ID=([0-9a-f]{16}) RW",log)))
-            if len(matches)!=1:raise AssertionError(f"ambiguous target: {log[-3000:]}")
+            for _ in range(12):
+                page=log.rsplit("PHYSICAL DISKS",1)[-1]
+                matches=sorted(set(re.findall(r"DISK \[(\d+)\] BYTES="+str(SIZE)+r" SECTOR=512 ID=([0-9a-f]{16}) RW",page)))
+                if len(matches)==1:break
+                con.send("N");log=con.wait("TARGET DISK INDEX:",30)
+            else:raise AssertionError(f"target not reachable by paging: {log[-3000:]}")
+            if mode=="verify":
+                assert "PAGE 2/" in log or "PAGE 3/" in log or "PAGE 4/" in log
             idx,id=matches[0];con.send(idx)
             con.wait("RESTORE POLICY",30);con.send(1 if mode=="fast" else 0)
             con.wait("TYPE 16-HEX TARGET ID:",30);con.send("0000000000000000" if mode=="wrong" else id)
@@ -57,7 +71,7 @@ def main():
         root=Path(d);src=root/"source.raw";dest=root/"fat.raw";expected=fixture(src)
         with dest.open("wb") as f:f.truncate(64*MIB)
         run("mkfs.fat","-F","32","-n","CAPTURE",str(dest))
-        vm(root,src,dest,"exact",Path("build/TITAN_NEXT_CAPTURE.EFI").resolve())
+        vm(root,src,dest,"exact",Path("build/TITAN_NEXT_EXPERIMENTAL.EFI").resolve(),experimental=True)
         bundle=extract(dest,root,"first");assert Image(bundle).verify()==expected
         efi=Path("build/TITAN_NEXT_EXPERIMENTAL.EFI").resolve()
         def target(mode):
@@ -76,7 +90,7 @@ def main():
         t=target("corrupt");before=filehash(t).hex();restore_vm(root,dest,t,"corrupt",efi)
         assert filehash(t).hex()==before
         assert filehash(src).hex()==expected
-        result={"qemu_ovmf":True,"verified_and_fast_restores_byte_exact":True,"prefilled_target_zero_runs":True,"wrong_target_id_refused":True,"gop_picker_toggle_exercised":True,"corrupt_image_preflight_no_write":True,"source_sha256":expected,"scope":"synthetic file drives, not physical deployment"}
+        result={"qemu_ovmf":True,"verified_and_fast_restores_byte_exact":True,"prefilled_target_zero_runs":True,"wrong_target_id_refused":True,"gop_picker_toggle_exercised":True,"multi_page_picker_exercised":True,"same_executable_capture_and_restore":True,"corrupt_image_preflight_no_write":True,"source_sha256":expected,"scope":"synthetic file drives, not physical deployment"}
         print("QEMU_NEXT_LOCAL_RESTORE_PASS",json.dumps(result),flush=True)
         if a.output:a.output.write_text(json.dumps(result,indent=2)+"\n")
 if __name__=="__main__":main()
