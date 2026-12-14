@@ -83,7 +83,7 @@ static void server_control(server_state *s){
   peer_state *p;
   if(!is_lab_peer(from)||!ctrl_parse(dg,bytes,s->secret,&c))continue;
   p=&s->peers[from.a[3]];
-  if(c.type==C_HELLO&&c.session==0&&!c.len&&c.arg&&(!s->frozen||p->ready)){
+  if(c.type==C_HELLO&&c.session==0&&!c.len&&c.arg&&(!s->frozen||p->ready)&&(!p->ready||p->nonce==c.arg)){
    uint8_t nonce[8];be(nonce,c.arg,8);p->offered=1;p->nonce=c.arg;
    (void)ctrl_send(s->n,from,s->secret,C_OFFER,s->session,s->hash,s->b->size,0,nonce,8);
    continue;

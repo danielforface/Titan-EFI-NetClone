@@ -42,5 +42,5 @@ capture-efi: efi
 deploy-efi: capture-efi
 	$(CC) $(CFLAGS) -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-red-zone -fpie -c uefi/deploy.c -o build/deploy-efi.o
 	objcopy --remove-section .comment build/deploy-efi.o
-	ld -mi386pep --subsystem 10 --entry efi_main --image-base 0x400000 --enable-reloc-section -o build/TITAN_NEXT_EXPERIMENTAL.EFI build/titan-efi.o build/sha256-efi.o build/deploy-efi.o build/reloc-efi.o
+	ld -mi386pep --subsystem 10 --entry efi_main --image-base 0x400000 --enable-reloc-section --no-insert-timestamp -o build/TITAN_NEXT_EXPERIMENTAL.EFI build/titan-efi.o build/sha256-efi.o build/deploy-efi.o build/reloc-efi.o
 	objdump -p build/TITAN_NEXT_EXPERIMENTAL.EFI
