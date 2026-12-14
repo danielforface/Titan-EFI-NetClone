@@ -85,7 +85,9 @@ def vm(root,src,dest,mode,efi):
                 return
             if mode=="resume":
                 con.wait("RESUME_VERIFIED_CHUNKS=",180)
-            if mode in ("overwrite","full"):con.wait("CAPTURE_FAILED",180)
+            if mode in ("overwrite","full"):
+                if mode=="full":con.wait("CAPTURE_CAPACITY_REFUSED_BEFORE_WRITE",180)
+                con.wait("CAPTURE_FAILED",180)
             else:con.wait("CAPTURE_COMMITTED SOURCE_SHA256=",220)
             con.wait("DONE - press Enter",20)
         finally:
@@ -135,10 +137,10 @@ def main():
         run("mkfs.fat","-F","32","-n","CAPTURE",str(full_dest))
         vm(root,full,full_dest,"full",efi)
         assert filehash(full).hex()==fullhash
-        assert subprocess.run(["mdir","-i",str(full_dest),"::/capture/manifest.tix"],capture_output=True).returncode!=0
+        assert subprocess.run(["mdir","-i",str(full_dest),"::/capture"],capture_output=True).returncode!=0
         r={"qemu_ovmf":True,"source_readonly":True,"source_sha256":expected,"restored_sha256":expected,
            "logical_bytes":SIZE,"destination_bytes":64*MIB,"image":im.stats(),
-           "same_disk_refused":True,"overwrite_refused":True,"insufficient_space_uncommitted":True,"interrupted_capture_resume_verified":True,
+           "same_disk_refused":True,"overwrite_refused":True,"insufficient_space_uncommitted":True,"capacity_refused_before_directory":True,"interrupted_capture_resume_verified":True,
            "scope":"real UEFI QEMU Block I/O and FAT32; synthetic files, no physical hardware"}
         print("QEMU_NEXT_CAPTURE_PASS",json.dumps(r),flush=True)
         if a.output:a.output.write_text(json.dumps(r,indent=2)+"\n")

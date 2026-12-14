@@ -112,7 +112,7 @@ static int lz4(const uint8_t *in,size_t n,uint8_t *o,size_t size){
 int tn_decode(unsigned c,const uint8_t *in,size_t n,uint8_t *o,size_t size){
  if(!o||!size||size>TN_MAX_CHUNK||(!in&&n)||n>TN_MAX_CHUNK)return -1;
  if(c==TN_ZERO){if(n)return -1;zero(o,size);return 0;}
- if(c==TN_RAW){if(n!=size)return -1;copy(o,in,n);return 0;}
+ if(c==TN_RAW){if(n!=size)return -1;if(o!=in)copy(o,in,n);return 0;}
  if(c==TN_SPARSE)return sparse(in,n,o,size);
  if(c==TN_LZ4)return lz4(in,n,o,size);
  return -1;
@@ -145,7 +145,14 @@ int tn_manifest_open(tn_manifest *m,const uint8_t *b,size_t size){
 }
 int tn_object_decode(const tn_object *o,const uint8_t *p,size_t n,uint8_t *out,size_t cap){
  uint8_t h[32];if(!o||n!=o->stored||cap<o->expanded||(!p&&n))return -1;
- tn_sha256(p,n,h);if(!tn_equal(h,o->payload_digest,32)||tn_decode(o->codec,p,n,out,o->expanded))return -1;
+ tn_sha256(p,n,h);if(!tn_equal(h,o->payload_digest,32))return -1;
+ /* For RAW, both digests cover exactly the same byte string. Validate
+  * both before exposing output; avoid a second full memory/hash pass. */
+ if(o->codec==TN_RAW){
+  if(!tn_equal(h,o->digest,32))return -1;
+  return tn_decode(o->codec,p,n,out,o->expanded);
+ }
+ if(tn_decode(o->codec,p,n,out,o->expanded))return -1;
  tn_sha256(out,o->expanded,h);return tn_equal(h,o->digest,32)?0:-1;
 }
 int tn_rx_init(tn_rx *r,uint64_t session,uint64_t image,uint64_t chunk,uint32_t block,unsigned k,unsigned parity,unsigned bytes,uint8_t *s,size_t cap,uint8_t *p,size_t pc){

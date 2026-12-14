@@ -21,7 +21,7 @@ typedef struct {void *node;ch16 *(EFIAPI *convert)(const uint8_t *,uint8_t,uint8
 static const guid G_FI={0x09576e92,0x6d3f,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
 static systab *ST;static bs *BS;
 typedef struct {handle h;bio *b;const uint8_t *path;size_t path_len;uint64_t total;uint32_t id,sector,align;} disk;
-typedef struct {handle h;fs *s;unsigned parent;uint64_t free;ch16 label[64];} volume;
+typedef struct {handle h;fs *s;unsigned parent;uint64_t free,total;uint32_t block;ch16 label[64];} volume;
 static disk disks[MAX_DISKS];static volume volumes[MAX_DISKS];static unsigned nd,nv;
 static void cp(void *to,const void *from,size_t n){uint8_t *a=to;const uint8_t *b=from;while(n--)*a++=*b++;}
 static void z(void *to,size_t n){uint8_t *a=to;while(n--)*a++=0;}
@@ -58,7 +58,7 @@ static status scan(void){handle *h=0;size_t n=0,i;status s=BS->locate_handles(2,
   for(j=0;j<nd;j++)if(prefix(&disks[j],p,pl)){match++;owner=j;}
   if(match!=1||f->volume(f,&root))continue;
   s=root->getinfo(root,&G_FSI,&sz,info);root->close(root);if(s||sz<38||info[8]||disks[owner].b->m->readonly)continue;
-  if(nv>=MAX_DISKS){BS->free(h);return ERR(9);}volumes[nv].h=h[i];volumes[nv].s=f;volumes[nv].parent=(unsigned)owner;volumes[nv].free=le(info+24,8);
+  if(nv>=MAX_DISKS){BS->free(h);return ERR(9);}volumes[nv].h=h[i];volumes[nv].s=f;volumes[nv].parent=(unsigned)owner;volumes[nv].free=le(info+24,8);volumes[nv].total=le(info+16,8);volumes[nv].block=(uint32_t)le(info+32,4);
   for(j=0;j<63&&36+2*j+1<sz;j++){volumes[nv].label[j]=(ch16)le(info+36+2*j,2);if(!volumes[nv].label[j])break;}nv++;
  }BS->free(h);return nd&&nv?0:ERR(14);
 }
@@ -182,27 +182,73 @@ static int destination_ok(volume *v){
  for(unsigned i=0;i<nd;i++)if(prefix(&disks[i],path,n))match++;
  return match==1;
 }
+/* Compute capacity from firmware free space, not source geometry.
+ * For a constrained destination the first source-hash pass also counts
+ * the exact encoder output. No directory or pending image is created on
+ * refusal. A small reserve covers allocation rounding and FAT metadata. */
+static status volume_space(file *root,uint64_t *free,uint64_t *cluster){
+ uint8_t info[512];size_t n=sizeof(info);status s=root->getinfo(root,&G_FSI,&n,info);
+ if(s)return s;
+ if(n<38||info[8]||le(info+24,8)>le(info+16,8)||!le(info+32,4))return ERR(7);
+ *free=le(info+24,8);*cluster=le(info+32,4);return 0;
+}
+static int capacity_fits(uint64_t bytes,uint64_t journal,uint64_t manifest,uint64_t parts,uint64_t cluster,uint64_t free){
+ uint64_t reserve=2ull*1024ull*1024ull;
+ if(!cluster||parts>UINT32_MAX||cluster>1024ull*1024ull||parts+4>UINT64_MAX/cluster)return 0;
+ reserve+=(parts+4)*cluster;
+ if(bytes>free||journal>free-bytes||manifest>free-bytes-journal)return 0;
+ return reserve<=free-bytes-journal-manifest;
+}
 static status capture(disk *d,volume *v,const char *name,int resume){
- uint64_t count=(d->total-1)/CHUNK+1,partend=0,stored_total=0,nonce=0,start=0;uint32_t part=0;size_t msize,align=d->align>4096?d->align:4096;status s=0,c;
- void *base=0,*out0=0,*scratch0=0,*idx0=0;uint8_t *raw,*out,*scratch,*idx;uint8_t source[32],digest[32],journal_rec[128],uuid_seed[40];
+ uint64_t count=(d->total-1)/CHUNK+1,partend=0,stored_total=0,nonce=0,start=0,free=0,cluster=0,planned=0,plan_end=0,plan_parts=0;uint32_t part=0,read_part=UINT32_MAX;uint64_t read_end=0;unsigned plan_needed,jcount=0;size_t msize,align=d->align>4096?d->align:4096;status s=0,c;
+ void *base=0,*out0=0,*scratch0=0,*idx0=0;uint8_t *raw,*out,*scratch,*idx;uint8_t source[32],digest[32],journal_batch[8][128],uuid_seed[40];
  file *root=0,*dir=0,*journal=0,*pf=0;tn_sha256_ctx hash;char pname[18];tn_manifest parsed;
  if(count>MAX_INDEX/96u)return ERR(9);
  msize=128+(size_t)count*96;
- if(!destination_ok(v)||v->free<msize+(resume?0:count*128)+4096)return ERR(11);
+ if(!destination_ok(v))return ERR(13);
+ if((s=v->s->volume(v->s,&root)))goto done;
+ if(!resume&&(s=absent(root,name)))goto done;
+ if((s=volume_space(root,&free,&cluster)))goto done;
+ if(!capacity_fits(0,resume?0:count*128,msize,0,cluster,free)){s=ERR(11);goto done;}
+ plan_needed=resume||!capacity_fits(d->total,count*128,msize,(d->total+PART_LIMIT-1)/PART_LIMIT,cluster,free);
  if((s=BS->alloc(4,CHUNK+align,&base))||(s=BS->alloc(4,CHUNK,&out0))||(s=BS->alloc(4,tn_encode_scratch(CHUNK),&scratch0))||(s=BS->alloc(4,msize,&idx0)))goto done;
  raw=(uint8_t *)(((uintptr_t)base+align-1)&~(uintptr_t)(align-1));out=out0;scratch=scratch0;idx=idx0;z(idx,msize);
- print("PREFLIGHT: reading complete source SHA256 (source never written)\r\n");tn_sha256_init(&hash);
- for(uint64_t off=0;off<d->total;){size_t len=d->total-off>CHUNK?CHUNK:(size_t)(d->total-off);if((s=readblock(d,off,len,raw)))goto done;tn_sha256_update(&hash,raw,len);off+=len;if(off%(1024ull*1024*1024)==0){print("PREFLIGHT_BYTES=");num(off);print("\r\n");}}
+ print(plan_needed?"PREFLIGHT: source SHA256 + exact encoded capacity plan\r\n":"PREFLIGHT: reading complete source SHA256 (source never written)\r\n");
+ tn_sha256_init(&hash);
+ for(uint64_t off=0;off<d->total;){
+  size_t len=d->total-off>CHUNK?CHUNK:(size_t)(d->total-off);
+  if((s=readblock(d,off,len,raw)))goto done;
+  tn_sha256_update(&hash,raw,len);
+  if(plan_needed){
+   unsigned codec;size_t stored;
+   if(tn_encode_exact(raw,len,d->sector,out,CHUNK,scratch,tn_encode_scratch(CHUNK),&codec,&stored)){s=ERR(7);goto done;}
+   if(stored){if(!plan_parts||plan_end+stored>PART_LIMIT){plan_parts++;plan_end=0;}plan_end+=stored;planned+=stored;}
+  }
+  off+=len;
+  if(off%(1024ull*1024*1024)==0||off==d->total){print("PREFLIGHT_BYTES=");num(off);print(" PLANNED=");num(planned);print("\r\n");}
+ }
  tn_sha256_final(&hash,source);
+ if(plan_needed){
+  print("CAPTURE_SIZE_PLAN payload=");num(planned);print(" parts=");num(plan_parts);print(" free=");num(free);print("\r\n");
+  if(!resume){
+   if((s=volume_space(root,&free,&cluster)))goto done;
+   if(!capacity_fits(planned,count*128,msize,plan_parts,cluster,free)){
+    print("CAPTURE_CAPACITY_REFUSED_BEFORE_WRITE\r\n");s=ERR(11);goto done;
+   }
+  }
+ }
  if((s=BS->monotonic(&nonce)))goto done;
  cp(uuid_seed,source,32);be(uuid_seed+32,nonce,8);tn_sha256(uuid_seed,sizeof(uuid_seed),digest);
  cp(idx,"TITANIX1",8);be(idx+8,1,4);be(idx+12,d->sector,4);be(idx+16,d->total,8);be(idx+24,CHUNK,8);cp(idx+32,source,32);cp(idx+64,digest,16);be(idx+80,count,8);
  if(!destination_ok(v)){s=ERR(13);goto done;}
- if((s=v->s->volume(v->s,&root)))goto done;
  tn_sha256_init(&hash);
  if(resume){
   if((s=openf(root,name,MODE_R|MODE_W,0,&dir)))goto done;
   if((s=recover_capture(dir,&journal,idx,count,d->total,d->sector,raw,out,&hash,&start,&part,&partend,&stored_total)))goto done;
+  if((s=volume_space(root,&free,&cluster)))goto done;
+  if(planned<stored_total||!capacity_fits(planned-stored_total,(count-start)*128,msize,plan_parts,cluster,free)){
+   print("CAPTURE_RESUME_CAPACITY_REFUSED\r\n");s=ERR(11);goto done;
+  }
   if(partend){partname(pname,part);if((s=openf(dir,pname,MODE_R|MODE_W,0,&pf))||(s=pf->setpos(pf,partend)))goto done;}
  }else{
   if((s=fresh(root,name,ATTR_DIR,&dir)))goto done;
@@ -213,28 +259,46 @@ static status capture(disk *d,volume *v,const char *name,int resume){
   if((s=readblock(d,off,len,raw)))goto done;
   tn_sha256_update(&hash,raw,len);
   if(tn_encode_exact(raw,len,d->sector,out,CHUNK,scratch,tn_encode_scratch(CHUNK),&codec,&stored)){s=ERR(7);goto done;}
-  if(stored&&partend+stored>PART_LIMIT){if(pf){s=pf->close(pf);pf=0;if(s)goto done;}if((s=check_part(dir,part,partend,0)))goto done;part++;partend=0;}
+  if(stored&&partend+stored>PART_LIMIT){if(pf){s=pf->flush(pf);if(s)goto done;s=pf->close(pf);pf=0;if(s)goto done;}if((s=check_part(dir,part,partend,0)))goto done;part++;partend=0;}
   if(stored){if(!pf){partname(pname,part);if((s=fresh(dir,pname,0,&pf)))goto done;}
-   if((s=exact_write(pf,out,stored))||(s=pf->flush(pf)))goto done;}
-  be(e,i,8);be(e+8,part,4);be(e+12,codec,4);be(e+16,partend,8);be(e+24,len,4);be(e+28,stored,4);tn_sha256(raw,len,e+32);tn_sha256(out,stored,e+64);
-  cp(journal_rec,e,96);tn_sha256(e,96,journal_rec+96);
-  if((s=exact_write(journal,journal_rec,128))||(s=journal->flush(journal)))goto done;
+   if((s=exact_write(pf,codec==TN_RAW?raw:out,stored)))goto done;}
+  be(e,i,8);be(e+8,part,4);be(e+12,codec,4);be(e+16,partend,8);be(e+24,len,4);be(e+28,stored,4);
+  tn_sha256(raw,len,e+32);
+  if(codec==TN_RAW)cp(e+64,e+32,32);else tn_sha256(out,stored,e+64);
+  cp(journal_batch[jcount],e,96);tn_sha256(e,96,journal_batch[jcount]+96);jcount++;
   partend+=stored;stored_total+=stored;
-  if((i+1)%8==0||i+1==count){print("CAPTURE_BYTES=");num(off+len);print(" STORED=");num(stored_total);print("\r\n");}
+  /* Durable group commit: all payload writes (including a rotated part)
+   * are flushed BEFORE publishing any corresponding journal record.
+   * A crash may redo up to eight chunks, never acknowledge unwritten data. */
+  if(jcount==8u||i+1==count){
+   if(pf&&(s=pf->flush(pf)))goto done;
+   if((s=exact_write(journal,journal_batch,(size_t)jcount*128u))||(s=journal->flush(journal)))goto done;
+   jcount=0;
+   print("CAPTURE_BYTES=");num(off+len);print(" STORED=");num(stored_total);print("\r\n");
+  }
  }
  if(pf){s=pf->close(pf);pf=0;if(s)goto done;}
  if((s=check_part(dir,part,partend,0))||(s=check_directory(dir,stored_total?(uint64_t)part+1:0)))goto done;
+ if(plan_needed&&stored_total!=planned){s=ERR(7);goto done;}
  s=journal->close(journal);journal=0;if(s)goto done;
  tn_sha256_final(&hash,digest);if(!tn_equal(digest,source,32)){s=ERR(7);goto done;}
  tn_sha256(idx,msize-40,idx+msize-40);cp(idx+msize-8,"TICMIT01",8);
  if(tn_manifest_open(&parsed,idx,msize)){s=ERR(7);goto done;}
  print("VERIFY: reopening payload parts and hashing expanded bytes\r\n");tn_sha256_init(&hash);
  for(uint64_t i=0;i<count;i++){tn_object o;if(tn_manifest_at(&parsed,i,&o)){s=ERR(7);goto done;}
-  if(o.stored){partname(pname,o.part);if((s=openf(dir,pname,MODE_R,0,&pf)))goto done;
-   if((s=pf->setpos(pf,o.offset))||(s=exact_read(pf,out,o.stored)))goto done;
-   c=pf->close(pf);pf=0;if(c){s=c;goto done;}}
+  if(o.stored){
+   if(!pf||read_part!=o.part){
+    if(pf){c=pf->close(pf);pf=0;if(c){s=c;goto done;}}
+    partname(pname,o.part);if((s=openf(dir,pname,MODE_R,0,&pf)))goto done;
+    read_part=o.part;read_end=0;
+   }
+   if(read_end!=o.offset&&(s=pf->setpos(pf,o.offset)))goto done;
+   if((s=exact_read(pf,out,o.stored)))goto done;
+   read_end=o.offset+o.stored;
+  }
   if(tn_object_decode(&o,out,o.stored,raw,CHUNK)){s=ERR(7);goto done;}tn_sha256_update(&hash,raw,o.expanded);
  }
+ if(pf){c=pf->close(pf);pf=0;if(c){s=c;goto done;}}
  tn_sha256_final(&hash,digest);if(!tn_equal(source,digest,32)){s=ERR(7);goto done;}
  if((s=publish(dir,idx,msize,raw)))goto done;
  print("CAPTURE_COMMITTED SOURCE_SHA256=");hex(source,32);print(" LOGICAL=");num(d->total);print(" STORED=");num(stored_total);print("\r\n");

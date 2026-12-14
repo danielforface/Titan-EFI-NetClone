@@ -96,7 +96,7 @@ static int browser(int volumes_mode){
   {int n=decimal(in,count);if(n>=0&&(unsigned)n>=first&&(unsigned)n<last)return n;}
  }
 }
-typedef struct {file *root,*dir,*part;uint8_t *manifest;size_t size;tn_manifest m;uint32_t partid;} bundle;
+typedef struct {file *root,*dir,*part;uint8_t *manifest;size_t size;tn_manifest m;uint32_t partid;uint64_t read_end;} bundle;
 static void bundle_close(bundle *b){
  if(b->part)b->part->close(b->part);
  if(b->dir)b->dir->close(b->dir);
@@ -134,10 +134,10 @@ static status bundle_payload(bundle *b,const tn_object *o,uint8_t *payload){
  if(!b->part||b->partid!=o->part){
   if(b->part){s=b->part->close(b->part);b->part=0;if(s)return s;}
   partname(name,o->part);if((s=openf(b->dir,name,MODE_R,0,&b->part)))return s;
-  b->partid=o->part;
+  b->partid=o->part;b->read_end=0;
  }
- if((s=b->part->setpos(b->part,o->offset)))return s;
- return exact_read(b->part,payload,o->stored);
+ if(b->read_end!=o->offset&&(s=b->part->setpos(b->part,o->offset)))return s;
+ s=exact_read(b->part,payload,o->stored);if(!s)b->read_end=o->offset+o->stored;return s;
 }
 static int hex_digit(char c){
  if(c>='0'&&c<='9')return c-'0';
@@ -201,8 +201,9 @@ static status local_restore(void){
   for(uint64_t i=0;i<b.m.count;i++){
    tn_object o;if(tn_manifest_at(&b.m,i,&o)){s=ERR(7);goto done;}
    if(!destination_ok(&volumes[vi])){s=ERR(13);goto done;}
-   if((s=bundle_payload(&b,&o,payload)))goto done;
-   if(tn_object_decode(&o,payload,o.stored,raw,CHUNK)){s=ERR(7);goto done;}
+   {uint8_t *encoded=o.codec==TN_RAW?raw:payload;
+    if((s=bundle_payload(&b,&o,encoded)))goto done;
+    if(tn_object_decode(&o,encoded,o.stored,raw,CHUNK)){s=ERR(7);goto done;}}
    tn_sha256_update(&hash,raw,o.expanded);
    if(pass&&(s=write_checked(d,id,i*b.m.chunk,o.expanded,raw)))goto done;
    if((i+1)%256u==0||i+1==b.m.count){print(pass?"RESTORE_BYTES=":"PREFLIGHT_BYTES=");num(i*b.m.chunk+o.expanded);print("\r\n");}
