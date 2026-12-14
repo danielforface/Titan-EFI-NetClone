@@ -741,6 +741,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=240, help="Max seconds to wait for test")
     ap.add_argument("--clients", type=int, choices=[1, 2], default=2, help="Number of client VMs (1 or 2)")
     ap.add_argument("--sparse-image", action="store_true", help="Test sequenced v2 zero extents with disposable sparse source")
+    ap.add_argument("--indexed-image", action="store_true", help="Test direct NEXT TITANIX1 source in the mature server")
     ap.add_argument("--async-client1", action="store_true", help="Opt client1 into firmware BlockIo2 (when supported)")
     ap.add_argument("--gui-probe", action="store_true", help="Open real GOP server cockpit, screenshot it, then return to CLI before cloning")
     ap.add_argument("--gui-monitor-port", type=int, default=5099)
@@ -799,6 +800,12 @@ def main() -> int:
         print(f"[qemu] v2 sparse source: {total} expanded bytes, "
               f"{sparse_path.stat().st_size} stored bytes, 4MiB ZERO",
               flush=True)
+
+    if args.indexed_image:
+        if args.sparse_image or args.silent_suffix_fault:raise ValueError("select one source fixture")
+        from tools.indexed_fixture import build
+        build(source_img,VMFS_SERVER/"next-fixture")
+        (VMFS_SERVER/"source.img").unlink(missing_ok=True)
 
     server_vars = OVMF_DIR / "OVMF_SERVER_VARS.fd"
     client_vars = OVMF_DIR / "OVMF_CLIENT_VARS.fd"
@@ -1406,7 +1413,7 @@ def main() -> int:
               "ASYNC_WRITE_COMMITTED" in firmware_client1))
         )
     )
-    zero_marker_ok = not args.sparse_image or (
+    zero_marker_ok = not (args.sparse_image or args.indexed_image) or (
         "SERVER_ZERO_RUN_V2" in server_log.read_text(encoding="utf-8", errors="ignore")
         and all("RECEIVER_ZERO_RUN_V2" in path.read_text(encoding="utf-8", errors="ignore")
                 for path in [client1_log] + ([client2_log] if args.clients == 2 else []))
@@ -1469,6 +1476,7 @@ def main() -> int:
         fault_ok and (run_error is None) and integrity_ok and forensic_full_ok
         and forensic_preflight_safe and rx_teardown_ok and logs_ok
         and stream_length_announced and firmware_source_digest_ok and zero_marker_ok
+        and (not args.indexed_image or "INDEXED_IMAGE_OPEN" in server_text)
         and midstream_disk_writes_ok and async_ok
         and fleet_ui["has_progress"]
         and fleet_ui["has_flushed_receipts"]

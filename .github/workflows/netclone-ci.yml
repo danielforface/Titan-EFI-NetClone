@@ -93,6 +93,8 @@ jobs:
           /tmp/netclone-provision
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/image_manifest_native.c -o /tmp/netclone-manifest
           /tmp/netclone-manifest
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/indexed_image_native.c -o /tmp/netclone-indexed
+          /tmp/netclone-indexed
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/hardware_policy_native.c -o /tmp/netclone-hardware-policy
           /tmp/netclone-hardware-policy
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/restore_guard_native.c -o /tmp/netclone-restore-guard
@@ -329,3 +331,42 @@ jobs:
             virtual_lab/logs/capture_*.txt
           if-no-files-found: ignore
           retention-days: 14
+
+
+  qemu-indexed-integration:
+    name: TITAN mature shell with NEXT image local and two-client restore
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: .
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+      - name: Direct indexed image through existing six-role EFI
+        run: |
+          cp NetCloneApp-CI.efi NetCloneApp.efi
+          python setup_env.py --source-mb 24 --dest-mb 24
+          python virtual_lab/indexed_local_probe.py
+          rm -rf virtual_lab/vmfs/server/next-fixture
+          python setup_env.py --source-mb 24 --dest-mb 24
+          python test_runner.py --no-build --clients 2 --timeout 180 --indexed-image --gui-probe
+          cp virtual_lab/report.json virtual_lab/report_indexed_network.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: TITAN-Indexed-Integration-Evidence
+          path: |
+            virtual_lab/report_indexed_local.json
+            virtual_lab/report_indexed_network.json
+            virtual_lab/logs/*.txt
+          if-no-files-found: ignore
+          retention-days: 7
