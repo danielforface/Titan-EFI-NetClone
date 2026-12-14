@@ -219,18 +219,20 @@ done:
  bundle_close(&b);
  return s;
 }
+#include "udp_efi.h"
+#include "object_net.h"
 status EFIAPI efi_main(handle image,systab *st){
  int mode;status s;
  if(!st||!st->boot||!st->out||!st->in)return ERR(2);
  ST=st;BS=st->boot;BS->watchdog(0,0,0,0);
- print("\r\nTITAN NEXT / EXPERIMENTAL ENGINE\r\n0 CAPTURE | 1 LOCAL RESTORE\r\n");
- mode=choice("OPERATION: ",2);
+ print("\r\nTITAN NEXT / EXPERIMENTAL ENGINE\r\n0 CAPTURE | 1 LOCAL RESTORE | 2 LAN SERVER | 3 LAN CLIENT\r\n");
+ mode=choice("OPERATION: ",4);
  if(mode==0)return tn_capture_entry(image,st);
- if(mode!=1)return ERR(21);
+ if(mode<1||mode>3)return ERR(21);
  if(!snapshot_boot(image)){print("REFUSED BOOT DEVICE ID UNKNOWN\r\n");return ERR(15);}
  nd=nv=0;connect_storage();if((s=scan()))return s;
- s=local_restore();
- if(s){print("RESTORE_FAILED status=");num(s);print(" (target NOT complete; do not boot)\r\n");}
+ s=mode==1?local_restore():mode==2?lan_server():lan_client();
+ if(s){print(mode==1?"RESTORE_FAILED status=":"LAN_FAILED status=");num(s);print(" (operation NOT complete)\r\n");}
  print("DONE - press Enter to return\r\n");{char tmp[4];(void)line(tmp,sizeof(tmp));}
  return s;
 }
