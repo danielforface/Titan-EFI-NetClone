@@ -212,6 +212,7 @@ STATIC BOOLEAN gNcAsyncRequested = FALSE;
 #include "NetCloneProgress.h"
 #include "NetCloneStreamContract.h"
 #include "NetCloneImageManifest.h"
+#include "NetCloneIndexedReader.h"
 #include "NetCloneHardwarePolicy.h"
 #include "NetCloneRestoreGuard.h"
 #include "NetCloneVerificationPolicy.h"
@@ -1158,6 +1159,7 @@ typedef struct
   EFI_FILE_PROTOCOL *File;
   UINTN PartIndex;
   UINT64 LogicalReadOffset;
+  NC_IX_READER *Indexed;
 } NETCLONE_MP_READER;
 
 // Forward declarations (MSVC C mode does not allow implicit function declarations with /WX).
@@ -2357,7 +2359,7 @@ STATIC EFI_STATUS NetCloneMpReaderInitInternal(
     return EFI_INVALID_PARAMETER;
   }
 
-  if(!CaptureVerification)
+  if(!CaptureVerification && !NcIxManifestPath(BasePath))
   {
     Status=NcCapturePending(Root,BasePath);
     if(EFI_ERROR(Status))return Status;
@@ -2375,7 +2377,12 @@ STATIC EFI_STATUS NetCloneMpReaderInitInternal(
   }
   CopyMem(R->BasePath, BasePath, (BaseLen + 1) * sizeof(CHAR16));
 
-  Status = NetCloneMpReaderOpenPart(R);
+  if(NcIxManifestPath(BasePath))
+  {
+    Status=NcIxOpen(Root,BasePath,&R->Indexed);
+    if(!EFI_ERROR(Status))Print(L"INDEXED_IMAGE_OPEN logical=%lu bytes chunks=%lu (native TITANIX1 reader)\n",R->Indexed->Manifest.bytes,R->Indexed->Manifest.count);
+  }
+  else Status = NetCloneMpReaderOpenPart(R);
   if (EFI_ERROR(Status))
   {
     FreePool(R->BasePath);
@@ -2398,6 +2405,7 @@ STATIC EFI_STATUS NetCloneMpReaderReset(IN OUT NETCLONE_MP_READER *R)
   }
   R->PartIndex = 0;
   R->LogicalReadOffset = 0ull;
+  if(R->Indexed)return NcIxReset(R->Indexed);
   return NetCloneMpReaderOpenPart(R);
 }
 
@@ -2408,10 +2416,16 @@ STATIC EFI_STATUS NetCloneMpReaderRead(IN OUT NETCLONE_MP_READER *R, IN OUT UINT
   UINT8 *Out;
   UINTN GotTotal;
 
-  if ((R == NULL) || (R->File == NULL) || (InOutSize == NULL))
-  {
-    return EFI_INVALID_PARAMETER;
+  if ((R == NULL) || (InOutSize == NULL))return EFI_INVALID_PARAMETER;
+  if(R->Indexed){
+    Status=NcIxRead(R->Indexed,InOutSize,Buffer);
+    if(!EFI_ERROR(Status)){
+      if(*InOutSize>~(UINT64)0-R->LogicalReadOffset){*InOutSize=0;return EFI_COMPROMISED_DATA;}
+      R->LogicalReadOffset+=*InOutSize;
+    }
+    return Status;
   }
+  if(R->File==NULL)return EFI_INVALID_PARAMETER;
 
   Want = *InOutSize;
   if (Want == 0)
@@ -2501,6 +2515,7 @@ STATIC VOID NetCloneMpReaderClose(IN OUT NETCLONE_MP_READER *R)
   {
     return;
   }
+  if(R->Indexed){NcIxClose(R->Indexed);R->Indexed=NULL;}
   if (R->File != NULL)
   {
     (VOID) R->File->Close(R->File);
@@ -2560,9 +2575,13 @@ STATIC EFI_STATUS NetCloneReadSparseEof(IN OUT NETCLONE_MP_READER *R,
   UINT64 Before,At;
   UINTN ReadSize,Attempt;
   BOOLEAN PositionSafe=FALSE;
-  if(R==NULL || Eof==NULL || R->File==NULL ||
-     Declared==0ull || Done!=Declared)
+  if(R==NULL || Eof==NULL || Declared==0ull || Done!=Declared)
     return EFI_COMPROMISED_DATA;
+  if(R->Indexed){
+    ReadSize=sizeof(*Eof);St=NetCloneMpReaderRead(R,&ReadSize,Eof);
+    return !EFI_ERROR(St)&&ReadSize==sizeof(*Eof)&&NcSparseEofAccept(Eof->Kind,Eof->Length,Done,Declared)?EFI_SUCCESS:EFI_COMPROMISED_DATA;
+  }
+  if(R->File==NULL)return EFI_COMPROMISED_DATA;
   Before=R->LogicalReadOffset;
   if(R->PartIndex==0u && R->File->GetPosition!=NULL)
   {
@@ -11733,6 +11752,10 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
       NetCloneMpReaderClose(&Mp);
       return EFI_BAD_BUFFER_SIZE;
     }
+    if (NcIxManifestPath(Path) && DiskBytes != (BlockIo->Media->LastBlock+1ull)*(UINT64)BlockSize)
+    {
+      NetCloneMpReaderClose(&Mp);return EFI_BAD_BUFFER_SIZE;
+    }
     if (DiskBytes > (BlockIo->Media->LastBlock + 1ull) * (UINT64)BlockSize)
     {
       Print(L"REFUSED: expanded sparse image %lu exceeds target capacity.\n", DiskBytes);
@@ -11868,6 +11891,8 @@ STATIC EFI_STATUS NetCloneRestoreFromImageFile(
       if (Rec.Kind == NETCLONE_REC_ZERO)
       {
         UINT64 ZeroDone = 0;
+        /* DATA reads reuse this buffer; never write stale bytes into ZERO runs. */
+        ZeroMem(Buf.Aligned,Buf.Size);
         while (ZeroDone < Rec.Length)
         {
           UINTN BytesThis = (UINTN)(((UINT64)Rec.Length - ZeroDone) > Buf.Size ? Buf.Size : ((UINT64)Rec.Length - ZeroDone));
@@ -16203,7 +16228,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
       }
       gNcRequiredTargetBytes = ExpandedBytes;
       gNcRequiredTargetBlockSize = SectorBytes;
-      gNcExactTargetBytes = (BOOLEAN)!Sparse;
+      gNcExactTargetBytes = (BOOLEAN)(!Sparse || NcIxManifestPath(ImgPath));
       gNcImageSourceVolumeHandle = FsHandle;
       Status = NetCloneSelectTargetDisk(TRUE, &DiskHandle, &BlockIo);
       gNcImageSourceVolumeHandle = NULL;
