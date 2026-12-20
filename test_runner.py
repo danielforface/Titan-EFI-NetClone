@@ -552,6 +552,14 @@ def _tail_has(stats: dict, needle: str) -> bool:
     return needle.encode("utf-8") in tail
 
 
+def _full_audit_digest(data: bytes, expected_size: int) -> str:
+    """A serial read may end anywhere, including halfway through the digest."""
+    pattern = (rb"BOOT_FORENSIC_FULL_DISK_SHA256=([0-9a-f]{64}) bytes="
+               + str(expected_size).encode("ascii") + rb" success=1[\r\n]")
+    results = re.findall(pattern, data)
+    return results[-1].decode("ascii") if results else ""
+
+
 def _wait_tail(stats: dict, needle: str, timeout_s: float) -> None:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
@@ -1316,6 +1324,7 @@ def main() -> int:
             # expanded byte count, FlushBlocks, and publish receiver progress.
             # Even when earlier disk writes happen, require final FlushBlocks
             # and receiver-confirmed exact bytes before accepting success.
+            expected_audit_size = source_img.stat().st_size
             full_hash_key_sent = False
             while time.time() - start_ts < args.timeout:
                 if (client2_sock is not None and not full_hash_key_sent
@@ -1328,7 +1337,7 @@ def main() -> int:
                     _tail_has(client2_stats, "CLONING COMPLETE.")
                     and _tail_has(client2_stats, "PROVISION_JOB_STAGED name=LAB-02")
                     and _tail_has(client2_stats, "BOOT_AUDIT_POST_RESTORE=")
-                    and _tail_has(client2_stats, "BOOT_FORENSIC_FULL_DISK_SHA256=")
+                    and bool(_full_audit_digest(client2_stats.get("tail", b""), expected_audit_size))
                 )
                 if c1_done and c2_done:
                     server_log_text = server_log.read_text(encoding="utf-8", errors="ignore")
@@ -1401,8 +1410,7 @@ def main() -> int:
     forensic_full_digest = ""
     if args.clients == 2:
         forensic_logs = client2_log.read_text(encoding="utf-8", errors="ignore")
-        matches = re.findall(r"BOOT_FORENSIC_FULL_DISK_SHA256=([0-9a-f]{64})", forensic_logs)
-        forensic_full_digest = matches[-1] if matches else ""
+        forensic_full_digest = _full_audit_digest(client2_log.read_bytes(), source_img.stat().st_size)
     forensic_full_ok = (args.clients == 1 or forensic_full_digest == src_hash)
     # The 24MiB QEMU fixture is synthetic RAW, not a GPT disk.  Its
     # post-restore GPT failure is expected; the deep ESP walker must fail

@@ -31,7 +31,7 @@ static inline UINT32 NcBatchRttUpdate(UINT32 Old,UINT32 Sample) {
 typedef struct {
   UINT64 Seq;
   UINT32 Key,LastMs;
-  UINT8 Pending,Sent,RecoveryAttempts,LastTargeted,SharedWaiter;
+  UINT8 Pending,Sent,RecoveryAttempts,LastTargeted,SharedWaiter,GapSampled;
 } NC_BATCH_ENTRY;
 typedef struct {
   NC_BATCH_ENTRY Entry[NC_BATCH_QUEUE_SLOTS];
@@ -88,11 +88,19 @@ static inline int NcBatchOffer(NC_BATCH_QUEUE *Q,UINT64 Seq,UINT32 Key,UINT32 No
     Q->Coalesced++; return 0;
   }
   if(E->Pending || Q->Count>=NC_BATCH_QUEUE_SLOTS){Q->Full++;return -1;}
-  if(E->Seq!=Seq){E->Sent=0u;E->RecoveryAttempts=0u;E->LastTargeted=0u;}
+  if(E->Seq!=Seq){E->GapSampled=0u;E->Sent=0u;E->RecoveryAttempts=0u;E->LastTargeted=0u;}
   E->SharedWaiter=0u;
   E->Seq=Seq;E->Key=Key;E->Pending=1u;
   Q->Queue[Q->Write]=Seq;Q->Write=(Q->Write+1u)&(NC_BATCH_QUEUE_SLOTS-1u);
   Q->Count++;Q->Queued++;return 1;
+}
+/* Only after an admitted client request. A repeated request, a different
+ * client or a failed local TX must not count as another first gap. */
+static inline int NcBatchSampleGap(NC_BATCH_QUEUE *Q,UINT64 Seq) {
+  NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
+  if(E->Seq!=Seq || E->Pending!=1u || E->GapSampled)return 0;
+  E->GapSampled=1u;
+  return 1;
 }
 /* If a targeted submission failed, or the receiver still asks after a
  * successful local TX, try the original stream route on its next attempt.

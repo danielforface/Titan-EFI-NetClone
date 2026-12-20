@@ -2112,8 +2112,13 @@ STATIC VOID NetCloneServerServeNacks(
             if(Cache->Valid[Slot] && Cache->Seq[Slot]==Want)
             {
               Stats->NackCacheHit++;
-              if(NcBatchOffer(gNcBatchRepair,Want,Key,RequestNow)==0)
-                Stats->NackSuppressed++;
+              {
+                int Offered=NcBatchOffer(gNcBatchRepair,Want,Key,RequestNow);
+                if(Offered==0)Stats->NackSuppressed++;
+                if(Offered==1 && Stats->RepairPace.Forward && !gNcBatchRepair->RecoveryActive &&
+                   NcBatchSampleGap(gNcBatchRepair,Want))
+                  Stats->RepairPace.NewGaps++;
+              }
             }
             else Stats->NackCacheMiss++;
           }
@@ -5333,7 +5338,11 @@ STATIC VOID NcStreamMeasuredPace(
     IN UINTN DelayUs,IN UINT64 GroupBeginUs)
 {
   UINT64 WholeBegin=NetCloneGetTimeUs();
-  UINT32 Remaining=NcFastpathPaceRemainingUs((UINT32)DelayUs,WholeBegin-GroupBeginUs);
+  UINT32 Remaining;
+  if(Stats!=NULL)
+    DelayUs=NcRepairJointBudget(&Stats->RepairPace,(UINT32)DelayUs,
+                               Stats->McastLastDelayUs,Stats->McastLastBurst);
+  Remaining=NcFastpathPaceRemainingUs((UINT32)DelayUs,WholeBegin-GroupBeginUs);
   if(Stats!=NULL) Stats->HotpathPaceUs+=(UINT64)DelayUs;
   while(Remaining!=0u)
   {
@@ -5807,6 +5816,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
            * NACK counts no longer independently back off every 256 packets. */
           EffDelayUs = (UINTN)NcGovTune(&Stats->Governor, NowMs);
           EffBurst = (UINTN)NcGovTuneBurst(&Stats->Governor, NowMs, (UINT32)EffBurst);
+          NcRepairSample(&Stats->RepairPace,NetCloneGetTimeUs(),Seq);
+          EffDelayUs=NcRepairDelay(&Stats->RepairPace,(UINT32)EffDelayUs,(UINT32)EffBurst);
           Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
           Stats->McastLastDelayUs = (UINT32)EffDelayUs;
           Stats->McastLastBurst = (UINT32)EffBurst;
@@ -5958,6 +5969,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
              * NACK counts no longer independently back off every 256 packets. */
             EffDelayUs = (UINTN)NcGovTune(&Stats->Governor, NowMs);
             EffBurst = (UINTN)NcGovTuneBurst(&Stats->Governor, NowMs, (UINT32)EffBurst);
+            NcRepairSample(&Stats->RepairPace,NetCloneGetTimeUs(),Seq);
+            EffDelayUs=NcRepairDelay(&Stats->RepairPace,(UINT32)EffDelayUs,(UINT32)EffBurst);
             Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
             Stats->McastLastDelayUs = (UINT32)EffDelayUs;
             Stats->McastLastBurst = (UINT32)EffBurst;
@@ -6018,6 +6031,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
                * NACK counts no longer independently back off every 256 packets. */
               EffDelayUs = (UINTN)NcGovTune(&Stats->Governor, NowMs);
               EffBurst = (UINTN)NcGovTuneBurst(&Stats->Governor, NowMs, (UINT32)EffBurst);
+              NcRepairSample(&Stats->RepairPace,NetCloneGetTimeUs(),Seq);
+              EffDelayUs=NcRepairDelay(&Stats->RepairPace,(UINT32)EffDelayUs,(UINT32)EffBurst);
               Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
               Stats->McastLastDelayUs = (UINT32)EffDelayUs;
               Stats->McastLastBurst = (UINT32)EffBurst;
@@ -6208,6 +6223,9 @@ EndStreamSend:
     Print(L"REPAIR_PACE_RESULT forwardIssued=%lu repairsAccepted=%lu peakBatch=%u deferredCalls=%lu\n",
           Stats->Governor.StreamHead,Stats->RepairPace.Accepted,
           Stats->RepairPace.PeakBatch,Stats->RepairPace.DeferredCalls);
+    Print(L"REPAIR_WINDOW_RESULT newGaps=%lu cuts=%lu probes=%lu peakIntervalUs=%u finalIntervalUs=%u\n",
+          Stats->RepairPace.NewGaps,Stats->RepairPace.Cuts,Stats->RepairPace.Probes,
+          Stats->RepairPace.PeakIntervalUs,Stats->RepairPace.MinIntervalUs);
     Print(L"REPLAY_GUARD_RESULT holds=%lu heldUs=%lu peakUs=%lu graceEntries=%lu seedsQueued=%lu\n",
           Stats->ReplayHoldCount,Stats->ReplayHoldUs,Stats->ReplayPeakUs,
           Stats->ReplayGraceEntries,Stats->ReplaySeedsQueued);

@@ -96,9 +96,48 @@ static UINT64 old_double_charge(UINT32 BudgetUs,UINT32 ServiceUs,UINT32 PollUs) 
   }
   return NowUs;
 }
+static void measured_loss(void) {
+  static NC_BATCH_QUEUE q;
+  NC_REPAIR_PACE p={0};
+  UINT64 seq,head=0ull,now=1000ull;
+  UINT32 key,i;
+  p.Forward=TRUE;
+  assert(NcBatchOffer(&q,0ull,27u,0u)==1);
+  assert(NcBatchSampleGap(&q,0ull));
+  assert(!NcBatchSampleGap(&q,0ull));
+  assert(NcBatchPop(&q,&seq,&key));
+  NcBatchDone(&q,seq,5u,0);
+  assert(NcBatchOffer(&q,0ull,1u,30u)==1);
+  assert(!NcBatchSampleGap(&q,0ull));
+  assert(NcBatchPop(&q,&seq,&key));
+  assert(NcBatchOffer(&q,65536ull,1u,50u)==1);
+  assert(NcBatchSampleGap(&q,65536ull));
+  NcRepairSample(&p,now,head);
+  p.NewGaps=16ull;
+  NcRepairSample(&p,now+=125000ull,head+=5000ull);
+  assert(!p.Cuts && !p.MinIntervalUs);
+  p.NewGaps+=64ull;
+  NcRepairSample(&p,now+=125000ull,head+=1000ull);
+  assert(p.Cuts==1ull && p.MinIntervalUs==141u);
+  assert(NcRepairDelay(&p,200u,16u)==2256u);
+  assert(NcRepairDelay(&p,10000u,4u)==10000u);
+  p.Accepted=100ull;
+  assert(NcRepairJointBudget(&p,141u,2256u,16u)==282u);
+  assert(p.Accepted-p.Charged<=16ull);
+  p.NewGaps+=64ull;
+  NcRepairSample(&p,now+=125000ull,head+=1000ull);
+  assert(p.Cuts==1ull);
+  for(i=0u;i<480u;i++)NcRepairSample(&p,now+=125000ull,head+=1000ull);
+  assert(p.Cuts==1ull && p.Probes && !p.MinIntervalUs);
+  p.NewGaps+=1000ull;
+  NcRepairSample(&p,now+2000000ull,head+2000ull);
+  assert(p.Cuts==1ull);
+  puts("NC_MEASURED_LOSS_SHARED_BUDGET_PASS");
+}
 int main(void) {
   CLOCK C={0};
   UINT64 Actual;
+  measured_loss();
   repair_edges();
   repair_fanout(1u,1000u,4u);
   repair_fanout(2u,1000u,8u);

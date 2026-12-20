@@ -9,8 +9,83 @@ typedef struct {
   UINT64 LastUs, Credit;
   UINT64 Accepted, DeferredCalls;
   UINT32 DelayUs, Burst, PeakBatch;
+  UINT64 WindowStartUs, WindowHead, WindowRepairs, NewGaps, WindowGaps;
+  UINT64 LastCutUs, LastProbeUs, Charged, Cuts, Probes;
+  UINT32 MinIntervalUs, PeakIntervalUs;
   BOOLEAN Forward;
 } NC_REPAIR_PACE;
+
+/* Compare NEW admitted cache gaps to issued records in a short epoch.
+ * Never use the number of stations asking for a sequence, stale NACKs,
+ * plausible policy KiB/s or a backlog of retries as a new loss sample.
+ * All valid forward TX still pass the independent replay window guard.
+ * The guard, read stalls and idle periods cannot become a permanent cap.
+ */
+static inline void NcRepairSample(NC_REPAIR_PACE *P,UINT64 NowUs,UINT64 Head)
+{
+  UINT64 Dt=NowUs-P->WindowStartUs,Data,Frames,Gaps;
+  UINT32 Sample,Step;
+  if(P->WindowStartUs && Dt<125000ull)return;
+  Data=Head-P->WindowHead;
+  Frames=Data+P->Accepted-P->WindowRepairs;
+  Gaps=P->NewGaps-P->WindowGaps;
+  if(P->WindowStartUs && Dt<=375000ull && Data>=64ull) {
+    /* Require a run's worth of damage AND a material fraction. Charge
+     * a cut at most twice a second to let the existing queue drain.
+     * Derive the interval from observed service including repairs, not
+     * a nominal policy that may be many times faster than real TX. */
+    if(Gaps>=16ull && Gaps*100ull>=Data &&
+       (!P->Cuts || NowUs-P->LastCutUs>=500000ull)) {
+      Sample=(UINT32)((Dt+Frames-1ull)/Frames);
+      Step=(Sample+7u)/8u;
+      Sample+=Step;
+      if(Sample>400u)Sample=400u;
+      if(Sample>P->MinIntervalUs)P->MinIntervalUs=Sample;
+      if(P->MinIntervalUs>P->PeakIntervalUs)P->PeakIntervalUs=P->MinIntervalUs;
+      P->Cuts++;
+      P->LastCutUs=P->LastProbeUs=NowUs;
+    } else if(P->MinIntervalUs && NowUs-P->LastCutUs>=2000000ull &&
+              NowUs-P->LastProbeUs>=1000000ull) {
+      /* A bounded probe recovers automatically. The independent
+       * governor may always impose a slower pace for real pressure. */
+      P->MinIntervalUs-=(P->MinIntervalUs+15u)/16u;
+      if(P->MinIntervalUs<12u)P->MinIntervalUs=0u;
+      P->Probes++;
+      P->LastProbeUs=NowUs;
+    }
+  }
+  P->WindowStartUs=NowUs;
+  P->WindowHead=Head;
+  P->WindowRepairs=P->Accepted;
+  P->WindowGaps=P->NewGaps;
+}
+
+/* Use the stricter of the replay governor and the measured loss bound.
+ * The latter can expire regardless of the former's probe decisions. */
+static inline UINT32 NcRepairDelay(const NC_REPAIR_PACE *P,UINT32 Delay,UINT32 Burst)
+{
+  UINT32 Measured=P->MinIntervalUs*Burst;
+  return Measured>Delay?Measured:Delay;
+}
+
+/* One shared budget for accepted repairs and regular data. Pay at
+ * most one extra group per beat. Spare time never builds burst credit.
+ * Repair calls inside the wait are charged at the next boundary, so
+ * repair pressure cannot extend this wait indefinitely. */
+static inline UINT32 NcRepairJointBudget(NC_REPAIR_PACE *P,UINT32 Budget,
+                                         UINT32 Delay,UINT32 Burst)
+{
+  UINT64 Owed=P->Accepted-P->Charged;
+  UINT32 Group,N;
+  if(!Owed || !Burst || !Delay || !P->Forward)return Budget;
+  Group=NcFastpathPaceGroup(Delay,Burst);
+  N=Owed>Group?Group:(UINT32)Owed;
+  P->Charged+=N;
+  /* Discard excess beyond a bounded backlog, e.g. after a control
+   * burst. Recovery and final drain never pay or accrue this debt. */
+  if(P->Accepted-P->Charged>16ull)P->Charged=P->Accepted-16ull;
+  return Budget+(N*Delay+Burst-1u)/Burst;
+}
 
 /* Credit in microseconds times burst. The active forward pacing group
  * bounds savings during idle time. A clean transfer does no clock work

@@ -142,7 +142,7 @@ jobs:
       - name: Checkout pinned EDK II
         run: |
           git clone --depth 1 --branch edk2-stable202505 https://github.com/tianocore/edk2.git "$RUNNER_TEMP/edk2"
-          git -C "$RUNNER_TEMP/edk2" submodule update --init --recursive --depth 1
+          git -C "$RUNNER_TEMP/edk2" submodule update --init --recursive --depth 1 --jobs 6
       - name: Build EDK II BaseTools and NetCloneApp.efi
         shell: bash
         run: |
@@ -228,6 +228,40 @@ jobs:
         if: always()
         with:
           name: Paired-300MiB-${{ matrix.clients }}
+          path: evidence/
+          retention-days: 14
+          if-no-files-found: error
+
+  paired-switch:
+    if: github.event.pull_request.number == 1 || github.event_name == 'workflow_dispatch'
+    name: Switched 300 MiB RAW (${{ matrix.clients }} receivers)
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 38
+    strategy:
+      fail-fast: false
+      matrix:
+        clients: [1, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+      - uses: actions/download-artifact@v4
+        with:
+          name: Reference-362
+      - name: Prepare paired QEMU guests
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf dosfstools mtools
+      - name: Compare the same 300 MiB source with a local Ethernet switch
+        run: |
+          python tools/compare_fanout.py --before Reference-362.efi --after NetCloneApp-CI.efi --clients ${{ matrix.clients }} --mib 300 --output evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Switched-300MiB-${{ matrix.clients }}
           path: evidence/
           retention-days: 14
           if-no-files-found: error
