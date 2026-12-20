@@ -66,3 +66,21 @@ accepted repairs against forward time, caps each extra wait and can probe
 again after a quiet period. Replay holds and terminal repair retain their
 own liveness rules. A physical NIC, link and classroom still require
 separate qualification. Do not use virtual MiB/s as a PHY rating.
+
+## Separating CPU emulation from packet repair
+
+The switched job always runs the full TCG pair. On Linux runners with KVM
+it then repeats the pair with `--accel kvm` and a new output directory.
+This keeps the CPU model, one vCPU per guest, virtio devices, source, binaries,
+host switch and clocks fixed within that job. Explicit KVM has no silent
+fallback. A machine without the device records the absence separately.
+TCG runs first, so cache warmth and host scheduling may still affect the delta.
+Both paths include virtual disk work and host switching. Neither measures a
+physical NIC. Reproduce by appending `--accel kvm` to the fanout command
+and selecting an unused output directory on a Linux KVM host.
+
+After every required job passes, the X64 lab kit bundles the tested candidate,
+boot path, SHA-256 manifest and a CSV of all measured pairs. A blank bitmap
+column means the switch used ingress counters without per-client capture.
+The reference stays in a separate artifact. Keep physical tests isolated and
+use blank disposable destination disks.

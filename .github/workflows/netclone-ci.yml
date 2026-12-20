@@ -259,6 +259,19 @@ jobs:
       - name: Compare the same 300 MiB source with a local Ethernet switch
         run: |
           python tools/compare_fanout.py --before Reference-362.efi --after NetCloneApp-CI.efi --clients ${{ matrix.clients }} --mib 300 --output evidence
+      - name: Repeat the switch pair on this host with KVM when available
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(tools/compare_fanout.py --before Reference-362.efi --after NetCloneApp-CI.efi --clients ${{ matrix.clients }} --mib 300 --accel kvm --output evidence/kvm)
+          if [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
+            python "${args[@]}"
+          elif [[ -c /dev/kvm && "$(stat -c %G /dev/kvm)" == kvm ]]; then
+            # Use only the hosted runner's KVM group for this unprivileged subprocess.
+            sudo -n -u "$(id -un)" -g kvm -- "$(command -v python)" "${args[@]}"
+          else
+            echo 'KVM unavailable on this runner. TCG results only.' | tee evidence/kvm-unavailable.txt
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -522,3 +535,28 @@ jobs:
             virtual_lab/logs/*.txt
           if-no-files-found: ignore
           retention-days: 7
+
+  verified-kit:
+    if: github.event.pull_request.number == 1 || github.event_name == 'workflow_dispatch'
+    name: Verified X64 lab kit and per-trial results
+    runs-on: ubuntu-24.04
+    needs: [python-transport, uefi-edk2-build, paired-raw, paired-switch, qemu-uefi-e2e, qemu-silent-suffix, qemu-isolated-repair, qemu-capture-capacity, qemu-indexed-integration]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: records
+          pattern: "{NetCloneApp-X64-UEFI,Reference-362,Paired-300MiB-*,Switched-300MiB-*}"
+      - name: Cross-check paired builds, image identities and completion
+        run: |
+          python3 tools/verified_lab_kit.py
+          (cd titan-kit && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TITAN-X64-Lab-${{ github.run_number }}
+          path: titan-kit/
+          if-no-files-found: error
+          retention-days: 14

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired QEMU RAW runs on a localhost Ethernet switch. Linux, TCG, no PCAP.
+"""Paired QEMU RAW runs on a localhost Ethernet switch. Linux, TCG or KVM, no PCAP.
 
 Requires qemu-system-x86, ovmf, dosfstools and mtools. The switch uses bounded
 online counters and measures host elapsed time, including TCP backpressure
@@ -142,7 +142,7 @@ def stop_vm(proc):
             proc.wait()
 
 
-def spawn(stack, work, out, fw, link, index, disk, boot):
+def spawn(stack, work, out, fw, link, index, disk, boot, accel):
     name = "server" if not index else f"client{index}"
     vars_fd = None
     if fw.mode == "split":
@@ -158,7 +158,7 @@ def spawn(stack, work, out, fw, link, index, disk, boot):
     cmd[cmd.index(f"if=virtio,format=raw,file=fat:rw:{work}")] = f"if=virtio,format=raw,file={boot}"
     address = str(work / f"{name}.sock")
     cmd[cmd.index("-chardev")+1] = f"socket,id=charserial,path={address},server=on,wait=off"
-    cmd += ["-accel", "tcg,thread=single"]
+    cmd += ["-accel", "kvm" if accel == "kvm" else "tcg,thread=single"]
     err = stack.enter_context((out / f"{name}_stderr.txt").open("wb"))
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err)
     stack.callback(stop_vm, proc)
@@ -287,7 +287,7 @@ def validate(out, n, size, expected):
     return stations
 
 
-def trial(work, output, binary, source, digest, n, timeout):
+def trial(work, output, binary, source, digest, n, timeout, accel):
     output.mkdir(parents=True)
     work.mkdir()
     size = source.stat().st_size
@@ -305,16 +305,22 @@ def trial(work, output, binary, source, digest, n, timeout):
         link.fault = sw
         link.start()
         stack.callback(link.close)
-        guests = [spawn(stack, work, output, fw, link, i, disks[i], boots[i])
+        guests = [spawn(stack, work, output, fw, link, i, disks[i], boots[i], accel)
                   for i in range(n+1)]
         wall = drive(guests, source, link, timeout, output)
         check(not link.error, f"switch failure {link.error}")
     hashes = [t._sha256(path) for path in disks[1:]]
     check(len(hashes) == n and all(h == digest for h in hashes), f"target mismatch: {hashes}")
     stations = validate(output, n, size, digest)
+    for log in sorted(output.glob("*_log.txt")):
+        for line in log.read_text(errors="replace").splitlines():
+            if line.startswith(("REPLAY_CREDIT_RESULT", "REPAIR_WINDOW_RESULT",
+                                "REPLAY_GUARD_RESULT", "TX_PIPE_RESULT", "SERVER_UI_RESULT",
+                                "JOB_FLUSH_RESULT", "RX_DIAG_RESULT", "RX_DISK_RESULT")):
+                print("LAB_COUNTERS", accel, output.name, log.stem, line[:400])
     tx = re.search(r"(?m)^TX_PIPE_RESULT submitted=(\d+) ", (output/"server_log.txt").read_text(errors="replace"))
     check(tx and int(tx[1]) == sw.eof_seq+1, "forward and EOF ledgers disagree")
-    case = dict(success=True, clients=n, bytes=size, seed=12345, source_sha256=digest,
+    case = dict(success=True, accel=accel, clients=n, bytes=size, seed=12345, source_sha256=digest,
                 binary_sha256=t._sha256(binary), destination_sha256=hashes, stations=stations,
                 send_key_to_staged_and_dashboard_s=wall, host_switch=sw.result())
     (output / "case.json").write_text(json.dumps(case, indent=2))
@@ -329,6 +335,7 @@ def main():
     p.add_argument("--clients", type=int, choices=(1, 2, 4, 8), default=4)
     p.add_argument("--mib", type=int, choices=(24, 64, 300), default=300)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
     p.add_argument("--timeout", type=int, default=900)
     args = p.parse_args()
     check(sys.platform == "linux", "requires Linux")
@@ -344,13 +351,13 @@ def main():
         digest = t._sha256(source)
         check(source.stat().st_size == args.mib*MIB, "source size changed")
         check(args.mib != 300 or digest == SOURCE_300, "unexpected 300 MiB source")
-        print("FANOUT_INPUT", args.clients, args.mib, digest, flush=True)
+        print("FANOUT_INPUT", args.accel, args.clients, args.mib, digest, flush=True)
         for label, binary in (("before", args.before), ("after", args.after)):
             with TemporaryDirectory(dir=temp) as work:
                 try:
                     cases[label] = trial(Path(work) / "lab", args.output / label,
                                          binary.resolve(strict=True), source, digest,
-                                         args.clients, args.timeout)
+                                         args.clients, args.timeout, args.accel)
                 except Exception as exc:
                     import traceback
                     traceback.print_exc()
