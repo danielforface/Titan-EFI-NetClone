@@ -14,6 +14,56 @@ SIZE=96*MIB
 BS=512
 LAST=SIZE//BS-1
 PARTS=[(2048,18431),(65536,81919)]
+
+
+def prepare_boot_disk(kind, efi):
+    """Stage the tested EFI directly, independently of the writable server VMFS."""
+    image = t.DISKS_DIR / f"capture-{kind}-boot.raw"
+    with image.open("wb") as f:
+        f.truncate(16 * MIB)  # FAT16 boot volume, distinct from source and target.
+    subprocess.run(["mkfs.fat", "--invariant", "-F", "16", "-n", "TITANBOOT",
+                    str(image)], check=True)
+    for directory in ("::/EFI", "::/EFI/BOOT"):
+        subprocess.run(["mmd", "-i", str(image), directory], check=True)
+    boot_file = "::/EFI/BOOT/BOOTX64.EFI"
+    subprocess.run(["mcopy", "-i", str(image), str(efi), boot_file], check=True)
+    staged = subprocess.run(["mcopy", "-i", str(image), boot_file, "-"],
+                            stdout=subprocess.PIPE, check=True).stdout
+    digest = hashlib.sha256(staged).hexdigest()
+    if not staged or digest != t._sha256(efi):
+        raise RuntimeError(f"{kind}: FAT boot file differs from {efi}")
+    print("CAPTURE_BOOT_MEDIA", kind, "efi_sha256", digest, flush=True)
+    return image
+
+
+def attach_boot_disk(cmd, image):
+    """Retain the common VM hardware and replace only its server staging drive."""
+    staging = f"if=virtio,format=raw,file=fat:rw:{t.VMFS_SERVER}"
+    slots = [i for i in range(1, len(cmd))
+             if cmd[i - 1] == "-drive" and cmd[i] == staging]
+    if len(slots) != 1:
+        raise RuntimeError("Expected exactly one server staging drive")
+    i = slots[0]
+    cmd[i:i + 1] = [
+        f"if=none,id=captureboot,format=raw,readonly=on,file={image}",
+        "-device", "virtio-blk-pci,drive=captureboot,bootindex=1",
+    ]
+
+
+def wait_for_menu(kind, stats, proc):
+    # In CI #359 OVMF logged Load Error, then started PXE before TITAN ran.
+    # A failed lookup of a non-bootable data disk alone is normal.
+    menu = "Choice (1-6):"
+    try:
+        marker = t._wait_tail_any(stats, [menu, "Start PXE over", "No bootable option"], 60)
+    except TimeoutError:
+        marker = "menu timeout"
+    if marker != menu:
+        tail = stats.get("tail", b"")[-1024:]
+        raise RuntimeError(f"{kind}: boot failed before TITAN menu ({marker}), "
+                           f"QEMU exit={proc.poll()}, serial tail={tail!r}")
+
+
 def fixture(path,kind):
     if kind=="exact":
         data=bytearray(SIZE)
@@ -70,17 +120,19 @@ def run_case(kind,index):
     target=t.DISKS_DIR/f"capture-{kind}-fat.raw"
     out=t.LAB_DIR/f"capture-{kind}.img"
     expected=fixture(source,kind)
+    boot=prepare_boot_disk(kind,t.VMFS_SERVER/"NetCloneApp.efi")
     with target.open("wb") as f:f.truncate(64*MIB)
     subprocess.run(["mkfs.fat","-F","32","-n","CAPTURE",str(target)],check=True)
     vars_fd=None
     if firmware.mode=="split":
         vars_fd=t.OVMF_DIR/f"CAPTURE_{index}_VARS.fd"
-        shutil.copyfile(t.OVMF_DIR/"OVMF_SERVER_VARS.fd",vars_fd)
+        shutil.copyfile(firmware.vars,vars_fd)
     port=5030+index
     cmd=t.qemu_cmd(name=f"capture-{kind}",firmware=firmware,vars_fd=vars_fd,
         vmfs_dir=t.VMFS_SERVER,disk_img=source,serial_port=port,
         mcast="239.0.0.1",link_port=1290+index,net_listen=True,
         mac=f"52:54:00:12:35:{index:02x}",mem_mb=512)
+    attach_boot_disk(cmd,boot)
     cmd+=["-drive",f"if=virtio,format=raw,file={target}"]
     log=t.LOGS_DIR/f"capture_{kind}.txt"
     stop=threading.Event();stats={};sock=None
@@ -89,7 +141,7 @@ def run_case(kind,index):
         try:
             sock=t._connect_tcp_with_retry(port,timeout_s=15)
             threading.Thread(target=t._serial_reader,args=(sock,log,stop,stats),daemon=True).start()
-            t._wait_tail(stats,"Choice (1-6):",60);t._send_keys(sock,"1")
+            wait_for_menu(kind,stats,proc);t._send_keys(sock,"1")
             t._wait_tail(stats,"Choose 1 or 2 (explicit",20)
             t._send_keys(sock,"2" if kind=="compact" else "1")
             t._wait_tail(stats,"Choice (press 0-",30)
