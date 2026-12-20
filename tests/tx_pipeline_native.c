@@ -88,7 +88,8 @@ static UINT32 ExpectedLen[128];
 static EFI_IPv4_ADDRESS ExpectedDst[128];
 static UINT32 Accepted, BusyOnce, FailComplete, FailPoll;
 static UINT32 EventCount, EventFailAfter=1000u;
-static BOOLEAN HoldNotify;
+static BOOLEAN HoldNotify,CompleteOnSubmit;
+static UINT32 PollPeriod=3u;
 static EFI_UDP4_COMPLETION_TOKEN *DeferredToken;
 static EFI_STATUS MockCreate(UINT32 Type,UINT32 Tpl,void(*Fn)(EFI_EVENT,VOID *),
                               VOID *Ctx,EFI_EVENT *Out) {
@@ -126,6 +127,12 @@ static EFI_STATUS MockTransmit(EFI_UDP4_PROTOCOL *U,EFI_UDP4_COMPLETION_TOKEN *T
   memcpy(Expected[Accepted],T->Packet.TxData->FragmentTable[0].FragmentBuffer,Length);
   ExpectedDst[Accepted]=T->Packet.TxData->UdpSessionData->DestinationAddress;
   ExpectedLen[Accepted]=Length;Accepted++;
+  if(CompleteOnSubmit) {
+    MOCK_EVENT *Ev=(MOCK_EVENT *)T->Event;
+    T->Status=EFI_SUCCESS;
+    Ev->Cb(T->Event,Ev->Ctx);
+    return EFI_SUCCESS;
+  }
   PendingExpected[Count]=Accepted-1;
   Pending[Count++]=T;
   return EFI_SUCCESS;
@@ -136,7 +143,7 @@ static EFI_STATUS MockPoll(EFI_UDP4_PROTOCOL *U){
   if(FailPoll){FailPoll--;return EFI_DEVICE_ERROR;}
   if(Count==0)return EFI_NOT_READY;
   /* Queue completions in reverse order to exercise out-of-order retirement. */
-  if((PollCount%3)!=0)return EFI_SUCCESS;
+  if((PollCount%PollPeriod)!=0)return EFI_SUCCESS;
   Count--;
   T=Pending[Count];Ev=(MOCK_EVENT *)T->Event;
   assert(T->Packet.TxData->DataLength==ExpectedLen[PendingExpected[Count]]);
@@ -172,7 +179,43 @@ static NC_BATCH_QUEUE *gNcBatchRepair=&RepairQueue;
 #include "../NetClonePkg/NetCloneUdpTxPipeline.h"
 static void Reset(void){memset(&Stats,0,sizeof(Stats));Stats.McastSending=TRUE;
   Count=PollCount=CancelCount=FailSubmit=Accepted=BusyOnce=0;
+  CompleteOnSubmit=FALSE;PollPeriod=3u;
   HoldNotify=FALSE;DeferredToken=NULL;FailComplete=FailPoll=0u;memset(&RepairQueue,0,sizeof(RepairQueue));}
+/* Compare each forward high-water sample to the prior full scan. The
+ * synthetic clock charges 2 us per Poll, plus actual requested delays.
+ * This is a deterministic firmware model, not a physical NIC benchmark. */
+static void CheckRefill(EFI_UDP4_PROTOCOL *U,BOOLEAN Immediate,UINT32 Period) {
+  NC_TX_PIPE *Q=NULL;
+  UINT8 Payload[1460]={0};
+  UINT64 Seq=0u,Peak=0u,Start;
+  UINT32 I,J;
+  Reset();EventFailAfter=4u;CompleteOnSubmit=Immediate;PollPeriod=Period;
+  assert(NcTxPipeOpen(U,&Q)==EFI_SUCCESS && Q->Ledger.Capacity==4u);
+  Start=ClockUs;
+  for(I=0u;I<100u;I++) {
+    UINT64 PendingNow=0u;
+    Payload[0]=(UINT8)I;
+    assert(NcTxPipeSubmit(Q,&Seq,Payload,sizeof(Payload))==EFI_SUCCESS);
+    for(J=0u;J<NC_TX_PIPE_DEPTH;J++)
+      if(Q->Slot[J].InFlight && Q->Slot[J].Token.Status==EFI_NOT_READY)
+        PendingNow++;
+    if(PendingNow>Peak)Peak=PendingNow;
+    assert(Peak==Q->MaxInflight);
+  }
+  assert(Q->BusyPolls==(Immediate?24u:96u*Period));
+  assert(Q->RefillReady==(Immediate?24u:96u));
+  assert(Q->PeakScans==(Immediate?0u:4u));
+  assert(Stats.HotpathTxNotReady==Q->BusyPolls-Q->RefillReady);
+  assert(Q->BusyWaitUs==ClockUs-Start);
+  assert(Q->BusyWaitUs==Q->BusyPolls*2u+Stats.HotpathTxNotReady*10u);
+  printf("TX_REFILL_MODEL immediate=%u pollPeriod=%u polls=%llu waitUs=%llu peak=%llu scans=%llu\n",
+         (unsigned)Immediate,Period,(unsigned long long)Q->BusyPolls,
+         (unsigned long long)Q->BusyWaitUs,(unsigned long long)Peak,
+         (unsigned long long)Q->PeakScans);
+  assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS && Count==0u && EventCount==0u);
+  assert(Seq==100u && Stats.McastPacketsSent==Seq && Stats.McastBytesSent==Seq*sizeof(Payload));
+  EventFailAfter=1000u;
+}
 int main(void){
   MOCK_BS BS={MockCreate,MockClose,MockStall};
   EFI_UDP4_PROTOCOL U={MockTransmit,MockPoll,MockCancel};
@@ -300,6 +343,24 @@ int main(void){
   while(!Q->Slot[0].RetryPending)assert(NcTxPipePump(Q)==EFI_SUCCESS);
   assert(Q->Ledger.Active==1u&&Count==0u);
   assert(NcTxPipeClose(&Q,TRUE)!=EFI_SUCCESS&&Count==0u&&EventCount==0u&&Accepted==1u);
+  CheckRefill(&U,TRUE,1u);
+  CheckRefill(&U,FALSE,1u);
+  CheckRefill(&U,FALSE,3u);
+  /* A pending repair must be seen even when the following forward submit
+   * completes synchronously. It must not inflate forward byte accounting. */
+  Reset();Seq=0u;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  {
+    UINT8 Wire[12]={0};UINT64 RSeq=702ull;UINT32 Key;
+    assert(NcBatchOffer(&RepairQueue,RSeq,1u,10u)==1);
+    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire),NetCloneStreamDestination())==EFI_SUCCESS);
+    assert(NcBatchPop(&RepairQueue,&RSeq,&Key));NcBatchFlight(&RepairQueue,RSeq);
+    CompleteOnSubmit=TRUE;
+    assert(NcTxPipeSubmit(Q,&Seq,Payload,16u)==EFI_SUCCESS);
+    assert(Q->MaxInflight==1u && Q->PeakScans==1u);
+    assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
+    assert(Stats.McastBytesSent==16u && Stats.NackRetxTx==1u && EventCount==0u);
+  }
   puts("FORWARD_TX_RETRY_IMMUTABLE_EXACT_ACCOUNTING_AND_ABORT_PASS");
   puts("SHARED_TX_REPAIR_OWNERSHIP_BACKPRESSURE_CANCEL_PASS");
   puts("TX pipeline native mock: 40 packets, immutable buffers, OOO, EFI_NOT_READY, deferred callback, cancel PASS");

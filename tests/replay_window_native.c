@@ -1,8 +1,47 @@
 #define NC_REPLAY_HOST_TEST
 #include "../NetClonePkg/NetCloneReplayWindow.h"
+#define NC_GOV_HOST_TEST
+#include "../NetClonePkg/NetCloneGovernor.h"
 #include <assert.h>
 #include <stdio.h>
+static void test_feedback_grace(void) {
+  NC_GOV_STATE g;
+  NC_GOV_PEER *p;
+  UINT32 i,offers=0u,deferred=0u;
+  NcGovInit(&g,0u,28u,200u);
+  /* A 50ms heartbeat at 80k records/s can trail the stream head by
+   * 4000 records. The 8192-slot fallback must still protect at 3584. */
+  assert(!NcReplayNeedsCatchup(3583ull,0ull,8192u,1024u,0));
+  assert(NcReplayNeedsCatchup(3584ull,0ull,8192u,1024u,0));
+  assert(!NcReplaySeedGrace(0,3584ull,5u,4u));
+  assert(!NcReplaySeedGrace(1,0ull,5u,4u));
+  /* One fresh, advancing cohort per epoch. No losses and no requests.
+   * Count only speculative offer candidates, never network deliveries. */
+  for(i=1u;i<=20u;i++){
+    UINT32 k;
+    UINT64 ack=(UINT64)i*3584ull,next=ack+3584ull;
+    for(k=1u;k<=28u;k++)assert(NcGovReport(&g,k,i*50u,ack,0u,0u));
+    p=NcGovGetPeer(&g,1u,i*50u+45u);
+    assert(p && NcReplayNeedsCatchup(next,p->ExpectedSeq,8192u,1024u,0));
+    offers+=NcRecoverySpan(p->ExpectedSeq,next);
+    if(NcReplaySeedGrace(p->HasReport,p->ExpectedSeq,i*50u+45u,p->LastForwardMs))
+      deferred+=NcRecoverySpan(p->ExpectedSeq,next);
+    assert(!NcReplayNeedsCatchup(next,next,8192u,1024u,1));
+  }
+  assert(offers==5120u && deferred==offers);
+  /* A receiver repeating a stale sequence cannot extend the grace. */
+  p=NcGovGetPeer(&g,1u,1000u);
+  assert(p && p->LastForwardMs==1000u);
+  assert(NcGovReport(&g,1u,1099u,p->ExpectedSeq,0u,11u));
+  assert(NcReplaySeedGrace(p->HasReport,p->ExpectedSeq,1099u,p->LastForwardMs));
+  assert(NcGovReport(&g,1u,1100u,p->ExpectedSeq,0u,12u));
+  assert(!NcReplaySeedGrace(p->HasReport,p->ExpectedSeq,1100u,p->LastForwardMs));
+  assert(NcReplaySeedGrace(1,100ull,48u,0xffffffceu));
+  assert(!NcReplaySeedGrace(1,100ull,50u,0xffffffceu));
+  printf("REPLAY_FRESH_GRACE_28_PEER_MODEL offers=%u deferred=%u stalledSeedsAllowed=1\n",offers,deferred);
+}
 int main(void) {
+  test_feedback_grace();
   UINT64 next=0,slow=0;
   assert(!NcReplayUnsafe(0ull,0ull,8192u,1024u));
   assert(!NcReplayUnsafe(7167ull,0ull,8192u,1024u));

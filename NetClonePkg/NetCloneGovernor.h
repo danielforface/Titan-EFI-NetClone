@@ -57,6 +57,8 @@ typedef struct {
   UINT32 LastForwardMs;
   BOOLEAN EpochValid;
   UINT64 CommittedBytes;
+  UINT64 WriteSampleBytes;
+  UINT32 WriteSampleMs;
   UINT32 WriteRateKiBps;
   UINT32 LastWriteMs;
   UINT32 ProgressFlags;
@@ -111,6 +113,14 @@ typedef struct {
 static inline UINT32 NcGovMin(UINT32 A, UINT32 B) { return A < B ? A : B; }
 static inline UINT32 NcGovMax(UINT32 A, UINT32 B) { return A > B ? A : B; }
 
+static inline UINT32 NcGovStagePressure(UINT32 Percent,UINT64 Capacity,UINT64 FlushAt)
+{
+  /* The ordinary two-half cycle peaks at 50%. A fallback with only
+   * one slice per buffer uses the full allocation before a normal swap. */
+  if(Capacity && FlushAt==Capacity && Percent<100u)return Percent/2u;
+  return Percent;
+}
+
 static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
                               UINT32 ExpectedClients, UINT32 StartDelayUs)
 {
@@ -131,6 +141,7 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
     P->LastForwardMs=NowMs;
     P->EpochValid=FALSE;
     P->CommittedBytes = 0u;
+    P->WriteSampleBytes = P->WriteSampleMs = 0u;
     P->WriteRateKiBps = P->LastWriteMs = P->ProgressFlags = 0u;
     P->HasWriteProgress = FALSE;
     P->InUse = P->HasReport = FALSE;
@@ -194,6 +205,7 @@ static inline NC_GOV_PEER *NcGovGetPeer(NC_GOV_STATE *S, UINT32 Key, UINT32 NowM
   Vacant->LastForwardMs=NowMs;
   Vacant->EpochValid=FALSE;
   Vacant->CommittedBytes = 0u;
+  Vacant->WriteSampleBytes = Vacant->WriteSampleMs = 0u;
   Vacant->WriteRateKiBps = Vacant->LastWriteMs = Vacant->ProgressFlags = 0u;
   Vacant->HasWriteProgress = FALSE;
   Vacant->RepairCursor = 0u;
@@ -284,11 +296,20 @@ static inline BOOLEAN NcGovWriteProgress(NC_GOV_STATE *S, UINT32 Key,
     return FALSE;
   if (P->HasWriteProgress && Bytes < P->CommittedBytes)
     return FALSE;
-  Delta = P->HasWriteProgress ? Bytes - P->CommittedBytes : 0ull;
-  Elapsed = (UINT32)(NowMs - P->LastWriteMs);
-  if (P->HasWriteProgress && Elapsed >= 1u) {
-    UINT64 Rate = (Delta / 1024ull) * 1000ull / (UINT64)Elapsed;
-    P->WriteRateKiBps = Rate > 0xFFFFFFFFull ? 0xFFFFFFFFu : (UINT32)Rate;
+  /* Disk commits arrive in large bursts. At 20+ reports/s the last
+   * packet delta alone alternates between zero and a fictitious peak.
+   * Sample a full second independently of the heartbeat cadence. Keep
+   * every accepted byte/flush update visible immediately below. */
+  Elapsed = (UINT32)(NowMs - P->WriteSampleMs);
+  if (!P->HasWriteProgress || Elapsed >= 1000u) {
+    if (P->HasWriteProgress) {
+      UINT64 Rate;
+      Delta = Bytes - P->WriteSampleBytes;
+      Rate = (Delta / 1024ull) * 1000ull / (UINT64)Elapsed;
+      P->WriteRateKiBps = Rate > 0xFFFFFFFFull ? 0xFFFFFFFFu : (UINT32)Rate;
+    }
+    P->WriteSampleMs = NowMs;
+    P->WriteSampleBytes = Bytes;
   }
   P->CommittedBytes = Bytes;
   P->ProgressFlags = Flags;

@@ -63,6 +63,17 @@ static inline int NcFinalRecoveryDue(UINT64 Now,UINT64 LastAdvance,
   return Expected<EofSeq && Now>=LastAdvance &&
          Now-LastAdvance>=NC_FINAL_QUIET_US;
 }
+/* An ACK can be one heartbeat behind even without loss. During a
+ * protective hold, announce the issued head immediately but allow one
+ * existing head period for feedback before sending unsolicited data.
+ * Repeated heartbeats at the same sequence do not renew LastForwardMs.
+ * Unsigned subtraction tolerates wrap of the governor's 32-bit clock. */
+static inline int NcReplaySeedGrace(int HasReport,UINT64 Expected,
+                                    UINT32 NowMs,UINT32 LastForwardMs)
+{
+  return HasReport && Expected!=0ull &&
+         (UINT32)(NowMs-LastForwardMs)<NC_RECOVERY_HEAD_INTERVAL_US/1000ull;
+}
 #define NC_RECOVERY_MIN_BYTES (8ull*1024ull*1024ull)
 /* An exclusive head describes only sequences already issued.
  * Bound requests by actual receive credit and never fabricate a sequence. */

@@ -208,6 +208,7 @@ STATIC BOOLEAN gNcAsyncRequested = FALSE;
 #define NETCLONE_MAX_CONCURRENT_TFTP 64u
 #include "NetCloneGovernor.h"
 #include "NetCloneFastPath.h"
+#include "NetCloneRepairPace.h"
 #include "NetClonePerfTelemetry.h"
 #include "NetCloneProgress.h"
 #include "NetCloneStreamContract.h"
@@ -276,6 +277,7 @@ typedef struct
 {
   volatile BOOLEAN Done;
   EFI_UDP4_COMPLETION_TOKEN *Token;
+  UINTN Index;
 } NETCLONE_RX_CONTEXT;
 
 typedef struct
@@ -340,6 +342,7 @@ typedef struct
 
   UINT32 LastRenderTickMs;
   UINT32 DashLastClearTickMs;
+  UINT32 PaintIntervalMs;  /* measured start-to-start floor during this stream */
   UINT32 DashServerTickMs; /* same time base as READY ClientLastSeen */
   BOOLEAN GuiEditingCount;
   UINT32 GuiEnteredCount;
@@ -394,6 +397,8 @@ typedef struct
   UINT64 TxApiPrevSubmitUs,TxApiPrevSubmitCalls,TxApiPrevPollUs,TxApiPrevPollCalls;
   UINT64 HotpathPrevTxCount,HotpathPrevTxUs,HotpathPrevCtrlCount,HotpathPrevCtrlUs;
   UINT64 HotpathPrevGuiUs,HotpathPrevPaceUs,HotpathPrevSourceUs;
+  UINT64 HotpathCliUs,HotpathPrevCliUs,HotpathDiagUs;
+  UINT64 HotpathCliFrames,HotpathGuiFrames,HotpathDiagSamples;
   UINT32 McastLastDelayUs;
   UINT32 LastNacksPerSec,LastRepairsPerSec,LastCacheMissPerSec;
   UINT32 McastLastBurst;
@@ -407,6 +412,10 @@ typedef struct
   UINT64 NackRetxFail;
   UINT64 NackSuppressed;
   UINT64 FlowFeedbackReports;
+  /* Per-transfer forward holds only. Wall time includes control service. */
+  UINT64 ReplayHoldCount,ReplayHoldUs,ReplayPeakUs,ReplayNoticeUs;
+  UINT64 ReplayGraceEntries,ReplaySeedsQueued;
+  NC_REPAIR_PACE RepairPace;
   UINT32 FlowKbps;
   UINT32 MeasuredWireKiBps;
   UINT32 MeasuredLogicalKiBps;
@@ -1001,6 +1010,15 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
 }
 
 
+/* Soft target of 1/40 of stream wall time for periodic paints. A 4.5ms
+ * frame fits the existing 180ms revision cadence. A 25ms frame needs 1s.
+ * Cap at the existing 4s slow-GOP cadence (below the 5s fleet page period).
+ * Never sleep, and never postpone an operator-forced redraw. */
+STATIC UINT32 NcPaintIntervalMs(UINT64 PaintUs)
+{
+  return PaintUs>=100000ull ? 4000u : (UINT32)((PaintUs+24ull)/25ull);
+}
+
 STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Stats)
 {
   UINT32 NowMs;
@@ -1022,9 +1040,10 @@ STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Sta
                        gNcGui.ReducedMotion && Stats->McastSending);
     UINT32 Delta=(UINT32)(NowMs-Stats->LastRenderTickMs);
     if(Stats->LastRenderTickMs!=0u &&
-       (SlowTransferUi ? (Delta<4000u) :
-        (Delta<1000u && !(Delta>=180u &&
-          Stats->ProgressRevision!=Stats->LastProgressDrawRevision))))
+       ((Stats->McastSending && Delta<Stats->PaintIntervalMs) ||
+        (SlowTransferUi ? (Delta<4000u) :
+         (Delta<1000u && !(Delta>=180u &&
+           Stats->ProgressRevision!=Stats->LastProgressDrawRevision)))))
       return;
   }
   {
@@ -1035,7 +1054,12 @@ STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Sta
       UINT64 PaintStart=NetCloneGetTimeUs();
       EFI_STATUS P=NcGuiRenderServer(Stats);
       UINT64 PaintUs=NetCloneGetTimeUs()-PaintStart;
-      if(Stats->McastSending) Stats->HotpathGuiUs+=PaintUs;
+      if(Stats->McastSending)
+      {
+        Stats->HotpathGuiUs+=PaintUs;
+        Stats->HotpathGuiFrames++;
+        Stats->PaintIntervalMs=NcPaintIntervalMs(PaintUs);
+      }
       if(PaintUs>50000ull)
       {
         gNcGui.ReducedMotion=TRUE;
@@ -1049,9 +1073,20 @@ STATIC VOID NetCloneServerMaybeRenderDashboard(IN OUT NETCLONE_SERVER_STATS *Sta
       }
     }
     else
+    {
+      /* Text output may block on firmware drawing or serial redirection. */
+      UINT64 PaintStart=NetCloneGetTimeUs();
       NetCloneServerDashboardRender(Stats,Stats->DashLeaseUsed,
           Stats->DashActiveTftp,Stats->DashServerIp,Stats->DashMask,
           Stats->DashPoolStart,Stats->DashPoolEnd,Stats->DashImgPath,NowMs);
+      if(Stats->McastSending)
+      {
+        UINT64 PaintUs=NetCloneGetTimeUs()-PaintStart;
+        Stats->HotpathCliUs+=PaintUs;
+        Stats->HotpathCliFrames++;
+        Stats->PaintIntervalMs=NcPaintIntervalMs(PaintUs);
+      }
+    }
   }
 }
 
@@ -1069,6 +1104,7 @@ STATIC VOID NcUiToggleGraphics(VOID)
   {
     gNcUiAllowGraphics=FALSE;
     NcServerGuiClose(&gNcGui);
+    if(gServerStats!=NULL)gServerStats->PaintIntervalMs=0u;
     NcUiShowRecentLog();
     Print(L"UI_MODE=CONSOLE (explicit G)\n");
     Print(L"GUI_EXIT_CONSOLE\n");
@@ -1124,6 +1160,7 @@ STATIC VOID NcUiToggleGraphics(VOID)
 #include "NetCloneGroupRepair.h"
 #include "NetCloneBatchRepair.h"
 #include "NetCloneRepairRoute.h"
+#include "NetCloneFeedbackClock.h"
 STATIC EFI_INPUT_KEY NetCloneReadKey(VOID);
 STATIC VOID EFIAPI NetCloneOnTxComplete(IN EFI_EVENT Event, IN VOID *Context);
 STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context);
@@ -1679,9 +1716,14 @@ STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
   UINT64 Begin=NetCloneGetTimeUs(),Seq;
   UINT32 Key,I;
   NC_REPAIR_ROUTE Route;
+  UINT32 Allowance,Accepted=0u;
   if(gNcBatchRepair==NULL || Stats==NULL)return;
+  Allowance=NcRepairPaceAllowance(&Stats->RepairPace,Begin,
+      Stats->McastLastDelayUs,Stats->McastLastBurst,gNcBatchRepair->RecoveryActive);
+  if(!Allowance)return;
   NcRepairRouteSnapshot(&Route,Stats,(UINT32)(Begin/1000ull));
-  for(I=0u;I<64u && (I==0u || NetCloneGetTimeUs()-Begin<2000ull) &&
+  for(I=0u;I<64u && Accepted<Allowance &&
+      (I==0u || NetCloneGetTimeUs()-Begin<2000ull) &&
       NcBatchPeek(gNcBatchRepair,&Seq,&Key);I++)
   {
     UINTN Slot=(UINTN)Seq&(Cache->Slots-1u);
@@ -1720,6 +1762,8 @@ STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
       if(!EFI_ERROR(S))
       {
         NcBatchFlight(gNcBatchRepair,Seq);
+        Accepted++;
+        NcRepairPaceAccepted(&Stats->RepairPace,Accepted,gNcBatchRepair->RecoveryActive);
         continue;
       }
       NcBatchDone(gNcBatchRepair,Seq,(UINT32)(NetCloneGetTimeUs()/1000ull),0);
@@ -1743,7 +1787,13 @@ STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
           Cache->Packets+Slot*(UINTN)NETCLONE_PACKET_MAX,Cache->Lens[Slot]);
     }
     NcBatchDone(gNcBatchRepair,Seq,(UINT32)(NetCloneGetTimeUs()/1000ull),!EFI_ERROR(S));
-    if(EFI_ERROR(S))Stats->NackRetxFail++;else Stats->NackRetxTx++;
+    if(EFI_ERROR(S))Stats->NackRetxFail++;
+    else
+    {
+      Stats->NackRetxTx++;
+      Accepted++;
+      NcRepairPaceAccepted(&Stats->RepairPace,Accepted,gNcBatchRepair->RecoveryActive);
+    }
   }
 }
 STATIC VOID NetCloneServerServeNacks(
@@ -1798,6 +1848,9 @@ STATIC VOID NetCloneServerServeNacks(
                       Stats->McastBytesSent, Stats->McastZeroBytesElided,
                       Stats->NackRx, Stats->NackRetxTx, Stats->NackCacheMiss))
     {
+      /* Includes periodic formatting, peer scan and firmware console output.
+       * Nested inside control service, not an additive phase. */
+      UINT64 DiagStartUs=NetCloneGetTimeUs();
       UINTN PeerSlot;
       UINT32 MinDiskKiBps = 0xFFFFFFFFu;
       UINT32 DiskReports = 0u;
@@ -1847,6 +1900,7 @@ STATIC VOID NetCloneServerServeNacks(
         UINT64 Nc=Stats->HotpathCtrlCount-Stats->HotpathPrevCtrlCount;
         UINT64 CUs=Stats->HotpathCtrlUs-Stats->HotpathPrevCtrlUs;
         UINT64 GUs=Stats->HotpathGuiUs-Stats->HotpathPrevGuiUs;
+        UINT64 CliUs=Stats->HotpathCliUs-Stats->HotpathPrevCliUs;
         UINT64 PUs=Stats->HotpathPaceUs-Stats->HotpathPrevPaceUs;
         UINT64 RUs=Stats->SourceReadUs-Stats->HotpathPrevSourceUs;
         UINT64 PaceWall=Stats->PaceActualUs-Stats->PacePrevActualUs;
@@ -1874,6 +1928,7 @@ STATIC VOID NetCloneServerServeNacks(
         Stats->HotpathPrevCtrlCount=Stats->HotpathCtrlCount;
         Stats->HotpathPrevCtrlUs=Stats->HotpathCtrlUs;
         Stats->HotpathPrevGuiUs=Stats->HotpathGuiUs;
+        Stats->HotpathPrevCliUs=Stats->HotpathCliUs;
         Stats->HotpathPrevPaceUs=Stats->HotpathPaceUs;
         Stats->HotpathPrevSourceUs=Stats->SourceReadUs;
         /* Keep each forensic line short. GOP refresh can interleave raw
@@ -1889,15 +1944,19 @@ STATIC VOID NetCloneServerServeNacks(
         Print(L"NET_CAUSAL_DETAIL_5S delayUs=%u burst=%u worstLossPm=%u "
               L"sourceReadMs=%lu guiMs=%lu ctrlMs=%lu txCompletionSumMs=%lu "
               L"txSubmitMs=%lu txSubmitCalls=%lu txSubmitPeakUs=%lu "
-              L"txQueuePollMs=%lu txQueuePollCalls=%lu\n",
+              L"txQueuePollMs=%lu txQueuePollCalls=%lu cliMs=%lu\n",
               Stats->McastLastDelayUs,Stats->McastLastBurst,Stats->Governor.WorstLossPermille,
               RUs/1000ull,GUs/1000ull,CUs/1000ull,TxUs/1000ull,
               SubmitUs/1000ull,SubmitCalls,Stats->TxApiSubmitPeakUs,
-              QueuePollUs/1000ull,QueuePollCalls);
+              QueuePollUs/1000ull,QueuePollCalls,CliUs/1000ull);
         Print(L"GOV_DECISION_5S reason=%u progressPktsPerSec=%lu reportLag=%lu replayBudget=%u probe=%u baseDelay=%u\n",
             Stats->Governor.DecisionReason,Stats->Governor.MinEpochProgress,
             Stats->Governor.MaxReportLag,Stats->Governor.ReplayBudget,
             (UINT32)Stats->Governor.ProbeActive,Stats->Governor.ProbeBaseDelay);
+        if(Stats->ReplayHoldCount!=0ull)
+          Print(L"REPLAY_GUARD_5S holds=%lu closedHoldUs=%lu peakUs=%lu graceEntries=%lu seedsQueued=%lu\n",
+                Stats->ReplayHoldCount,Stats->ReplayHoldUs,Stats->ReplayPeakUs,
+                Stats->ReplayGraceEntries,Stats->ReplaySeedsQueued);
         Stats->PacePrevActualUs=Stats->PaceActualUs;
         Stats->PacePrevStallUs=Stats->PaceStallUs;
         Stats->PacePrevControlUs=Stats->PaceControlUs;
@@ -1907,6 +1966,8 @@ STATIC VOID NetCloneServerServeNacks(
         Stats->TxApiPrevPollUs=Stats->TxApiPollUs;
         Stats->TxApiPrevPollCalls=Stats->TxApiPollCalls;
       }
+      Stats->HotpathDiagUs+=NetCloneGetTimeUs()-DiagStartUs;
+      Stats->HotpathDiagSamples++;
     }
   }
 
@@ -3387,6 +3448,10 @@ STATIC VOID NetCloneFreeBuffer(IN OUT NETCLONE_BUFFER *Buf);
 STATIC VOID NetCloneInitSparseMagic(OUT UINT8 Magic[8]);
 STATIC BOOLEAN NetCloneIsSparseMagic(IN CONST UINT8 Magic[8]);
 
+/* A wake hint only. Cancellation can outlive the worker, so the callback
+ * must never retain a pointer to the worker's stack or its receive tank. */
+STATIC volatile BOOLEAN gNcRxWake=FALSE;
+STATIC volatile UINTN gNcRxSingle=NETCLONE_RX_RING;
 STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context)
 {
   NETCLONE_RX_CONTEXT *Rx = (NETCLONE_RX_CONTEXT *)Context;
@@ -3394,6 +3459,8 @@ STATIC VOID EFIAPI NetCloneOnRxComplete(IN EFI_EVENT Event, IN VOID *Context)
   if (Rx != NULL)
   {
     Rx->Done = TRUE;
+    gNcRxSingle=gNcRxWake?NETCLONE_RX_RING:Rx->Index;
+    gNcRxWake=TRUE;
   }
 }
 
@@ -3458,9 +3525,13 @@ typedef struct
   volatile UINT64 ValidDatagrams;
   volatile UINT64 ReceiveRearmErrors;
   volatile UINT64 AppDrains;
+  UINT64 WakeDrains,SingleDrains,CatchupPolls,IdleWakeups,LastFullDrainUs;
+  BOOLEAN WakeHarvest;
   volatile UINT64 MaxCompletedPerDrain;
   volatile BOOLEAN FatalRearmError;
   UINT64 LastAppDrainUs;
+  UINT64 DrainGapUs,ActiveDrains;
+  volatile UINT64 ActiveTokens,ActivePeak,ActiveTankPeak;
   UINT64 *IngressTags;
   UINT32 IngressSlots;
   BOOLEAN IngressActive;
@@ -3729,6 +3800,18 @@ STATIC VOID NcRxRearm(NETCLONE_PUMP_CONTEXT *P,NETCLONE_RX_SLOT *Slot)
   }
 }
 
+/* Called with completion dispatch serialized. The timer and every normal
+ * 100 us sweep still examine every slot, including pending re-arms. */
+STATIC UINTN NcRxWakeRange(NETCLONE_PUMP_CONTEXT *P,UINTN *Limit)
+{
+  UINTN Index=gNcRxSingle;
+  *Limit=P->RxRingCount;
+  if(!P->WakeHarvest || !gNcRxWake || Index>=*Limit)return 0u;
+  *Limit=Index+1u;
+  P->SingleDrains++;
+  return Index;
+}
+
 STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context)
 {
   NETCLONE_PUMP_CONTEXT *P;
@@ -3747,10 +3830,14 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
   // RxRing element type is local in NetCloneRun; treat as opaque and only access common layout.
   // We rely on the exact layout used by NetCloneRun's NETCLONE_RX_SLOT.
   {
-    UINTN i;
+    UINTN i,First,Limit;
     UINT64 Before=P->CompletedTokens;
     if(P->FatalRearmError)return;
-    for (i = 0; i < P->RxRingCount; i++)
+    /* Same TPL as the callbacks. A later callback sets the hint again.
+     * Every pass still checks Done and attempts any pending re-arms. */
+    First=NcRxWakeRange(P,&Limit);
+    gNcRxWake=FALSE;
+    for (i = First; i < Limit; i++)
     {
       NETCLONE_RX_SLOT *Slot = &((NETCLONE_RX_SLOT *)P->RxRing)[i];
       EFI_UDP4_RECEIVE_DATA *RxData;
@@ -3888,6 +3975,16 @@ STATIC VOID EFIAPI NetClonePumpTimerHandler(IN EFI_EVENT Event, IN VOID *Context
 
       (VOID) PushOk;
     }
+    /* Keep coverage specific to the real stream. READY and calibration
+     * polling can run for minutes before the first admitted record. */
+    if(P->IngressActive && P->CompletedTokens!=Before)
+    {
+      UINT64 Count=P->CompletedTokens-Before;
+      UINT64 Used=NetCloneTankUsedBytes(P->Tank);
+      P->ActiveTokens+=Count;
+      if(Count>P->ActivePeak)P->ActivePeak=Count;
+      if(Used>P->ActiveTankPeak)P->ActiveTankPeak=Used;
+    }
     if(P->CompletedTokens-Before>P->MaxCompletedPerDrain)
       P->MaxCompletedPerDrain=P->CompletedTokens-Before;
   }
@@ -3900,15 +3997,48 @@ STATIC VOID NcClientRxDrainAfterPoll(EFI_UDP4_PROTOCOL *Udp4)
 {
   NETCLONE_PUMP_CONTEXT *P=gNcActiveRxPump;
   EFI_TPL OldTpl;
+  BOOLEAN Early=FALSE;
   UINT64 Now;
   if(P==NULL || P->Udp4!=Udp4)return;
   Now=NetCloneGetTimeUs();
-  if(P->LastAppDrainUs!=0ull && Now-P->LastAppDrainUs<100ull)return;
+  if(P->LastFullDrainUs!=0ull && Now-P->LastFullDrainUs<100ull)
+  {
+    /* A full sweep on each packet costs CPU while the tank has work.
+     * Conversely an empty consumer should never sleep through a completed
+     * receive merely because the previous sweep was recent. */
+    if(!P->IngressActive || !gNcRxWake || NetCloneTankUsedBytes(P->Tank)!=0ull)return;
+    Early=TRUE;
+    P->WakeDrains++;
+  }
+  else P->LastFullDrainUs=Now;
+  if(P->IngressActive)
+  {
+    if(P->ActiveDrains && Now>=P->LastAppDrainUs &&
+       Now-P->LastAppDrainUs>P->DrainGapUs)
+      P->DrainGapUs=Now-P->LastAppDrainUs;
+    P->ActiveDrains++;
+  }
   P->LastAppDrainUs=Now;
   OldTpl=gBS->RaiseTPL(TPL_CALLBACK);
   P->AppDrains++;
+  P->WakeHarvest=Early;
   NetClonePumpTimerHandler(NULL,P);
+  P->WakeHarvest=FALSE;
   gBS->RestoreTPL(OldTpl);
+}
+
+/* Closing a hole can release thousands of consecutive reordered data
+ * records in a single worker iteration. Keep the NIC serviced at the
+ * ordinary drain cadence while staging and verifying that backlog.
+ * Poll at application TPL only, between records and outside the pump. */
+STATIC VOID NcRxPollCatchup(NETCLONE_PUMP_CONTEXT *P,UINT64 Next,UINT64 Now)
+{
+  if(P->IngressFloor==Next || Now<P->LastAppDrainUs || Now-P->LastAppDrainUs<100ull)
+    return;
+  NcRxPublishFloor(P,Next);
+  P->CatchupPolls++;
+  (VOID)P->Udp4->Poll(P->Udp4);
+  NcClientRxDrainAfterPoll(P->Udp4);
 }
 
 /* A posted UDP4 Receive owns its token and completion context until
@@ -4569,14 +4699,16 @@ typedef struct {
 } NC_RECOVERY_STATE;
 STATIC VOID NcRecoveryOldest(NETCLONE_SERVER_STATS *S,UINT64 Head,
     BOOLEAN Final,UINT64 *Expected,UINT64 *Bytes,UINT32 *Key,UINT32 *Unfinished,
-    BOOLEAN *HasReport)
+    BOOLEAN *HasReport,UINT32 *ForwardMs)
 {
   UINTN I,J;
+  if(ForwardMs!=NULL)*ForwardMs=0u;
   *Expected=Head;*Bytes=~0ull;*Key=0u;*Unfinished=0u;*HasReport=FALSE;
   for(I=0u;I<S->AuthorizedCount;I++)
   {
     UINT32 K=S->AuthorizedClientKeys[I];
     UINT64 E=0ull,B=0ull;
+    UINT32 LastForwardMs=0u;
     BOOLEAN Found=FALSE,Done=FALSE;
     for(J=0u;J<NC_GOV_MAX_PEERS;J++)
     {
@@ -4584,6 +4716,7 @@ STATIC VOID NcRecoveryOldest(NETCLONE_SERVER_STATS *S,UINT64 Head,
       if(P->InUse && P->Key==K && P->HasReport)
       {
         Found=TRUE;E=P->ExpectedSeq;
+        LastForwardMs=P->LastForwardMs;
         if(P->HasWriteProgress)B=P->CommittedBytes;
         Done=(BOOLEAN)(Final && P->HasWriteProgress &&
              NcProgressIsFlushed(B,S->FleetImageBytes,P->ProgressFlags));
@@ -4594,12 +4727,16 @@ STATIC VOID NcRecoveryOldest(NETCLONE_SERVER_STATS *S,UINT64 Head,
     (*Unfinished)++;
     if(B<*Bytes)*Bytes=B;
     if(*Key==0u || E<*Expected)
-    {*Expected=E;*Key=K;*HasReport=Found;}
+    {
+      *Expected=E;*Key=K;*HasReport=Found;
+      if(ForwardMs!=NULL)*ForwardMs=LastForwardMs;
+    }
   }
   if(*Bytes==~0ull)*Bytes=0ull;
 }
 STATIC VOID NcRecoveryDrive(NC_TX_PIPE_SERVICE_CONTEXT *C,NC_RECOVERY_STATE *R,
-     UINT64 Head,UINT64 Expected,UINT32 Key,BOOLEAN HasReport)
+     UINT64 Head,UINT64 Expected,UINT32 Key,BOOLEAN HasReport,
+     BOOLEAN DeferSpeculation)
 {
   UINT64 Now=NetCloneGetTimeUs();
   UINT32 I,Count;
@@ -4629,6 +4766,9 @@ STATIC VOID NcRecoveryDrive(NC_TX_PIPE_SERVICE_CONTEXT *C,NC_RECOVERY_STATE *R,
     if(!EFI_ERROR(NetCloneUdp4SendBlockingFrom(C->Udp4,NETCLONE_UDP_PORT,
         NetCloneStreamDestination(),NETCLONE_UDP_PORT,Marker,sizeof(Marker))))R->Heads++;
   }
+  /* Only speculative payload is delayed. The caller still pumps explicit
+   * repairs, completions and feedback on every iteration of the hold. */
+  if(DeferSpeculation)return;
   if(gNcBatchRepair->Count==0u && gNcBatchRepair->InFlight==0u &&
      (R->LastSeedUs==0ull || Now-R->LastSeedUs>=NC_RECOVERY_SEED_INTERVAL_US))
   {
@@ -4657,6 +4797,16 @@ STATIC VOID NcRecoveryDrive(NC_TX_PIPE_SERVICE_CONTEXT *C,NC_RECOVERY_STATE *R,
              C->Cache->Lens[Slot])))R->Unicasts++;
   }
 }
+STATIC VOID NcReplayAccountHold(NETCLONE_SERVER_STATS *Stats,
+    UINT64 StartUs,UINT64 Seeds)
+{
+  UINT64 Elapsed;
+  if(StartUs==0ull)return;
+  Elapsed=NetCloneGetTimeUs()-StartUs;
+  Stats->ReplayHoldUs+=Elapsed;
+  if(Elapsed>Stats->ReplayPeakUs)Stats->ReplayPeakUs=Elapsed;
+  Stats->ReplaySeedsQueued+=Seeds;
+}
 /* Do not evict a receiver's oldest needed sequence from the rolling
  * retransmission cache. The server keeps servicing feedback + NACKs while
  * forward data is held. This guards the 27-client multicast fleet.
@@ -4664,7 +4814,7 @@ STATIC VOID NcRecoveryDrive(NC_TX_PIPE_SERVICE_CONTEXT *C,NC_RECOVERY_STATE *R,
 STATIC EFI_STATUS NcTxPipeGuardReplay(
     NC_TX_PIPE_SERVICE_CONTEXT *C,UINT64 NextSeq)
 {
-  UINT64 LastProgressUs=0ull,LastWorstExpected=0ull,LastWorstBytes=0ull,LastNoticeUs=0ull;
+  UINT64 LastProgressUs=0ull,LastWorstExpected=0ull,LastWorstBytes=0ull,HoldStartUs=0ull;
   NC_RECOVERY_STATE Recovery;
   BOOLEAN EarlyHold=FALSE;
   ZeroMem(&Recovery,sizeof(Recovery));
@@ -4677,7 +4827,8 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
   for(;;)
   {
     UINTN I,J;
-    UINT32 Lagging=0u,RecoveryKey,Unfinished;
+    UINT32 Lagging=0u,RecoveryKey,Unfinished,ForwardMs;
+    BOOLEAN DeferSpeculation;
     BOOLEAN EarlyLagging=FALSE;
     UINT64 WorstExpected=NextSeq,RecoveryExpected,WorstBytes;
     BOOLEAN HasReport;
@@ -4718,9 +4869,19 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
     if(Lagging==0u && !EarlyHold)
     {
       if(gNcBatchRepair!=NULL)NcBatchRecoveryClear(gNcBatchRepair);
+      if(HoldStartUs!=0ull)NcReplayAccountHold(C->Stats,HoldStartUs,Recovery.Seeds);
       return EFI_SUCCESS;
     }
-    NcRecoveryOldest(C->Stats,NextSeq,FALSE,&RecoveryExpected,&WorstBytes,&RecoveryKey,&Unfinished,&HasReport);
+    NcRecoveryOldest(C->Stats,NextSeq,FALSE,&RecoveryExpected,&WorstBytes,
+                     &RecoveryKey,&Unfinished,&HasReport,&ForwardMs);
+    DeferSpeculation=(BOOLEAN)NcReplaySeedGrace(HasReport,RecoveryExpected,
+        (UINT32)(NetCloneGetTimeUs()/1000ull),ForwardMs);
+    if(HoldStartUs==0ull)
+    {
+      HoldStartUs=NetCloneGetTimeUs();
+      C->Stats->ReplayHoldCount++;
+      if(DeferSpeculation)C->Stats->ReplayGraceEntries++;
+    }
     if(gNcBatchRepair!=NULL)NcBatchRecoverySet(gNcBatchRepair,RecoveryExpected);
     /* Watchdog measures NO PROGRESS, not total time in protective hold:
      * a fleet recovering slowly must never be aborted while its oldest
@@ -4733,13 +4894,17 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
     }
     if(NetCloneGetTimeUs()-LastProgressUs>=NC_REPLAY_WATCHDOG_US)
     {
+      NcReplayAccountHold(C->Stats,HoldStartUs,Recovery.Seeds);
       Print(L"REPLAY_WINDOW_ABORT next=%lu slowest=%lu lagging=%u cacheSlots=%u\n",
             NextSeq,WorstExpected,Lagging,(UINT32)C->Cache->Slots);
       return EFI_TIMEOUT;
     }
-    if(LastNoticeUs==0ull || NetCloneGetTimeUs()-LastNoticeUs>=5000000ull)
+    /* Bound text output across consecutive short holds. Always record
+     * the first entry and continue the original cadence on long holds. */
+    if(C->Stats->ReplayNoticeUs==0ull ||
+       NetCloneGetTimeUs()-C->Stats->ReplayNoticeUs>=5000000ull)
     {
-      LastNoticeUs=NetCloneGetTimeUs();
+      C->Stats->ReplayNoticeUs=NetCloneGetTimeUs();
       Print(L"REPLAY_WINDOW_HOLD next=%lu slowest=%lu lagging=%u cacheSlots=%u\n",
             NextSeq,WorstExpected,Lagging,(UINT32)C->Cache->Slots);
       Print(L"REPLAY_ACTIVE_RECOVERY heads=%lu seeded=%lu unicast=%lu pending=%u\n",
@@ -4750,10 +4915,17 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
               gNcBatchRepair->RecoveryFloor,NC_BATCH_RECOVERY_CREDIT,
               gNcBatchRepair->RecoveryDeferred,gNcBatchRepair->RecoveryPruned);
     }
-    NcRecoveryDrive(C,&Recovery,NextSeq,RecoveryExpected,RecoveryKey,HasReport);
+    NcRecoveryDrive(C,&Recovery,NextSeq,RecoveryExpected,RecoveryKey,HasReport,DeferSpeculation);
     NetCloneServerServeNacks(C->Udp4,C->Ctrl,C->Cache,C->Stats);
     (VOID)C->Udp4->Poll(C->Udp4);
-    {EFI_STATUS Reap=NcRepairPipeReap();if(EFI_ERROR(Reap))return Reap;}
+    {
+      EFI_STATUS Reap=NcRepairPipeReap();
+      if(EFI_ERROR(Reap))
+      {
+        NcReplayAccountHold(C->Stats,HoldStartUs,Recovery.Seeds);
+        return Reap;
+      }
+    }
     if(gNcBatchRepair==NULL || (gNcBatchRepair->Count==0u && gNcBatchRepair->InFlight==0u))gBS->Stall(100u);
   }
 }
@@ -5477,6 +5649,10 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     NcPerfReset(&Stats->Perf);
     Stats->MeasuredWireKiBps=0u;
     Stats->MeasuredLogicalKiBps=0u;
+    Stats->ReplayHoldCount=Stats->ReplayHoldUs=Stats->ReplayPeakUs=0ull;
+    Stats->ReplayNoticeUs=Stats->ReplayGraceEntries=Stats->ReplaySeedsQueued=0ull;
+    ZeroMem(&Stats->RepairPace,sizeof(Stats->RepairPace));
+    Stats->RepairPace.Forward=TRUE;
     Stats->SourceReadCalls=0ull;
     Stats->SourceReadUs=0ull;
     Stats->SourceReadMaxUs=0ull;
@@ -5485,6 +5661,9 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     Stats->HotpathTxNotReady=0ull;
     Stats->HotpathCtrlCount=Stats->HotpathCtrlUs=0ull;
     Stats->HotpathGuiUs=Stats->HotpathPaceUs=0ull;
+    Stats->HotpathCliUs=Stats->HotpathPrevCliUs=Stats->HotpathDiagUs=0ull;
+    Stats->HotpathCliFrames=Stats->HotpathGuiFrames=Stats->HotpathDiagSamples=0ull;
+    Stats->PaintIntervalMs=0u;
     Stats->PaceActualUs=Stats->PaceStallUs=Stats->PaceControlUs=Stats->PacePollUs=0ull;
     Stats->PacePrevActualUs=Stats->PacePrevStallUs=Stats->PacePrevControlUs=Stats->PacePrevPollUs=0ull;
     Stats->TxApiSubmitUs=Stats->TxApiSubmitCalls=Stats->TxApiSubmitPeakUs=0ull;
@@ -5619,8 +5798,6 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         if(NcFastpathControlDue(PktCounter,CtrlSock->RxDone,
               Stats!=NULL?Stats->Governor.PeakBufferPct:0u))
           NetCloneServerServeNacks(Udp4,CtrlSock,&Retx,Stats);
-        if((PktCounter & 31ull)==0ull)
-          NetCloneServerMaybeRenderDashboard(Stats);
 
         // Adaptive pacing window: adjust early (before a storm grows) based on NACK pressure.
         if (Stats != NULL && (PktCounter % 32ull) == 0)
@@ -5633,7 +5810,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
           Stats->McastLastDelayUs = (UINT32)EffDelayUs;
           Stats->McastLastBurst = (UINT32)EffBurst;
-          if (gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
+          NetCloneServerMaybeRenderDashboard(Stats);
         }
 
         // Periodic pause (but keep servicing NACKs during the pause).
@@ -5765,7 +5942,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             if ((Stats->McastZeroBytesElided % (16ull * 1024ull * 1024ull)) == 0ull)
             {
               Stats->ProgressRevision++;
-              NetCloneServerMaybeRenderDashboard(Stats);
+              if(((PktCounter+1ull) % 32ull)!=0ull)
+                NetCloneServerMaybeRenderDashboard(Stats);
             }
           }
           if(Stats!=NULL)NcGovObserveStream(&Stats->Governor,Seq,NcReplayEffectiveSlots((UINT32)Retx.Slots,Stats->Governor.ReceiveWindowSlots)-NC_REPLAY_RESERVE_SLOTS);
@@ -5783,7 +5961,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
             Stats->McastLastDelayUs = (UINT32)EffDelayUs;
             Stats->McastLastBurst = (UINT32)EffBurst;
-            if (gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
+            NetCloneServerMaybeRenderDashboard(Stats);
           }
 
           { 
@@ -5843,7 +6021,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
               Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
               Stats->McastLastDelayUs = (UINT32)EffDelayUs;
               Stats->McastLastBurst = (UINT32)EffBurst;
-              if (gNcGui.Enabled) NetCloneServerMaybeRenderDashboard(Stats);
+              NetCloneServerMaybeRenderDashboard(Stats);
             }
 
             { 
@@ -5869,6 +6047,8 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
     }
   }
 
+  /* Terminal catch-up has no concurrent forward traffic. */
+  if(Stats!=NULL)Stats->RepairPace.Forward=FALSE;
   /* Drain ALL async TX before evaluating source integrity or emitting EOF.
    * Keep the bounded pipeline alive for the terminal phase: closing it
    * here forced a burst of synchronous recovery TX on a busy NIC. */
@@ -5950,7 +6130,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           break;
         }
         NowUs=NetCloneGetTimeUs();
-        NcRecoveryOldest(Stats,Seq,TRUE,&Oldest,&Committed,&Key,&Unfinished,&HasReport);
+        NcRecoveryOldest(Stats,Seq,TRUE,&Oldest,&Committed,&Key,&Unfinished,&HasReport,NULL);
         if(Oldest>ObservedSeq || Committed>ObservedBytes ||
            Unfinished<ObservedUnfinished)
         {
@@ -5964,7 +6144,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           DeadlineUs=NowUs+NETCLONE_EOF_REPAIR_GRACE_US;
         }
         if(NcFinalRecoveryDue(NowUs,LastFeedbackAdvanceUs,Oldest,EofSeq))
-          NcRecoveryDrive(&TxService,&FinalRecovery,Seq,Oldest,Key,HasReport);
+          NcRecoveryDrive(&TxService,&FinalRecovery,Seq,Oldest,Key,HasReport,FALSE);
         if (NowUs >= NextRepeatUs)
         {
           /* EOF retry is the SAME cached sequence. Never allocate another
@@ -6025,6 +6205,12 @@ EndStreamSend:
 
   if (MarkedSending)
   {
+    Print(L"REPAIR_PACE_RESULT forwardIssued=%lu repairsAccepted=%lu peakBatch=%u deferredCalls=%lu\n",
+          Stats->Governor.StreamHead,Stats->RepairPace.Accepted,
+          Stats->RepairPace.PeakBatch,Stats->RepairPace.DeferredCalls);
+    Print(L"REPLAY_GUARD_RESULT holds=%lu heldUs=%lu peakUs=%lu graceEntries=%lu seedsQueued=%lu\n",
+          Stats->ReplayHoldCount,Stats->ReplayHoldUs,Stats->ReplayPeakUs,
+          Stats->ReplayGraceEntries,Stats->ReplaySeedsQueued);
     if(EFI_ERROR(Status))
     {
       EFI_UDP4_CONFIG_DATA LinkCfg;
@@ -6043,6 +6229,10 @@ EndStreamSend:
     }
     Stats->McastSending = FALSE;
     Stats->McastLastStatus = Status;
+    Print(L"SERVER_UI_RESULT cliFrames=%lu cliUs=%lu gopFrames=%lu gopUs=%lu diagSamples=%lu diagUs=%lu\n",
+          Stats->HotpathCliFrames,Stats->HotpathCliUs,
+          Stats->HotpathGuiFrames,Stats->HotpathGuiUs,
+          Stats->HotpathDiagSamples,Stats->HotpathDiagUs);
   }
   return Status;
 }
@@ -13749,6 +13939,27 @@ STATIC EFI_STATUS NetCloneDiskFlush(IN EFI_BLOCK_IO_PROTOCOL *BlockIo)
   return EFI_INVALID_PARAMETER;
 }
 
+/* A synchronous disk slice can span many frame times. One Poll may
+ * deliver only one datagram. Service a ready burst before the next
+ * slice, bounded by posted RX depth and by time, and stop at quiescence.
+ * No packet, write, credit, or checksum is completed by this helper. */
+STATIC UINT64 gNcSliceCalls,gNcSliceUs,gNcSliceMaxUs,gNcSlicePolls,gNcSliceReady;
+STATIC VOID NcServiceAfterWrite(EFI_UDP4_PROTOCOL *Udp4)
+{
+  UINT64 Start=NetCloneGetTimeUs();
+  UINTN I;
+  for(I=0u;I<NETCLONE_RX_RING;I++)
+  {
+    EFI_STATUS Result=Udp4->Poll(Udp4);
+    NcClientRxDrainAfterPoll(Udp4);
+    gNcSlicePolls++;
+    if(Result!=EFI_SUCCESS)break;
+    gNcSliceReady++;
+    if(gNcActiveRxPump==NULL || gNcActiveRxPump->FatalRearmError ||
+       NetCloneGetTimeUs()-Start>=1000ull)break;
+  }
+}
+
 STATIC EFI_STATUS NetCloneWriteBlocksSliced(
     IN EFI_BLOCK_IO_PROTOCOL *BlockIo,
     IN UINT64 *InOutBytesWritten,
@@ -13788,7 +13999,14 @@ STATIC EFI_STATUS NetCloneWriteBlocksSliced(
       ThisSize = Slice;
     }
 
-    Status = NetCloneDiskWrite(BlockIo, InOutBytesWritten, (UINT8 *)Buffer + Offset, ThisSize);
+    {
+      UINT64 Start=NetCloneGetTimeUs(),Elapsed;
+      Status = NetCloneDiskWrite(BlockIo, InOutBytesWritten, (UINT8 *)Buffer + Offset, ThisSize);
+      Elapsed=NetCloneGetTimeUs()-Start;
+      gNcSliceCalls++;
+      gNcSliceUs+=Elapsed;
+      if(Elapsed>gNcSliceMaxUs)gNcSliceMaxUs=Elapsed;
+    }
     if (EFI_ERROR(Status))
     {
       return Status;
@@ -13797,14 +14015,15 @@ STATIC EFI_STATUS NetCloneWriteBlocksSliced(
 
     if (Udp4 != NULL)
     {
-      (VOID) Udp4->Poll(Udp4);
-    NcClientRxDrainAfterPoll(Udp4);
+      NcServiceAfterWrite(Udp4);
     }
   }
 
   return EFI_SUCCESS;
 }
 
+#include "NetCloneRxDiagnostics.h"
+STATIC NC_RX_DIAGNOSTICS gNcRxDiag;
 STATIC UINT32 gNetCloneClientNackRequests = 0u;
 STATIC UINT32 gNetCloneClientNackSendFailures = 0u;
 
@@ -13833,7 +14052,15 @@ STATIC VOID NetCloneClientSendNack(IN EFI_UDP4_PROTOCOL *Udp4, IN UINT64 Missing
         Udp4, (UINT16)NETCLONE_UDP_PORT, ServerIp,
         (UINT16)NETCLONE_CTRL_PORT, &Msg, sizeof(Msg));
     if (!EFI_ERROR(Tx))
+    {
       gNetCloneClientNackRequests++;
+      /* The real path uses NCNK only for single tail probes. */
+      if(gNcRxDiag.StartUs)
+      {
+        gNcRxDiag.Probes++;
+        NcRxDiagRequest(&gNcRxDiag,MissingSeq);
+      }
+    }
     else
     {
       gNetCloneClientNackSendFailures++;
@@ -13924,6 +14151,7 @@ STATIC VOID NetCloneClientSendSelectiveNacks(
     {
       UINT32 Attempts=NcSelectiveSent(&gNcSelectiveRetry,Msg,NowUs);
       gNetCloneClientNackRequests+=Count;
+      NcRxDiagBitmap(&gNcRxDiag,Msg);
       if(Attempts!=0u)
       {
         gNcBatchAttempts=Attempts;
@@ -14185,6 +14413,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   BOOLEAN StaleRealStartLogged;
   UINT64 LastReadySentUs;
   UINT64 LastFeedbackSentUs;
+  UINT64 LastPressureLogUs=0ull;
+  NC_FEEDBACK_CLOCK Feedback;
   UINT64 WorkerPollCalls;
   UINT64 WorkerPollErrors;
   EFI_STATUS WorkerLastPoll;
@@ -14287,6 +14517,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   gNetCloneNackLastBurstUs = 0;
   gNcBatchRttUs=gNcBatchAttempts=0u;gNcBatchRequestUs=0ull;
   ZeroMem(&gNcSelectiveRetry,sizeof(gNcSelectiveRetry));
+  ZeroMem(&gNcRxDiag,sizeof(gNcRxDiag));
+  gNcSliceCalls=gNcSliceUs=gNcSliceMaxUs=gNcSlicePolls=gNcSliceReady=0ull;
   WorkerPollCalls = 0;
   WorkerPollErrors = 0;
   WorkerLastPoll = EFI_NOT_READY;
@@ -14314,6 +14546,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     if(ReorderValid)FreePool(ReorderValid);
   }
   if(gNcClientReorderSlots<8192u)return EFI_OUT_OF_RESOURCES;
+  NcFeedbackInit(&Feedback,gNcClientReorderSlots,gNetCloneNackStationKey);
   Print(L"REORDER_CAPACITY slots=%u bitmapBits=%u\n",gNcClientReorderSlots,NC_BATCH_BITS);
   // RX ring: post multiple outstanding Receive tokens to survive disk-write “blindness”.
   RxRing = AllocateZeroPool(sizeof(NETCLONE_RX_SLOT) * (UINTN)NETCLONE_RX_RING);
@@ -14334,6 +14567,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
     ZeroMem(&Slot->Ctx, sizeof(Slot->Ctx));
     Slot->Ctx.Done = FALSE;
     Slot->Ctx.Token = &Slot->Token;
+    Slot->Ctx.Index=RxRingIndex;
 
     Status = gBS->CreateEvent(EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NetCloneOnRxComplete, (VOID *)&Slot->Ctx, &Slot->Event);
     if (EFI_ERROR(Status))
@@ -14529,6 +14763,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
   for (;;)
   {
     BOOLEAN DidWork = FALSE;
+    UINT64 FeedbackNowUs;
     NETCLONE_TANK_REC_HDR TankHdr;
     UINT8 *TankPayload;
 
@@ -14624,12 +14859,16 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       }
     }
 
-    // Five bounded feedback frames per second (~250 UDP/s for 50 clients).
-    // The sender follows the slowest live receiver rather than hardcoding
-    // a single timeout or presuming all disks can sustain the same rate.
+    /* A stationary receiver still reports every 50 ms. An advancing
+     * receiver also refreshes replay/repair credit before it runs out.
+     * Disk waits and post-flush receipts retain their independent paths. */
+    FeedbackNowUs=RealStreamStarted?NetCloneGetTimeUs():0ull;
+    if(RealStreamStarted)NcRxDiagWorker(&gNcRxDiag,FeedbackNowUs);
     if (RealStreamStarted &&
         (LastFeedbackSentUs == 0 ||
-         NetCloneGetTimeUs() - LastFeedbackSentUs >= 50000ull))
+         FeedbackNowUs - LastFeedbackSentUs >= 50000ull ||
+         NcFeedbackEarly(&Feedback,FeedbackNowUs-LastFeedbackSentUs,
+                         ExpectedSeq,RecoveryHead)))
     {
       UINT64 TankBytes = (Tank.Capacity != 0) ? NetCloneTankUsedBytes(&Tank) : 0u;
       UINT32 TankPct = (Tank.Capacity != 0) ?
@@ -14640,7 +14879,10 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       if (NetBuf != NULL && NetBuf->Size != 0)
       {
         DiskBufPct=(UINT32)(((UINT64)DiskOffset * 100ull) / NetBuf->Size);
-        UsedPct=NcGovMax(UsedPct,DiskBufPct);
+        /* On the smallest allocation the normal pre-flush fill cycle
+         * spans 100% of one of two rotating buffers. Normalize only that
+         * staging signal. Preserve actual tank, reorder and disk waits. */
+        UsedPct=NcGovMax(UsedPct,NcGovStagePressure(DiskBufPct,NetBuf->Size,FlushThresholdBytes));
       }
       /* An in-flight BlockIo2 write is NORMAL asynchronous operation, not
        * evidence of pressure. Reporting a fabricated 65% on every 200ms
@@ -14655,10 +14897,21 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         ReorderPct=(UINT32)(ReorderOccupied * 100u / gNcClientReorderSlots);
         UsedPct=NcGovMax(UsedPct,ReorderPct);
       }
+      /* Return credit before console and GOP work. Account synchronous
+       * UDP4 time separately from local printing or screen refresh. */
+      {
+        UINT64 Begin=NetCloneGetTimeUs();
+        EFI_STATUS Tx=NetCloneClientSendFeedback(
+            Udp4, ExpectedSeq, NcGovMin(UsedPct, 100u),
+            gNetCloneClientNackRequests, BytesWritten, 0u);
+        NcFeedbackResult(&Feedback,ExpectedSeq,NetCloneGetTimeUs()-Begin,
+            !EFI_ERROR(Tx),LastFeedbackSentUs!=0ull &&
+            FeedbackNowUs-LastFeedbackSentUs<50000ull);
+        LastFeedbackSentUs=EFI_ERROR(Tx)?NetCloneGetTimeUs():Begin;
+      }
       /* One physical 5s sample of the feedback *inputs*, independent of
        * the server's pacing model. No per-packet logging or disk writes. */
       {
-        STATIC UINT64 LastPressureLogUs=0ull;
         UINT64 Stamp=NetCloneGetTimeUs();
         if(LastPressureLogUs==0ull || Stamp-LastPressureLogUs>=5000000ull)
         {
@@ -14666,13 +14919,18 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
           Print(L"CLIENT_PRESSURE_5S actualUsedPct=%u tankPct=%u diskStagePct=%u reorderPct=%u blockIo2InFlight=%u committedMiB=%lu\n",
               NcGovMin(UsedPct,100u),TankPct,DiskBufPct,ReorderPct,
               (UINT32)AsyncDisk.InFlight,BytesWritten>>20);
+          Print(L"CLIENT_FEEDBACK_5S sent=%lu early=%lu errors=%lu txUs=%lu peakUs=%lu normalStep=%u recoveryStep=%u\n",
+              Feedback.DeliveredLocally,Feedback.Early,Feedback.Errors,Feedback.TotalUs,
+              Feedback.PeakUs,Feedback.NormalStep,Feedback.RecoveryStep);
           Print(L"CLIENT_RX_SERVICE_5S appDrains=%lu completed=%lu maxBatch=%lu rearmErrors=%lu slots=%u\n",
               Pump.AppDrains,Pump.CompletedTokens,Pump.MaxCompletedPerDrain,Pump.ReceiveRearmErrors,(UINT32)RxRingCount);
           Print(L"CLIENT_RX_DEDUP_5S floor=%lu old=%lu duplicate=%lu\n",
                  Pump.IngressFloor,Pump.IngressOld,Pump.IngressDuplicates);
-          Print(L"CLIENT_BITMAP_5S frames=%lu requested=%lu retries=%lu retainedSkips=%lu cooldownSkips=%lu\n",
+          Print(L"CLIENT_BITMAP_5S frames=%lu requested=%lu retries=%lu retainedSkips=%lu cooldownSkips=%lu first=%lu repeat=%lu maxRun=%lu workerGapUs=%lu drainGapUs=%lu\n",
                 gNcSelectiveRetry.Frames,gNcSelectiveRetry.Requested,gNcSelectiveRetry.Repeated,
-                gNcSelectiveRetry.RetainedSkips,gNcSelectiveRetry.CooldownSkips);
+                gNcSelectiveRetry.RetainedSkips,gNcSelectiveRetry.CooldownSkips,
+                gNcRxDiag.First,gNcRxDiag.Repeat,gNcRxDiag.MaxRun,
+                gNcRxDiag.WorkerGapUs,Pump.DrainGapUs);
           Print(L"CLIENT_REPAIR_TIMING_5S gapRttUs=%u attempts=%u retryUs=%u diskMode=%s overflow=%lu\n",
               gNcBatchRttUs,gNcBatchAttempts,NcBatchRetryUs(gNcBatchRttUs,gNcBatchAttempts),
               AsyncDisk.BlockIo2!=NULL?L"ASYNC":L"SYNC",(UINT64)Tank.CriticalOverflow);
@@ -14710,10 +14968,6 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
                                 ExpectedImageBytes,TRUE,FALSE);
         }
       }
-      LastFeedbackSentUs = NetCloneGetTimeUs();
-      (VOID) NetCloneClientSendFeedback(
-          Udp4, ExpectedSeq, NcGovMin(UsedPct, 100u),
-          gNetCloneClientNackRequests, BytesWritten, 0u);
     }
 
     // Deliver pending IP/MNP network callbacks at application TPL.
@@ -14826,8 +15080,12 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
       {
         if(RealStreamStarted && GrantedImageBytes!=0ull &&
            GrantedImageBytes==ExpectedImageBytes && Seq>RecoveryHead &&
-           Seq>ExpectedSeq && Seq-ExpectedSeq<=(UINT64)gNcClientReorderSlots)
+           Seq>=ExpectedSeq && Seq-ExpectedSeq<=(UINT64)gNcClientReorderSlots)
+        {
           RecoveryHead=Seq;
+          if(Seq==ExpectedSeq)
+            NcFeedbackAtHead(&Feedback,ExpectedSeq,gNetCloneNackStationKey);
+        }
         NetCloneTankConsumeCurrent(&Tank,&TankHdr);
         continue;
       }
@@ -15007,6 +15265,7 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         RealStreamStarted = TRUE;
         NcRxPublishFloor(&Pump,ExpectedSeq);
         LastRealProgressUs = NetCloneGetTimeUs();
+        gNcRxDiag.StartUs=gNcRxDiag.LastWorkerUs=LastRealProgressUs;
       }
       PayloadOffset = NETCLONE_HEADER_SIZE;
       PayloadOffset = 0;
@@ -15017,8 +15276,10 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         continue;
       }
 
+      if(Seq-ExpectedSeq>gNcRxDiag.MaxAhead)gNcRxDiag.MaxAhead=Seq-ExpectedSeq;
       if (Seq - ExpectedSeq >= (UINT64)gNcClientReorderSlots)
       {
+        gNcRxDiag.OutOfWindow++;
         // We are receiving packets far ahead of the missing one. Do NOT resync forward (would corrupt disk).
         // Instead, request the missing packet via unicast NACK and ignore out-of-window packets.
         if (Seq > HighestSeqSeen)
@@ -15050,7 +15311,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         ReorderSeq[WSlot] = Seq;
         ReorderSize[WSlot] = DataSize;
         if(!ReorderValid[WSlot])ReorderOccupied++;
-            ReorderValid[WSlot] = TRUE;
+        if(ReorderOccupied>gNcRxDiag.ReorderPeak)gNcRxDiag.ReorderPeak=ReorderOccupied;
+        ReorderValid[WSlot] = TRUE;
         if (Seq > HighestSeqSeen)
         {
           HighestSeqSeen = Seq;
@@ -15096,6 +15358,14 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
         }
         GapNoProgressCount = 0;
 
+        NcRxPollCatchup(&Pump,ExpectedSeq,LastRealProgressUs);
+        if(Pump.FatalRearmError || Tank.CriticalOverflow!=0ull)
+        {
+          Status=Pump.FatalRearmError?EFI_DEVICE_ERROR:EFI_BUFFER_TOO_SMALL;
+          Print(L"RX_CATCHUP_ABORT rearmFatal=%u overflow=%lu\n",
+                (UINT32)Pump.FatalRearmError,(UINT64)Tank.CriticalOverflow);
+          goto ExitRun;
+        }
         ThisSize = ReorderSize[RSlot];
         ThisPayload = ReorderPayload + (RSlot * (UINTN)NETCLONE_MAX_PAYLOAD);
         /* Keep the slot present until it is fully staged/committed.
@@ -15274,7 +15544,12 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
           GapNoProgressCount = 0;
         }
       }
-      gBS->Stall(100);
+      /* A timer or callback can run while the worker checks the gap.
+       * Preserve idle backoff when there is no ready receive work. */
+      if(RealStreamStarted && (gNcRxWake || NetCloneTankUsedBytes(&Tank)!=0ull))
+        Pump.IdleWakeups++;
+      else
+        gBS->Stall(100);
     }
   }
 
@@ -15320,6 +15595,23 @@ ExitRun:
     ZeroMem(&Tank, sizeof(Tank));
   }
 
+  /* Includes short jobs that end before a second 5 s sample. Counts
+   * successful local request submissions, not proven packet losses. */
+  if(RealStreamStarted)
+  {
+    Print(L"CLIENT_SYNC_SLICES calls=%lu writeUs=%lu peakUs=%lu polls=%lu ready=%lu\n",
+          gNcSliceCalls,gNcSliceUs,gNcSliceMaxUs,gNcSlicePolls,gNcSliceReady);
+    Print(L"CLIENT_REQUEST_RESULT frames=%lu bitmapBits=%lu probes=%lu first=%lu repeat=%lu firstSeq=%lu newRuns=%lu maxRun=%lu maxRunStart=%lu lastRepeat=%lu mostRepeated=%lu maxRepeats=%lu\n",
+          gNcSelectiveRetry.Frames,gNcSelectiveRetry.Requested,gNcRxDiag.Probes,
+          gNcRxDiag.First,gNcRxDiag.Repeat,gNcRxDiag.FirstSeq,gNcRxDiag.NewRuns,
+          gNcRxDiag.MaxRun,gNcRxDiag.MaxRunStart,gNcRxDiag.LastRepeat,
+          gNcRxDiag.MostRepeated,gNcRxDiag.MaxRepeats);
+    Print(L"CLIENT_RX_RESULT elapsedUs=%lu ordered=%lu aheadMax=%lu reorderPeak=%lu outside=%lu workerGapUs=%lu appDrains=%lu drainGapUs=%lu tokens=%lu maxBatch=%lu tankPeakBytes=%lu old=%lu duplicate=%lu rearmErrors=%lu\n",
+          NetCloneGetTimeUs()-gNcRxDiag.StartUs,ExpectedSeq,gNcRxDiag.MaxAhead,
+          gNcRxDiag.ReorderPeak,gNcRxDiag.OutOfWindow,gNcRxDiag.WorkerGapUs,
+          Pump.ActiveDrains,Pump.DrainGapUs,Pump.ActiveTokens,Pump.ActivePeak,
+          Pump.ActiveTankPeak,Pump.IngressOld,Pump.IngressDuplicates,Pump.ReceiveRearmErrors);
+  }
   // Never hide a scheduled-versus-committed discrepancy.
   if (!EFI_ERROR(Status) && BytesScheduled != BytesWritten)
   {
@@ -15328,6 +15620,9 @@ ExitRun:
           BytesScheduled, BytesWritten);
   }
 
+  if(RealStreamStarted)
+    Print(L"CLIENT_WAKE_RESULT wakeDrains=%lu singleDrains=%lu catchupPolls=%lu idleWakeups=%lu\n",
+          Pump.WakeDrains,Pump.SingleDrains,Pump.CatchupPolls,Pump.IdleWakeups);
   // Flush final buffer: write full blocks, then pad tail (if any) to a block.
   if (!EFI_ERROR(Status) && (DiskOffset != 0))
   {

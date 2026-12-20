@@ -37,6 +37,8 @@ typedef struct {
   UINT32 RepairActive;
   UINT64 RepairSubmitted,RepairCompleted,RepairFailed;
   UINT64 MaxInflight;
+  UINT64 PeakScans,RefillReady;
+  BOOLEAN PeakDirty;
   UINT64 BusyWaitUs;
   UINT64 BusyPolls;
   UINT64 PumpCalls;
@@ -223,6 +225,7 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
             for(;;)gBS->Stall(1000000u);
           P->SubmittedUs=Now;P->InFlight=TRUE;P->RetryPending=FALSE;
           Q->RetryAccepted++;Active++;
+          Q->PeakDirty=TRUE;
           continue;
         }
         if(NcTxPipeRetryable(S) &&
@@ -253,6 +256,14 @@ STATIC EFI_STATUS NcTxPipeWaitRoom(NC_TX_PIPE *Q)
     if(EFI_ERROR(S)) return S;
     if(NetCloneGetTimeUs()-Start>=NC_TX_PIPE_TIMEOUT_US) return EFI_TIMEOUT;
     Q->BusyPolls++;
+    /* Poll can retire a whole window, or its service callback can consume
+     * newly freed room. Recheck AFTER both, including any window shrink.
+     * Only stall and report pressure if we really are still blocked. */
+    if(Q->Ledger.Active<Q->Window.Current)
+    {
+      Q->RefillReady++;
+      break;
+    }
     if(gServerStats && gServerStats->McastSending)gServerStats->HotpathTxNotReady++;
     gBS->Stall(10u);
   }
@@ -343,15 +354,23 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
   Q->Submitted++; (*Seq)++;
   /* Count only firmware PENDING tokens, not unrecycled terminal slots.
    * An already-completed token still sitting in the ledger is not real
-   * concurrent outstanding work and must not inflate the performance proof. */
+   * concurrent outstanding work and must not inflate the performance proof.
+   * Ledger.Active bounds pending tokens, including repairs and retries.
+   * Without a new pending submission, prior tokens can only retire. Mark
+   * submissions outside this sampling site dirty until the next forward
+   * sample. This changes no token ownership or callback requirements. */
+  if(Q->Ledger.Active>Q->MaxInflight &&
+     (Q->PeakDirty || P->Token.Status==EFI_NOT_READY))
   {
     UINTN J;
     UINT64 Pending=0ull;
-    for(J=0u;J<NC_TX_PIPE_DEPTH;J++)
+    Q->PeakScans++;
+    for(J=0u;J<Q->Ledger.Capacity;J++)
       if(Q->Slot[J].InFlight && Q->Slot[J].Token.Status==EFI_NOT_READY)
         Pending++;
     if(Pending>Q->MaxInflight)Q->MaxInflight=Pending;
   }
+  Q->PeakDirty=FALSE;
   /* IMPORTANT: never immediately Poll after every accepted Submit.
    * Doing so retires each request before the next is queued and silently
    * turns the otherwise-correct async engine back into a serial sender.
@@ -407,6 +426,7 @@ STATIC EFI_STATUS NcTxPipeTryRepair(NC_TX_PIPE *Q,UINT64 Seq,
   if(!NcTxLedgerSubmit(&Q->Ledger,Index,Gen,Begin))
     for(;;)gBS->Stall(1000000u);
   P->SubmittedUs=Begin;P->InFlight=TRUE;
+  Q->PeakDirty=TRUE;
   Q->RepairActive++;Q->RepairSubmitted++;
   return EFI_SUCCESS;
 }
@@ -458,6 +478,8 @@ STATIC EFI_STATUS NcTxPipeClose(NC_TX_PIPE **Ptr,BOOLEAN Abort)
   Print(L"TX_RETRY_RESULT accepted=%lu recovered=%lu exhausted=%lu pollFaults=%lu\n",
         Q->RetryAccepted,Q->RetryRecovered,Q->RetryExhausted,Q->PollFaults);
   Print(L"TX_REPAIR_PIPE_RESULT submitted=%lu completed=%lu failed=%lu\n",Q->RepairSubmitted,Q->RepairCompleted,Q->RepairFailed);
+  Print(L"TX_REFILL_RESULT polls=%lu ready=%lu stillFull=%lu peakScans=%lu submissions=%lu\n",
+        Q->BusyPolls,Q->RefillReady,Q->BusyPolls-Q->RefillReady,Q->PeakScans,Q->Submitted);
   if(!EFI_ERROR(S) && Q->Submitted!=Q->Completed) S=EFI_DEVICE_ERROR;
   Print(L"TX_PIPE_RESULT submitted=%lu completed=%lu maxActive=%lu backpressureUs=%lu polls=%lu windowPeak=%u windowFinal=%u backoffs=%u capacity=%u status=%r\n",
         Q->Submitted,Q->Completed,Q->MaxInflight,Q->BusyWaitUs,Q->BusyPolls,

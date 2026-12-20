@@ -76,6 +76,20 @@ class TestReplayWindowIntegration(unittest.TestCase):
         self.assertIn("CLIENT_RX_DEDUP_5S",S)
         self.assertLess(S.index("gBS->CloseEvent(PumpEvent)",S.index("ExitRun:")),
                         S.index("FreePool(Pump.IngressTags)"))
+    def test_fresh_feedback_defers_only_speculative_payload(self):
+        a=S.index("STATIC VOID NcRecoveryDrive(")
+        b=S.index("STATIC EFI_STATUS NcTxPipeGuardReplay(",a)
+        drive=S[a:b]
+        branch=drive.index("if(DeferSpeculation)return;")
+        self.assertLess(drive.index("NC_STREAM_HEAD_MARKER"),branch)
+        self.assertLess(drive.index("NC_STREAM_GRANT_MARKER"),branch)
+        self.assertGreater(drive.index("NcBatchOffer("),branch)
+        self.assertGreater(drive.index("R->LastUnicastUs"),branch)
+        self.assertIn("LastForwardMs=P->LastForwardMs",S)
+        self.assertIn("NcReplaySeedGrace(HasReport,RecoveryExpected,",S)
+        self.assertIn("NcRecoveryDrive(&TxService,&FinalRecovery,Seq,Oldest,Key,HasReport,FALSE)",S)
+        self.assertIn("REPLAY_GUARD_RESULT",S)
+
     def test_replay_margin_enforced(self):
         self.assertIn("#define NC_REPLAY_RESERVE_SLOTS 1024u",W)
         self.assertIn("Distance>=(UINT64)(CacheSlots-Reserve)",W)

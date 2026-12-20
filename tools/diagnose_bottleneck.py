@@ -57,6 +57,8 @@ def diagnose_sample(sample: dict[str, int]) -> dict[str, object]:
         observations.append("SOURCE_READ_COST_SIGNIFICANT")
     if sample["guiMs"] * 4 > width:
         observations.append("GUI_PAINT_COST_SIGNIFICANT")
+    if sample.get("cliMs", 0) * 4 > width:
+        observations.append("CLI_PAINT_COST_SIGNIFICANT")
     if sample["ctrlMs"] * 4 > width:
         observations.append("CONTROL_SERVICE_COST_SIGNIFICANT")
     if not observations:
@@ -69,6 +71,11 @@ def diagnose_sample(sample: dict[str, int]) -> dict[str, object]:
         "rateToPolicyPct": round(wire * 100 / policy, 1) if policy else None,
         "receiverReports": fresh,
         "cohort": cohort,
+        "guiPaintFractionPct": round(sample["guiMs"] * 100 / width, 1),
+        # Legacy firmware did not measure terminal cost. Preserve unknown.
+        "cliPaintFractionPct": (
+            round(sample["cliMs"] * 100 / width, 1) if "cliMs" in sample else None
+        ),
         "pacingWallFractionPct": round(sample["paceWallMs"] * 100 / width, 1),
         "pacingControlFractionPct": round(sample["paceControlMs"] * 100 / width, 1),
         "pacingPollFractionPct": round(sample["pacePollMs"] * 100 / width, 1),
@@ -99,6 +106,10 @@ def analyze(text: str) -> dict[str, object]:
         "sampleCount": len(samples),
         "status": "MEASURED" if samples else "NO_CAUSAL_SAMPLES",
         "samples": samples,
+        "uiTotals": [
+            {k: int(v) for k, v in PAIR.findall(line)}
+            for line in re.findall(r"SERVER_UI_RESULT [^\r\n]*", text)
+        ],
         "disclaimer": (
             "No PHY negotiation evidence. Nominal pacer rate is a modeled "
             "upper envelope. Nested phase durations and in-flight TX "

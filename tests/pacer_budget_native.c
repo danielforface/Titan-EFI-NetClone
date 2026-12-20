@@ -4,6 +4,66 @@
 #include "../NetClonePkg/NetCloneFastPath.h"
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+#define NC_BATCH_HOST_TEST
+#include "../NetClonePkg/NetCloneBatchRepair.h"
+#include "../NetClonePkg/NetCloneRepairPace.h"
+
+/* Deterministic queue test. A missing run requested by all peers is paid
+ * for once. The forward head never moves during the service loop. */
+static void repair_fanout(UINT32 peers,UINT32 delay,UINT32 burst) {
+  static NC_BATCH_QUEUE q;
+  NC_REPAIR_PACE p={0};
+  UINT32 i,k,group=NcFastpathPaceGroup(delay,burst);
+  UINT64 now=0ull;
+  memset(&q,0,sizeof(q));
+  p.Forward=TRUE;
+  for(k=1u;k<=peers;k++)
+    for(i=0u;i<64u;i++)
+      assert(NcBatchOffer(&q,1000ull+i,k,0u)==(int)(k==1u));
+  assert(q.Count==64u && q.Coalesced==(peers-1u)*64u);
+  /* EFI_NOT_READY leaves the head and its credit available. */
+  assert(NcRepairPaceAllowance(&p,now,delay,burst,0)==1u);
+  assert(NcRepairPaceAllowance(&p,now,delay,burst,0)==1u);
+  while(q.Count){
+    UINT32 allowance=NcRepairPaceAllowance(&p,now,delay,burst,0);
+    assert(allowance<=group);
+    for(i=0u;i<allowance && q.Count;i++){
+      UINT64 seq;UINT32 key;
+      assert(NcBatchPop(&q,&seq,&key));
+      assert(seq==1000ull+p.Accepted && key==1u);
+      NcBatchFlight(&q,seq);
+      NcRepairPaceAccepted(&p,i+1u,0);
+      NcBatchDone(&q,seq,(UINT32)(now/1000u),1);
+    }
+    assert(p.Accepted<=1ull+now*burst/delay);
+    if(!q.Count)break;
+    now+=(delay*group+burst-1u)/burst;
+    assert(now<=64ull*delay);
+  }
+  assert(p.Accepted==64u && q.InFlight==0u && q.Sent==64u && p.PeakBatch==group);
+  printf("REPAIR_WALL_MODEL peers=%u delay=%u burst=%u peak=%u accepted=64 spanUs=%llu\n",
+         peers,delay,burst,p.PeakBatch,(unsigned long long)now);
+}
+static void repair_edges(void) {
+  NC_REPAIR_PACE p={0};
+  p.Forward=TRUE;
+  assert(NcRepairPaceAllowance(&p,0ull,1000u,4u,0)==1u);
+  NcRepairPaceAccepted(&p,1u,0);
+  assert(!NcRepairPaceAllowance(&p,249ull,1000u,4u,0));
+  assert(NcRepairPaceAllowance(&p,250ull,1000u,4u,0)==1u);
+  assert(!NcRepairPaceAllowance(&p,251ull,200u,16u,0));
+  assert(NcRepairPaceAllowance(&p,100000000000ull,200u,16u,0)==4u);
+  for(UINT32 i=1u;i<=4u;i++)NcRepairPaceAccepted(&p,i,0);
+  assert(!NcRepairPaceAllowance(&p,100000000000ull,200u,16u,0));
+  assert(NcRepairPaceAllowance(&p,100000000000ull,200u,16u,1)==64u);
+  NcRepairPaceAccepted(&p,2u,1);
+  p.Forward=FALSE;
+  assert(NcRepairPaceAllowance(&p,100000000000ull,200u,16u,0)==64u);
+  NcRepairPaceAccepted(&p,3u,0);
+  assert(p.Accepted==5u && p.DeferredCalls==3u);
+}
+
 
 typedef struct {
   UINT64 NowUs, ServiceUs, PollUs, SleptUs;
@@ -39,6 +99,12 @@ static UINT64 old_double_charge(UINT32 BudgetUs,UINT32 ServiceUs,UINT32 PollUs) 
 int main(void) {
   CLOCK C={0};
   UINT64 Actual;
+  repair_edges();
+  repair_fanout(1u,1000u,4u);
+  repair_fanout(2u,1000u,8u);
+  repair_fanout(2u,1000u,16u);
+  repair_fanout(28u,200u,16u);
+  repair_fanout(128u,20000u,4u);
   Actual=pace_budget(&C,1000u,250u,100u);
   assert(Actual==1000ull);
   assert(C.ServiceCalls==2u&&C.PollCalls==2u);

@@ -49,6 +49,10 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/governor_native.c -o /tmp/netclone-governor
           /tmp/netclone-governor
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/feedback_clock_native.c -o /tmp/netclone-feedback
+          /tmp/netclone-feedback
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/rx_diagnostics_native.c -o /tmp/netclone-rxdiag
+          /tmp/netclone-rxdiag
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/perf_telemetry_native.c -o /tmp/netclone-perf
           /tmp/netclone-perf
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/fastpath_native.c -o /tmp/netclone-fastpath
@@ -162,6 +166,71 @@ jobs:
           path: NetCloneApp-CI.efi
           if-no-files-found: error
           retention-days: 14
+
+      # Build the reference independently. Never serve the tracked root EFI.
+      - name: Checkout the last green unicast baseline for paired measurements
+        if: github.event.pull_request.number == 1 || github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          ref: 48433362fdf5fe855bacf5674f86a14894dc4e3e
+          path: baseline-362
+          persist-credentials: false
+      - name: Rebuild baseline from a separate package and empty EDK output
+        if: github.event.pull_request.number == 1 || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -eo pipefail
+          export WORKSPACE="$RUNNER_TEMP/edk2"
+          export PACKAGES_PATH="$WORKSPACE"
+          cd "$WORKSPACE"
+          mv NetClonePkg "$RUNNER_TEMP/candidate-sources"
+          mv Build/NetClonePkg "$RUNNER_TEMP/candidate-outputs"
+          cp -a "$GITHUB_WORKSPACE/baseline-362/NetClonePkg" NetClonePkg
+          source edksetup.sh BaseTools
+          build -a X64 -p NetClonePkg/NetClonePkg.dsc -b RELEASE -t GCC5 -n 2
+          cp Build/NetClonePkg/RELEASE_GCC5/X64/NetCloneApp.efi "$GITHUB_WORKSPACE/Reference-362.efi"
+          sha256sum "$GITHUB_WORKSPACE/Reference-362.efi"
+      - uses: actions/upload-artifact@v4
+        if: github.event.pull_request.number == 1 || github.event_name == 'workflow_dispatch'
+        with:
+          name: Reference-362
+          path: Reference-362.efi
+          if-no-files-found: error
+          retention-days: 7
+
+  paired-raw:
+    if: github.event.pull_request.number == 1 || github.event_name == 'workflow_dispatch'
+    name: Paired 300 MiB RAW (${{ matrix.clients }} receivers)
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 26
+    strategy:
+      fail-fast: false
+      matrix:
+        clients: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+      - uses: actions/download-artifact@v4
+        with:
+          name: Reference-362
+      - name: Prepare paired QEMU guests
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf
+      - name: Compare the same 300 MiB source on clean targets on this runner
+        run: |
+          python tools/compare_transport.py --before Reference-362.efi --after NetCloneApp-CI.efi --clients ${{ matrix.clients }} --mib 300 --output evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Paired-300MiB-${{ matrix.clients }}
+          path: evidence/
+          retention-days: 14
+          if-no-files-found: error
 
   qemu-uefi-e2e:
     name: QEMU OVMF two-client byte-exact restore
