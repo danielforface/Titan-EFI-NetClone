@@ -84,3 +84,29 @@ boot path, SHA-256 manifest and a CSV of all measured pairs. A blank bitmap
 column means the switch used ingress counters without per-client capture.
 The reference stays in a separate artifact. Keep physical tests isolated and
 use blank disposable destination disks.
+
+## Four-receiver KVM failure and bounded recovery
+
+Run 369 on the original synchronous switch timed out with both firmwares.
+On the candidate, all receivers stopped at sequence 60,631 and all reported
+80 MiB durable. The sender reported a burst of EFI device errors. On one
+receiver, 114 initially missing records inflated to 130,302 bitmap requests
+in 1,143 control frames. These requests do not prove retransmission.
+The exact driver or switch trigger is unresolved. The shared lock around
+blocking socket writes was one source of correlated pressure.
+
+The revised host switch uses bounded queues per port, preserves each source's
+order, records per-port backlog and never counts an enqueued frame as a
+receipt. Pass --serial-bridge to reproduce the old switch. Always compare
+against a fresh reference on the same backend. The dedicated silent suffix
+and isolated loss tests keep their previous transport and integrity checks.
+Each timed record still requires all final receipts, disk comparisons and
+a matching TX ledger. A terminal client error fails promptly and records
+partial counters without manufacturing a throughput measurement.
+
+The receiver sends at most three full bitmaps at the same unchanging base.
+Thereafter it probes only the oldest hole, with bounded increasing spacing.
+Advancing that base immediately restores fast recovery. In the TX pipeline,
+a cluster of failed completions blocks fresh submissions and service retries
+share a cooldown. A retry retains the original packet and ownership history.
+The failure budget and fail-closed completion path remain in effect.

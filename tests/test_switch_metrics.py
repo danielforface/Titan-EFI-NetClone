@@ -1,8 +1,11 @@
 """Switch data, reception frontier, and unique durable receipts are separate."""
+import json
+from pathlib import Path
 import struct
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from tools.compare_fanout import Switch, mac
+from tools.compare_fanout import Switch, check_clients, mac, trial
 
 
 def frame(src, dst, payload):
@@ -13,6 +16,37 @@ def frame(src, dst, payload):
 
 
 class SwitchTest(unittest.TestCase):
+    def test_stop_on_terminal_client_errors_only(self):
+        ok = (None, {"tail": b"retry seq=30 status=Device Error"})
+        check_clients([ok])
+        for terminal in (b"NetClone failed: Time out", b"[E0401] stalled"):
+            with self.assertRaisesRegex(RuntimeError, "client2 terminal"):
+                check_clients([ok, (None, {"tail": terminal})])
+
+    def test_failed_guest_writes_partial_evidence_and_still_raises(self):
+        def fail(*args):
+            switch = args[-1]
+            self.assertIsNone(switch.incomplete()["first_data_to_snapshot_s"])
+            switch.allow(frame(0, mac(1), struct.pack("!QI", 0, 4)+b"test"), 1)
+            raise RuntimeError("stalled")
+
+        with TemporaryDirectory() as folder, patch("tools.compare_fanout.run_guests", fail):
+            root = Path(folder)
+            src = root / "test"
+            src.write_bytes(b"test")
+            out = root / "before"
+            with self.assertRaisesRegex(RuntimeError, "stalled"):
+                trial(root, out, src, src, "fixture", 2, 900, "kvm")
+            case = json.loads((out / "case.json").read_text())
+            self.assertFalse(case["success"])
+            partial = case["partial_switch"]
+            self.assertEqual(partial["counters"]["direct_data"], 1)
+            self.assertEqual(partial["highest_data_seq"], 0)
+            self.assertIsNone(partial["eof_sequence"])
+            self.assertEqual(partial["missing_flush"], [1, 2])
+            self.assertNotIn("source_mib_per_s_to_last_flush", partial)
+            self.assertNotIn("repeated_data", partial)
+
     def test_group_counted_once_and_wait_for_all_disks(self):
         sw = Switch(4, 4)
         group = bytes.fromhex("01005e000001")

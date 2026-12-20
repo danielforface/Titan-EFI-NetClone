@@ -19,7 +19,27 @@ typedef struct {
   NC_SELECTIVE_ENTRY Entry[NC_BATCH_BITS];
   UINT64 Frames, Requested, Repeated, RetainedSkips, CooldownSkips;
   UINT64 LastBase;
+  UINT32 SameBaseFrames;
 } NC_SELECTIVE_RETRY;
+
+/* A receiver can keep seeing an unchanged gap long after TX has stopped.
+ * Count successfully submitted frames at this exact base. Do not inherit
+ * the per-bit attempt history of an older window when the base advances. */
+static inline int NcSelectiveProbing(const NC_SELECTIVE_RETRY *State,
+                                    UINT64 First)
+{
+  return State->LastBase==First && State->SameBaseFrames>=3u;
+}
+
+/* A recent bit-zero request already probes the missing record. Leave
+ * legacy tail probes available for a missing EOF or a failed control TX. */
+static inline int NcSelectiveProbeFresh(const NC_SELECTIVE_RETRY *State,
+                                       UINT64 First, UINT64 NowUs, UINT64 AgeUs)
+{
+  const NC_SELECTIVE_ENTRY *E=&State->Entry[First%NC_BATCH_BITS];
+  return NcSelectiveProbing(State,First) && E->Attempts && E->Seq==First &&
+         NowUs-E->LastUs<AgeUs;
+}
 
 /* Every successfully sent bitmap arms the frame timer, even when bit
  * zero is cooling down. A suffix-only frame carries no RTT sample. */
@@ -28,6 +48,12 @@ static inline UINT32 NcSelectiveFrameGapUs(const NC_SELECTIVE_RETRY *State,
                                            UINT32 Attempts)
 {
   if(!State->Frames || State->LastBase != First) return 2000u;
+  if(NcSelectiveProbing(State,First)) {
+    /* 125, 250, 500, 1000, then 1900 ms. Leave headroom under the
+     * two-second tail deadline for station jitter and the next scan. */
+    if(State->SameBaseFrames>=7u) return 1900000u;
+    return 125000u << (State->SameBaseFrames-3u);
+  }
   return NcBatchRetryUs(RttUs,Attempts);
 }
 
@@ -60,6 +86,9 @@ static inline UINT32 NcSelectiveBuild(NC_SELECTIVE_RETRY *State, UINT8 *Msg,
   UINT32 Bit, Count = 0u;
   NcBatchEncode(Msg,First);
   if(Exclusive <= First || !Slots || (Slots & (Slots-1u)) != 0u) return 0u;
+  /* Progressive narrowing changes only the request. No change to the
+   * committed sequence, retained data or sender recovery window. */
+  if(NcSelectiveProbing(State,First)) Exclusive=First+1ull;
   for(Bit=0u; Bit < NC_BATCH_BITS && Bit < Slots && Bit < Exclusive-First; Bit++) {
     UINT64 Want = First + Bit;
     UINT32 Slot = (Base + Bit) & (Slots-1u);
@@ -88,6 +117,8 @@ static inline UINT32 NcSelectiveSent(NC_SELECTIVE_RETRY *State,
 {
   UINT64 First = NcBatchBase(Msg);
   UINT32 Bit, Attempts = 0u;
+  if(!State->Frames || State->LastBase!=First) State->SameBaseFrames=0u;
+  if(State->SameBaseFrames<7u) State->SameBaseFrames++;
   State->Frames++;
   State->LastBase = First;
   for(Bit=0u; Bit < NC_BATCH_BITS; Bit++) {

@@ -43,6 +43,10 @@ typedef struct {
   UINT64 BusyPolls;
   UINT64 PumpCalls;
   UINT64 PollFaultSinceUs,PollFaults,RetryAccepted,RetryRecovered,RetryExhausted;
+  /* One fault epoch per device queue. No new records or repairs can
+   * outrun a failed forward token while the device is under pressure. */
+  UINT32 Recovering;
+  UINT64 QuietUntilUs,FaultLogUs,FaultEvents,FaultLogs;
   BOOLEAN Aborting;
   VOID (*Service)(VOID *Context);
   VOID *ServiceContext;
@@ -88,6 +92,20 @@ STATIC BOOLEAN NcTxPipeRetryable(EFI_STATUS S)
 STATIC UINT64 NcTxPipeRetryDelay(UINT32 N)
 {
   return 1000ull << (N>6u?6u:N);
+}
+/* A burst of asynchronous failures is one device-pressure episode.
+ * Serial output and resubmissions must not multiply by queue depth. */
+STATIC BOOLEAN NcTxPipePressure(NC_TX_PIPE *Q,UINT64 Now,UINT32 Attempt)
+{
+  UINT64 Until=Now+NcTxPipeRetryDelay(Attempt);
+  if(Until>Q->QuietUntilUs)Q->QuietUntilUs=Until;
+  NcTxWindowNotReady(&Q->Window);
+  Q->Window.Current=1u;
+  Q->FaultEvents++;
+  if(Q->FaultLogs!=0ull && Now-Q->FaultLogUs<250000ull)return FALSE;
+  Q->FaultLogUs=Now;
+  Q->FaultLogs++;
+  return TRUE;
 }
 STATIC VOID NcTxPipeFail(NC_TX_PIPE *Q,EFI_STATUS S)
 {
@@ -152,11 +170,12 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
          Now-P->RetrySinceUs<NC_TX_PIPE_TIMEOUT_US &&
          NcTxLedgerRetry(&Q->Ledger,(UINT32)I,P->Generation))
       {
+        if(P->RetryAttempts==0u)Q->Recovering++;
         P->RetryAttempts++;
         P->RetryDueUs=Now+NcTxPipeRetryDelay(P->RetryAttempts);
         P->RetryPending=TRUE;P->InFlight=FALSE;
-        NcTxWindowNotReady(&Q->Window);
-        Print(L"TX_FORWARD_RETRY seq=%lu attempt=%u status=%r\n",
+        if(NcTxPipePressure(Q,Now,P->RetryAttempts))
+          Print(L"TX_FORWARD_RETRY seq=%lu attempt=%u status=%r\n",
               P->Sequence,P->RetryAttempts,Done);
         continue;
       }
@@ -184,6 +203,7 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
       P->InFlight=FALSE;
       continue;
     }
+    if(P->RetryAttempts!=0u && Q->Recovering!=0u)Q->Recovering--;
     if(EFI_ERROR(Done) && !EFI_ERROR(Q->Error)) Q->Error=Done;
     if(!EFI_ERROR(Done))
     {
@@ -222,7 +242,7 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
       }
       else
       {
-        if(Now<P->RetryDueUs || Active>=Q->Window.Current)continue;
+        if(Now<P->RetryDueUs || Now<Q->QuietUntilUs || Active!=0u)continue;
         P->Callback.Done=FALSE;P->Token.Status=EFI_NOT_READY;
         S=Q->Udp4->Transmit(Q->Udp4,&P->Token);
         if(!EFI_ERROR(S) && S!=EFI_NOT_READY)
@@ -239,12 +259,13 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
         {
           if(S!=EFI_NOT_READY)P->RetryAttempts++;
           P->RetryDueUs=Now+NcTxPipeRetryDelay(P->RetryAttempts);
-          NcTxWindowNotReady(&Q->Window);
+          (VOID)NcTxPipePressure(Q,Now,P->RetryAttempts);
           continue;
         }
         NcTxPipeFail(Q,S);Q->RetryExhausted++;
       }
       P->RetryPending=FALSE;
+      if(Q->Recovering!=0u)Q->Recovering--;
       if(!NcTxLedgerRelease(&Q->Ledger,(UINT32)I,P->Generation))
         Q->Error=EFI_COMPROMISED_DATA;
     }
@@ -256,7 +277,7 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
 STATIC EFI_STATUS NcTxPipeWaitRoom(NC_TX_PIPE *Q)
 {
   UINT64 Start=NetCloneGetTimeUs();
-  while(Q->Ledger.Active>=Q->Window.Current)
+  while(Q->Recovering!=0u || Q->Ledger.Active>=Q->Window.Current)
   {
     EFI_STATUS S=NcTxPipePump(Q);
     if(EFI_ERROR(S)) return S;
@@ -265,7 +286,7 @@ STATIC EFI_STATUS NcTxPipeWaitRoom(NC_TX_PIPE *Q)
     /* Poll can retire a whole window, or its service callback can consume
      * newly freed room. Recheck AFTER both, including any window shrink.
      * Only stall and report pressure if we really are still blocked. */
-    if(Q->Ledger.Active<Q->Window.Current)
+    if(Q->Recovering==0u && Q->Ledger.Active<Q->Window.Current)
     {
       Q->RefillReady++;
       break;
@@ -334,14 +355,27 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
     if(S!=EFI_NOT_READY)
     {
       if(++SubmitFaults>=NC_TX_RETRY_LIMIT)break;
-      Print(L"TX_SUBMIT_RETRY seq=%lu attempt=%u status=%r\n",*Seq,SubmitFaults,S);
+      if(NcTxPipePressure(Q,NetCloneGetTimeUs(),SubmitFaults))
+        Print(L"TX_SUBMIT_RETRY seq=%lu attempt=%u status=%r\n",*Seq,SubmitFaults,S);
     }
-    NcTxWindowNotReady(&Q->Window);
+    else NcTxWindowNotReady(&Q->Window);
     if(gServerStats && gServerStats->McastSending)gServerStats->HotpathTxNotReady++;
     if(NetCloneGetTimeUs()-Start>=NC_TX_PIPE_TIMEOUT_US)
     { (VOID)NcTxLedgerRelease(&Q->Ledger,Index,Gen);return EFI_TIMEOUT; }
     S=NcTxPipePump(Q);
     if(EFI_ERROR(S)) { (VOID)NcTxLedgerRelease(&Q->Ledger,Index,Gen);return S; }
+    /* The current forward slot is reserved, not submitted. Pump all
+     * older faults before retrying it, even if more than one retired. */
+    while(Q->Recovering!=0u)
+    {
+      gBS->Stall(20u);
+      S=NcTxPipePump(Q);
+      if(EFI_ERROR(S) || NetCloneGetTimeUs()-Start>=NC_TX_PIPE_TIMEOUT_US)
+      {
+        (VOID)NcTxLedgerRelease(&Q->Ledger,Index,Gen);
+        return EFI_ERROR(S)?S:EFI_TIMEOUT;
+      }
+    }
     gBS->Stall(SubmitFaults?(UINTN)NcTxPipeRetryDelay(SubmitFaults):20u);
     P->Callback.Done=FALSE;P->Token.Status=EFI_NOT_READY;
   }
@@ -395,7 +429,7 @@ STATIC EFI_STATUS NcTxPipeTryRepair(NC_TX_PIPE *Q,UINT64 Seq,
   if(!Q || !Packet || Len<NETCLONE_HEADER_SIZE || Len>NC_TX_PIPE_PACKET_BYTES)
     return EFI_INVALID_PARAMETER;
   if(EFI_ERROR(Q->Error))return Q->Error;
-  if(Q->Ledger.Active>=Q->Window.Current ||
+  if(Q->Recovering!=0u || Q->Ledger.Active>=Q->Window.Current ||
      (Q->Window.Current>1u && Q->Ledger.Active+1u>=Q->Window.Current))
     return EFI_NOT_READY;
   if(!NcTxLedgerReserve(&Q->Ledger,Seq,0u,&Index,&Gen))return EFI_NOT_READY;
@@ -481,6 +515,7 @@ STATIC EFI_STATUS NcTxPipeClose(NC_TX_PIPE **Ptr,BOOLEAN Abort)
   Q->Service=NULL; /* no fresh repair submissions during terminal drain */
   S=NcTxPipeDrain(Q,Abort);
   if(!EFI_ERROR(S) && (Q->RepairActive!=0u || Q->RepairSubmitted!=Q->RepairCompleted+Q->RepairFailed))S=EFI_DEVICE_ERROR;
+  Print(L"TX_PRESSURE_RESULT events=%lu printed=%lu remaining=%u\n",Q->FaultEvents,Q->FaultLogs,Q->Recovering);
   Print(L"TX_RETRY_RESULT accepted=%lu recovered=%lu exhausted=%lu pollFaults=%lu\n",
         Q->RetryAccepted,Q->RetryRecovered,Q->RetryExhausted,Q->PollFaults);
   Print(L"TX_REPAIR_PIPE_RESULT submitted=%lu completed=%lu failed=%lu\n",Q->RepairSubmitted,Q->RepairCompleted,Q->RepairFailed);

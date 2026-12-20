@@ -344,6 +344,24 @@ int main(void){
   while(!Q->Slot[0].RetryPending)assert(NcTxPipePump(Q)==EFI_SUCCESS);
   assert(Q->Ledger.Active==1u&&Count==0u);
   assert(NcTxPipeClose(&Q,TRUE)!=EFI_SUCCESS&&Count==0u&&EventCount==0u&&Accepted==1u);
+  /* A single driver outage can fail many completed tokens in one
+   * iteration. Block new sends until every original is accounted for.
+   * The mock checks out-of-order ownership and immutable payloads. */
+  Reset();Seq=0;
+  assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
+  Q->Window.Current=16u;PollPeriod=1u;
+  for(I=0;I<16u;I++)assert(NcTxPipeSubmit(Q,&Seq,Payload,16u)==EFI_SUCCESS);
+  FailComplete=16;
+  for(I=0;I<16u;I++)assert(NcTxPipePump(Q)==EFI_SUCCESS);
+  assert(!Count && Accepted==16u && Q->Recovering==16u);
+  assert(Q->Window.Current==1u && Q->FaultLogs==1u && Q->FaultEvents==16u);
+  assert(NcTxPipeTryRepair(Q,10u,Expected[0],28u,NetCloneStreamDestination())==EFI_NOT_READY);
+  assert(NcTxPipeSubmit(Q,&Seq,Payload,16u)==EFI_SUCCESS);
+  assert(Q->Recovering==0u && Q->Completed==16u && Q->RetryRecovered==16u);
+  assert(Q->FaultLogs==1u && Accepted==33u && Seq==17u);
+  assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS && Count==0u && EventCount==0u);
+  assert(Stats.McastPacketsSent==17u);
+  puts("DEVICE_FAULT_BURST_DRAIN_AND_LOG_BUDGET_PASS");
   CheckRefill(&U,TRUE,1u);
   CheckRefill(&U,FALSE,1u);
   CheckRefill(&U,FALSE,3u);

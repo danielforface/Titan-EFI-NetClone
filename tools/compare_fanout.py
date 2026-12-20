@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import setup_env as env
 import test_runner as t
-from tools.qemu_loss_bridge import LossBridge
+from tools.qemu_loss_bridge import BufferedBridge, LossBridge
 
 MIB = 1 << 20
 SOURCE_300 = "4a5ee1b1927913fed2e283078aa9efe6d6e41300c598b61a9877f30165a5b9ca"
@@ -52,6 +52,7 @@ class Switch:
         self.size = size
         self.first = self.eof = None
         self.eof_seq = None
+        self.max_data_seq = None
         self.flush = {}
         self.counts = Counter()
         self.clients = {mac(i): i for i in range(1, n+1)}
@@ -78,6 +79,8 @@ class Switch:
             if 0 < raw <= 1460 and raw+12 == size:
                 if seq == 0 and self.first is None:
                     self.first = time.monotonic()
+                if self.max_data_seq is None or seq > self.max_data_seq:
+                    self.max_data_seq = seq
                 self.counts["multicast_data" if multi else "direct_data"] += 1
                 self.counts["data_bytes_including_repeats"] += raw
             if raw == 0 and size == 12 and self.first is not None and self.eof is None:
@@ -94,6 +97,16 @@ class Switch:
                 self.counts["bitmap_frames"] += 1
                 self.counts["bitmap_bits"] += int.from_bytes(frame[start+12:start+44], "little").bit_count()
         return True
+
+    def incomplete(self):
+        """Describe partial ingress only. Never infer loss or goodput without EOF."""
+        start = self.first
+        return dict(counters=dict(self.counts), highest_data_seq=self.max_data_seq,
+                    eof_sequence=self.eof_seq,
+                    first_data_to_snapshot_s=None if start is None else time.monotonic()-start,
+                    first_data_to_first_eof_s=None if self.eof is None else self.eof-start,
+                    first_data_to_flush_s={k: v-start for k, v in self.flush.items()},
+                    missing_flush=[i for i in range(1, self.n+1) if i not in self.flush])
 
     def result(self):
         check(self.first is not None and self.eof is not None and self.eof > self.first,
@@ -188,6 +201,15 @@ def key(guest, marker, value, timeout=90):
     t._send_keys(sock, value)
 
 
+def check_clients(clients):
+    # A terminal firmware error returns to the keyboard menu. Waiting for a
+    # success marker from that VM afterwards would only burn the full timeout.
+    for i, (_, stats) in enumerate(clients, 1):
+        for marker in ("[E0401]", "NetClone failed"):
+            if t._tail_has(stats, marker):
+                raise RuntimeError(f"client{i} terminal firmware error: {marker}")
+
+
 def drive(guests, source, link, timeout, output):
     server, *clients = guests
     n = len(clients)
@@ -223,6 +245,7 @@ def drive(guests, source, link, timeout, output):
     t._wait_tail(server[1], f"READY_QUORUM_OK={n};", 45)
     while time.monotonic() - start < timeout:
         check(not link.error, f"switch failure {link.error}")
+        check_clients(clients)
         if (t._tail_has(server[1], f"COHORT_FLUSHED: all {n} receivers") and
                 t._tail_has(server[1], "TX_PIPE_RESULT") and
                 all(t._tail_has(stats, f"PROVISION_JOB_STAGED name=LAB-{i:02d}")
@@ -287,10 +310,27 @@ def validate(out, n, size, expected):
     return stations
 
 
-def trial(work, output, binary, source, digest, n, timeout, accel):
+def trial(work, output, binary, source, digest, n, timeout, accel, serial=False):
     output.mkdir(parents=True)
-    work.mkdir()
     size = source.stat().st_size
+    sw = Switch(n, size)
+    sw.serial = serial
+    start = time.monotonic()
+    try:
+        return run_guests(work, output, binary, source, digest, n, timeout, accel, sw)
+    except Exception as exc:
+        # ExitStack has stopped the guests and bridge before taking a snapshot.
+        case = dict(success=False, error=str(exc), accel=accel, clients=n,
+                    bytes=size, source_sha256=digest, binary_sha256=t._sha256(binary),
+                    trial_elapsed_s=time.monotonic()-start, partial_switch=sw.incomplete())
+        (output / "case.json").write_text(json.dumps(case, indent=2))
+        print("FANOUT_FAILED", output.name, json.dumps(case), flush=True)
+        raise
+
+
+def run_guests(work, output, binary, source, digest, n, timeout, accel, sw):
+    work.mkdir()
+    size = sw.size
     fw = t._find_ovmf()
     disks = [work / f"disk{i}.raw" for i in range(n+1)]
     boots = [work / f"boot{i}.raw" for i in range(n+1)]
@@ -299,15 +339,22 @@ def trial(work, output, binary, source, digest, n, timeout, accel):
         # only its verified FAT copy. All other exposed disks are scratch files.
         env.create_blank_image(disks[i], size//MIB)
         boot_disk(boots[i], binary, None if i else source)
-    sw = Switch(n, size)
     with ExitStack() as stack:
-        link = LossBridge(n + 1)
+        # The legacy transport serializes all peer writes under the same lock.
+        # Keep it reproducible, but run a matched pair with per-port FIFOs by default.
+        link = LossBridge(n + 1) if sw.serial else BufferedBridge(n + 1)
         link.fault = sw
         link.start()
         stack.callback(link.close)
         guests = [spawn(stack, work, output, fw, link, i, disks[i], boots[i], accel)
                   for i in range(n+1)]
-        wall = drive(guests, source, link, timeout, output)
+        try:
+            wall = drive(guests, source, link, timeout, output)
+        finally:
+            # Stop before normal VM shutdown can be mistaken for early EOF.
+            link.close()
+            timing = dict(backend="serial_tcp") if sw.serial else link.metrics()
+            (output / "ports.json").write_text(json.dumps(timing, indent=2))
         check(not link.error, f"switch failure {link.error}")
     hashes = [t._sha256(path) for path in disks[1:]]
     check(len(hashes) == n and all(h == digest for h in hashes), f"target mismatch: {hashes}")
@@ -322,7 +369,7 @@ def trial(work, output, binary, source, digest, n, timeout, accel):
     check(tx and int(tx[1]) == sw.eof_seq+1, "forward and EOF ledgers disagree")
     case = dict(success=True, accel=accel, clients=n, bytes=size, seed=12345, source_sha256=digest,
                 binary_sha256=t._sha256(binary), destination_sha256=hashes, stations=stations,
-                send_key_to_staged_and_dashboard_s=wall, host_switch=sw.result())
+                send_key_to_staged_and_dashboard_s=wall, host_switch=sw.result(), ports=timing)
     (output / "case.json").write_text(json.dumps(case, indent=2))
     print("FANOUT_PASS", output.name, json.dumps(case), flush=True)
     return case
@@ -336,6 +383,8 @@ def main():
     p.add_argument("--mib", type=int, choices=(24, 64, 300), default=300)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
+    p.add_argument("--serial-bridge", action="store_true",
+                   help="reproduce the per-frame synchronous switch used through run 369")
     p.add_argument("--timeout", type=int, default=900)
     args = p.parse_args()
     check(sys.platform == "linux", "requires Linux")
@@ -357,7 +406,7 @@ def main():
                 try:
                     cases[label] = trial(Path(work) / "lab", args.output / label,
                                          binary.resolve(strict=True), source, digest,
-                                         args.clients, args.timeout, args.accel)
+                                         args.clients, args.timeout, args.accel, args.serial_bridge)
                 except Exception as exc:
                     import traceback
                     traceback.print_exc()

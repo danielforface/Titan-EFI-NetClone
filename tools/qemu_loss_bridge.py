@@ -198,3 +198,145 @@ class LossBridge:
             return {**self.fault.evidence(), "error": self.error}
         return {"dropped": self.fault.dropped, "head_markers": self.fault.heads,
                 "eof_dropped": len(self.fault.eof_dropped), "error": self.error}
+
+
+class BufferedBridge(LossBridge):
+    """QEMU TCP switch with one bounded egress FIFO and writer per port.
+
+    Keep switch observation and routing under one lock. A stalled socket
+    never holds it. Queued bytes include QEMU framing and in-flight sendall
+    until completion. Full FIFOs backpressure the affected ingress. Socket
+    errors, early disconnects and a persistently full port fail the trial.
+    """
+    LIMIT = 4 * 1024 * 1024
+    READ = 64 * 1024
+    WRITE = 256 * 1024
+    TIMEOUT = 5.0
+
+    def __init__(self, count):
+        from collections import deque
+        super().__init__(count)
+        self._fifo = [deque() for _ in range(count)]
+        self._ready = [threading.Condition(self.lock) for _ in range(count)]
+        self._room = threading.Condition(self.lock)
+        self._pending = [0] * count
+        self._peak = [0] * count
+        self._waits = [0] * count
+        self._sends = [0] * count
+
+    def metrics(self):
+        with self.lock:
+            return dict(backend="buffered_tcp", limit_per_port_bytes=self.LIMIT,
+                        max_queue_bytes=list(self._peak), full_waits=list(self._waits),
+                        send_batches=list(self._sends), error=self.error)
+
+    def _halt(self, reason=None):
+        with self.lock:
+            if not self.stop.is_set() and reason is not None:
+                self.error = reason
+            self.stop.set()
+            for cond in self._ready:
+                cond.notify_all()
+            self._room.notify_all()
+
+    def close(self):
+        self._halt()
+        super().close()
+
+    def _route(self, idx, frames):
+        with self.lock:
+            if self.stop.is_set():
+                return
+            # One ingress batch is at most a partial frame plus one READ.
+            out = {dest: bytearray() for dest in self.peers if dest != idx}
+            for packet in frames:
+                frame = packet[4:]
+                for dest, batch in out.items():
+                    if self.fault.allow(frame, dest):
+                        batch.extend(packet)
+            for dest, data in out.items():
+                if not data:
+                    continue
+                if self._pending[dest] + len(data) > self.LIMIT:
+                    self._waits[dest] += 1
+                    room = self._room.wait_for(
+                        lambda: self.stop.is_set() or
+                        self._pending[dest] + len(data) <= self.LIMIT, self.TIMEOUT)
+                    if self.stop.is_set():
+                        return
+                    if not room:
+                        raise TimeoutError(f"port {dest} egress queue full")
+                self._fifo[dest].append(data)
+                self._pending[dest] += len(data)
+                self._peak[dest] = max(self._peak[dest], self._pending[dest])
+                self._ready[dest].notify()
+
+    def _write(self, idx, peer):
+        queue = self._fifo[idx]
+        cond = self._ready[idx]
+        try:
+            while True:
+                with self.lock:
+                    cond.wait_for(lambda: queue or self.stop.is_set())
+                    if self.stop.is_set():
+                        return
+                    data = queue.popleft()
+                    while queue and len(data) + len(queue[0]) <= self.WRITE:
+                        data.extend(queue.popleft())
+                peer.sendall(data)
+                with self.lock:
+                    self._pending[idx] -= len(data)
+                    self._sends[idx] += 1
+                    self._room.notify_all()
+        except Exception as exc:
+            self._halt(f"port {idx} write: {exc}")
+
+    def _peer(self, idx, listener):
+        writer = None
+        try:
+            while not self.stop.is_set():
+                try:
+                    peer, _ = listener.accept()
+                    break
+                except socket.timeout:
+                    continue
+            else:
+                return
+            with peer:
+                peer.settimeout(self.TIMEOUT)
+                peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                with self.lock:
+                    if self.stop.is_set():
+                        return
+                    self.peers[idx] = peer
+                    writer = threading.Thread(target=self._write, args=(idx, peer), daemon=True)
+                    writer.start()
+                buf = bytearray()
+                while not self.stop.is_set():
+                    try:
+                        chunk = peer.recv(self.READ)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        raise EOFError(f"unexpected EOF, {len(buf)} trailing bytes")
+                    buf.extend(chunk)
+                    pos, frames = 0, []
+                    while len(buf) - pos >= 4:
+                        size = struct.unpack_from("!I", buf, pos)[0]
+                        if not 14 <= size <= 65536:
+                            raise ValueError(f"invalid QEMU frame length {size}")
+                        end = pos + 4 + size
+                        if end > len(buf):
+                            break
+                        frames.append(bytes(buf[pos:end]))
+                        pos = end
+                    if frames:
+                        del buf[:pos]
+                        self._route(idx, frames)
+        except Exception as exc:
+            self._halt(f"port {idx} read: {exc}")
+        finally:
+            with self.lock:
+                self.peers.pop(idx, None)
+            if writer is not None:
+                writer.join(timeout=self.TIMEOUT)

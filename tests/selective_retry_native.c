@@ -128,8 +128,38 @@ static void moving_gap_fleet(void)
   }
 }
 
+static void stalled_sender(UINT64 recovery)
+{
+  /* The KVM run stalled at 60631 with 114 consecutive missing records. */
+  UINT64 base=60631ull,now=10000ull,last=0ull;
+  UINT32 attempts=0u;
+  reset();
+  while(now<120000000ull) {
+    UINT32 count=build(base,base+114ull,recovery,now);
+    if(State.Frames>=3ull) assert(count==1u && NcBatchWanted(Msg,0u));
+    else assert(count>0u && count<=114u);
+    attempts=NcSelectiveSent(&State,Msg,now);
+    last=now;
+    if(State.Frames>=3ull) {
+      assert(NcSelectiveProbeFresh(&State,base,now,2000000ull));
+      assert(!NcSelectiveProbeFresh(&State,base+1ull,now,2000000ull));
+    }
+    now+=NcSelectiveFrameGapUs(&State,base,0u,attempts);
+  }
+  assert(State.Frames<=70ull && State.Requested<=409ull);
+  assert(!NcSelectiveProbeFresh(&State,base,last+2000000ull,2000000ull));
+  assert(NcSelectiveFrameGapUs(&State,base+1ull,0u,0u)==2000u);
+  assert(build(base+1ull,base+114ull,0ull,now)==113u);
+  (void)NcSelectiveSent(&State,Msg,now);
+  assert(!NcSelectiveProbing(&State,base+1ull));
+  printf("STALLED_120S frames=%llu bits=%llu\n",
+      (unsigned long long)(State.Frames-1ull),(unsigned long long)(State.Requested-113ull));
+}
+
 int main(void)
 {
+  stalled_sender(0ull);
+  stalled_sender(60631ull+114ull);
   retained_and_unavailable();
   rolling_overlap();
   bounded_retry_and_promotion();
@@ -137,3 +167,4 @@ int main(void)
   puts("SELECTIVE_RETRY_PASS");
   return 0;
 }
+

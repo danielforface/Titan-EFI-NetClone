@@ -14866,6 +14866,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
      * miss, while a lost datagram can be repaired. Strict 2s bound. */
     if (RealStreamStarted && ExpectedImageBytes != 0ull && RecoveryHead<=ExpectedSeq &&
         NetCloneGetTimeUs() - LastRealProgressUs >= NC_TAIL_NACK_AFTER_US &&
+        !NcSelectiveProbeFresh(&gNcSelectiveRetry,ExpectedSeq,
+                               NetCloneGetTimeUs(),NC_TAIL_NACK_INTERVAL_US) &&
         (LastTailNackUs == 0ull ||
          NetCloneGetTimeUs() - LastTailNackUs >= NC_TAIL_NACK_INTERVAL_US))
     {
@@ -14989,7 +14991,8 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
                 gNcRxDiag.First,gNcRxDiag.Repeat,gNcRxDiag.MaxRun,
                 gNcRxDiag.WorkerGapUs,Pump.DrainGapUs);
           Print(L"CLIENT_REPAIR_TIMING_5S gapRttUs=%u attempts=%u retryUs=%u diskMode=%s overflow=%lu\n",
-              gNcBatchRttUs,gNcBatchAttempts,NcBatchRetryUs(gNcBatchRttUs,gNcBatchAttempts),
+              gNcBatchRttUs,gNcBatchAttempts,NcSelectiveFrameGapUs(&gNcSelectiveRetry,
+                  ExpectedSeq,gNcBatchRttUs,gNcBatchAttempts),
               AsyncDisk.BlockIo2!=NULL?L"ASYNC":L"SYNC",(UINT64)Tank.CriticalOverflow);
         }
       }
