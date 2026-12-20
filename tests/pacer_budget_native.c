@@ -139,6 +139,20 @@ static void measured_loss(void) {
   assert(!p.Cuts);
   NcRepairSample(&p,51000ull,384ull);
   assert(p.Cuts==1ull && p.MinIntervalUs>130u);
+  /* Sparse isolated gap, quick release only when the repair pipe
+   * has gone quiet. Dense loss retains the longer observation window. */
+  memset(&p,0,sizeof(p));
+  NcRepairSample(&p,1000ull,100000ull);
+  p.NewGaps=32ull;
+  NcRepairSample(&p,126000ull,101000ull);
+  assert(p.Cuts==1ull && p.MinIntervalUs==141u);
+  for(i=1;i<=6u;i++) {
+    p.Accepted++;
+    NcRepairSample(&p,126000ull+i*125000ull,101000ull+i*1000ull);
+  }
+  assert(p.Probes==0ull);
+  NcRepairSample(&p,1001000ull,108000ull);
+  assert(p.Probes==1ull && p.MinIntervalUs==123u);
   puts("NC_MEASURED_LOSS_SHARED_BUDGET_PASS");
 }
 int main(void) {

@@ -62,6 +62,26 @@ int main(void) {
   assert(burst==8u&&G.DelayUs==2000u);
   epoch(4000u,100ull,100u,20u,0u,26u);
   assert(burst==4u&&G.DelayUs==2000u&&G.DecisionReason==NC_GOV_REASON_ROLLBACK);
+  /* Healthy fast cohort, an advancing receiver with rising backlog,
+   * then a fast catch-up. The safety guard would hold at 32256. */
+  head=100000ull;nacks=0u;burst=16u;
+  NcGovInit(&G,1000u,4u,200u);
+  epoch(2000u,5000ull,8000u,10u,0u,4u);
+  assert(!G.CreditIntervalUs);
+  epoch(3000u,8000ull,12000u,10u,0u,4u);
+  assert(G.CreditIntervalUs==1000000u/(4000u+(32256u-12000u)/4u));
+  assert(G.CreditEpochs==1u);
+  epoch(4000u,18000ull,26000u,10u,0u,4u);
+  assert(G.CreditIntervalUs==1000000u/3750u && G.CreditPeakUs==G.CreditIntervalUs);
+  epoch(5000u,5000ull,100u,10u,0u,4u);
+  assert(!G.CreditIntervalUs && G.CreditEpochs==2u);
+  assert(!NcGovCreditUs(7168u,1000ull,900ull,50000ull));
+  assert(!NcGovCreditUs(7168u,1000ull,3000ull,0ull));
+  assert(NcGovCreditUs(7168u,2000ull,3200ull,1ull)==400u);
+  assert(NcGovCreditUs(7168u,2000ull,3200ull,77000ull)==13u);
+  NcGovInit(&G,0u,1u,200u);
+  assert(!G.CreditPeakUs && !G.CreditEpochs && !G.CreditIntervalUs);
+  puts("CREDIT_BEFORE_HARD_HOLD_PASS");
   puts("OBSERVED_PROBE_ROLLBACK_RETRY_PRESSURE_STALE_DEBT_PASS");
   return 0;
 }

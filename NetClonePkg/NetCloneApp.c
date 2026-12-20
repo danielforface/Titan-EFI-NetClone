@@ -4836,11 +4836,11 @@ STATIC EFI_STATUS NcTxPipeGuardReplay(
   UINT64 LastProgressUs=0ull,LastWorstExpected=0ull,LastWorstBytes=0ull,HoldStartUs=0ull;
   NC_RECOVERY_STATE Recovery;
   BOOLEAN EarlyHold=FALSE;
-  ZeroMem(&Recovery,sizeof(Recovery));
   if(C==NULL || C->Cache==NULL || C->Stats==NULL ||
      !C->Stats->McastSending ||
      (NextSeq % NC_REPLAY_CHECK_INTERVAL)!=0ull)
     return EFI_SUCCESS;
+  ZeroMem(&Recovery,sizeof(Recovery));
   if(C->Cache->Slots<=NC_REPLAY_RESERVE_SLOTS)
     return EFI_OUT_OF_RESOURCES;
   for(;;)
@@ -5842,6 +5842,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
           EffBurst = (UINTN)NcGovTuneBurst(&Stats->Governor, NowMs, (UINT32)EffBurst);
           NcRepairSample(&Stats->RepairPace,NetCloneGetTimeUs(),Seq);
           EffDelayUs=NcRepairDelay(&Stats->RepairPace,(UINT32)EffDelayUs,(UINT32)EffBurst);
+          EffDelayUs=NcGovMax((UINT32)EffDelayUs,Stats->Governor.CreditIntervalUs*(UINT32)EffBurst);
           Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
           Stats->McastLastDelayUs = (UINT32)EffDelayUs;
           Stats->McastLastBurst = (UINT32)EffBurst;
@@ -5995,6 +5996,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
             EffBurst = (UINTN)NcGovTuneBurst(&Stats->Governor, NowMs, (UINT32)EffBurst);
             NcRepairSample(&Stats->RepairPace,NetCloneGetTimeUs(),Seq);
             EffDelayUs=NcRepairDelay(&Stats->RepairPace,(UINT32)EffDelayUs,(UINT32)EffBurst);
+            EffDelayUs=NcGovMax((UINT32)EffDelayUs,Stats->Governor.CreditIntervalUs*(UINT32)EffBurst);
             Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
             Stats->McastLastDelayUs = (UINT32)EffDelayUs;
             Stats->McastLastBurst = (UINT32)EffBurst;
@@ -6057,6 +6059,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
               EffBurst = (UINTN)NcGovTuneBurst(&Stats->Governor, NowMs, (UINT32)EffBurst);
               NcRepairSample(&Stats->RepairPace,NetCloneGetTimeUs(),Seq);
               EffDelayUs=NcRepairDelay(&Stats->RepairPace,(UINT32)EffDelayUs,(UINT32)EffBurst);
+              EffDelayUs=NcGovMax((UINT32)EffDelayUs,Stats->Governor.CreditIntervalUs*(UINT32)EffBurst);
               Stats->FlowKbps = NcGovRateKbps((UINT32)EffDelayUs, (UINT32)EffBurst, NETCLONE_SEND_CHUNK_BYTES);
               Stats->McastLastDelayUs = (UINT32)EffDelayUs;
               Stats->McastLastBurst = (UINT32)EffBurst;
@@ -6248,6 +6251,8 @@ EndStreamSend:
     Print(L"REPAIR_PACE_RESULT forwardIssued=%lu repairsAccepted=%lu peakBatch=%u deferredCalls=%lu\n",
           Stats->Governor.StreamHead,Stats->RepairPace.Accepted,
           Stats->RepairPace.PeakBatch,Stats->RepairPace.DeferredCalls);
+    Print(L"REPLAY_CREDIT_RESULT activeEpochs=%u peakIntervalUs=%u finalIntervalUs=%u\n",
+          Stats->Governor.CreditEpochs,Stats->Governor.CreditPeakUs,Stats->Governor.CreditIntervalUs);
     Print(L"REPAIR_WINDOW_RESULT newGaps=%lu cuts=%lu probes=%lu peakIntervalUs=%u finalIntervalUs=%u\n",
           Stats->RepairPace.NewGaps,Stats->RepairPace.Cuts,Stats->RepairPace.Probes,
           Stats->RepairPace.PeakIntervalUs,Stats->RepairPace.MinIntervalUs);

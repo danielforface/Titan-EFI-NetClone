@@ -106,6 +106,7 @@ typedef struct {
   UINT64 ProbeBaseLag;
   UINT64 MinEpochProgress;
   UINT64 MaxReportLag;
+  UINT32 CreditIntervalUs,CreditPeakUs,CreditEpochs;
   UINT32 DecisionReason;
   BOOLEAN ProbeActive;
 } NC_GOV_STATE;
@@ -169,6 +170,7 @@ static inline void NcGovInit(NC_GOV_STATE *State, UINT32 NowMs,
   State->ProbeBaseDelay=0u;
   State->ProbeBaseBurst=State->ObservedBurst=4u;
   State->ProbeBaseLag=State->ProbeBaseProgress=State->MinEpochProgress=State->MaxReportLag=0ull;
+  State->CreditIntervalUs=State->CreditPeakUs=State->CreditEpochs=0u;
   State->DecisionReason=0u;
   State->ProbeActive=FALSE;
 }
@@ -373,6 +375,25 @@ static inline void NcGovObserveStream(NC_GOV_STATE *S,UINT64 Head,
   if(Head>=S->StreamHead)S->StreamHead=Head;
   S->ReplayBudget=ReplayBudget;
 }
+/* The independent replay guard stops new data at HALF the usable
+ * window. Waiting until a half-window of debt to react is too late.
+ * When a peer is falling behind, admit its measured rate plus at most
+ * one quarter of remaining credit per second. Above 3/8 let the peer
+ * drain 1/16 of its measured rate. Use each peer's own lag and service
+ * together, rather than pairing unrelated extrema from two stations.
+ * This extra pacing term expires every epoch, cannot exceed 400 us per
+ * record, and does not replace hard holds, stale-peer or pressure logic. */
+static inline UINT32 NcGovCreditUs(UINT32 Budget,UINT64 Previous,UINT64 Lag,
+                                    UINT64 Rate)
+{
+  UINT64 Limit,Us;
+  if(!Budget || !Rate || Lag<(UINT64)Budget/8ull ||
+     (Lag<(UINT64)Budget/4ull && Lag<=Previous))return 0u;
+  if(Lag>=(UINT64)Budget*3ull/8ull)Limit=Rate-Rate/16ull;
+  else Limit=Rate+((UINT64)Budget/2ull-Lag)/4ull;
+  Us=1000000ull/Limit;
+  return Us>400ull?400u:(UINT32)Us;
+}
 static inline UINT32 NcGovTuneObserved(NC_GOV_STATE *S,UINT32 NowMs)
 {
   UINT32 i,Elapsed=(UINT32)(NowMs-S->LastDecisionMs);
@@ -386,6 +407,7 @@ static inline UINT32 NcGovTuneObserved(NC_GOV_STATE *S,UINT32 NowMs)
      !(S->PeakBufferPct>=80u && S->DecisionReason!=NC_GOV_REASON_PRESSURE))
     return S->DelayUs;
   S->LastDecisionMs=NowMs;
+  S->CreditIntervalUs=0u;
   for(i=0u;i<NC_GOV_MAX_PEERS;i++)
   {
     NC_GOV_PEER *P=&S->Peers[i];
@@ -405,11 +427,18 @@ static inline UINT32 NcGovTuneObserved(NC_GOV_STATE *S,UINT32 NowMs)
     /* Normalize across delayed scheduling epochs. */
     Advance=Elapsed!=0u?Advance*1000ull/Elapsed:0ull;
     if(Advance<MinAdvance)MinAdvance=Advance;
+    if(P->EpochValid && Fresh)
+      S->CreditIntervalUs=NcGovMax(S->CreditIntervalUs,
+          NcGovCreditUs(S->ReplayBudget,P->PreviousEpochLag,Lag,Advance));
     P->EpochExpectedSeq=P->ExpectedSeq;
     P->PreviousEpochLag=Lag;
     P->EpochValid=TRUE;
   }
   if(MinAdvance==~0ull)MinAdvance=0ull;
+  if(S->CreditIntervalUs) {
+    S->CreditEpochs++;
+    S->CreditPeakUs=NcGovMax(S->CreditPeakUs,S->CreditIntervalUs);
+  }
   S->MinEpochProgress=MinAdvance;
   S->MaxReportLag=MaxLag;
   if(S->PeakBufferPct>=60u ||

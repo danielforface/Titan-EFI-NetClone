@@ -48,6 +48,17 @@ static inline void NcRepairSample(NC_REPAIR_PACE *P,UINT64 NowUs,UINT64 Head)
       if(P->MinIntervalUs>P->PeakIntervalUs)P->PeakIntervalUs=P->MinIntervalUs;
       P->Cuts++;
       P->LastCutUs=P->LastProbeUs=NowUs;
+    } else if(P->MinIntervalUs && !Gaps && P->Accepted==P->WindowRepairs &&
+              P->NewGaps<=Head/400ull && NowUs-P->LastCutUs>=750000ull &&
+              NowUs-P->LastProbeUs>=500000ull) {
+      /* An isolated burst in an otherwise clean stream must not buy
+       * several seconds of backoff. Release only the loss term when
+       * fewer than one in 400 records needed first-time repair.
+       * The receiver-credit bound and pressure governor still apply. */
+      P->MinIntervalUs-=(P->MinIntervalUs+7u)/8u;
+      if(P->MinIntervalUs<12u)P->MinIntervalUs=0u;
+      P->Probes++;
+      P->LastProbeUs=NowUs;
     } else if(P->MinIntervalUs && NowUs-P->LastCutUs>=2000000ull &&
               NowUs-P->LastProbeUs>=1000000ull) {
       /* A bounded probe recovers automatically. The independent
