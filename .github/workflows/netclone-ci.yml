@@ -255,7 +255,7 @@ jobs:
         with:
           name: Reference-362
       - name: Prepare paired QEMU guests
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf dosfstools mtools acl
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf dosfstools mtools
       - name: Compare the same 300 MiB source with a local Ethernet switch
         run: |
           python tools/compare_fanout.py --before Reference-362.efi --after NetCloneApp-CI.efi --clients ${{ matrix.clients }} --mib 300 --output evidence
@@ -264,13 +264,18 @@ jobs:
         run: |
           set -euo pipefail
           args=(tools/compare_fanout.py --before Reference-362.efi --after NetCloneApp-CI.efi --clients ${{ matrix.clients }} --mib 300 --accel kvm --output evidence/kvm)
-          if [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
-            python "${args[@]}"
-          elif [[ -c /dev/kvm && "$(stat -c %G /dev/kvm)" == kvm ]]; then
-            # Scope device access to this hosted user and restore the original ACL.
-            getfacl --absolute-names /dev/kvm > "$RUNNER_TEMP/kvm.acl"
-            trap 'sudo setfacl --restore="$RUNNER_TEMP/kvm.acl"' EXIT
-            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          if [[ -c /dev/kvm && "$(stat -c %G /dev/kvm)" == kvm ]]; then
+            # The node can be re-created as the first VM starts. A one-off
+            # device ACL did not cover later VM opens on the hosted runner.
+            runner="$(id -un)"
+            if ! id -nG "$runner" | tr ' ' '\n' | grep -qx kvm; then
+              sudo gpasswd -a "$runner" kvm
+              trap 'sudo gpasswd -d "$runner" kvm' EXIT
+            fi
+            # All guests inherit the same unprivileged KVM group.
+            printf -v launch '%q ' "$(command -v python)" "${args[@]}"
+            sg kvm -c "$launch"
+          elif [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
             python "${args[@]}"
           else
             echo 'KVM unavailable on this runner. TCG results only.' | tee evidence/kvm-unavailable.txt
