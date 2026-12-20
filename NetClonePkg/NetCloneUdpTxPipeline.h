@@ -363,7 +363,7 @@ STATIC EFI_STATUS NcTxPipeSubmit(NC_TX_PIPE *Q,UINT64 *Seq,
  * pump. At window=1 permit a repair to make progress; otherwise leave room
  * for forward traffic. Terminal repair errors remain retryable. */
 STATIC EFI_STATUS NcTxPipeTryRepair(NC_TX_PIPE *Q,UINT64 Seq,
-                                    CONST UINT8 *Packet,UINT32 Len)
+                                    CONST UINT8 *Packet,UINT32 Len,EFI_IPv4_ADDRESS Dst)
 {
   UINT32 Index;UINT64 Gen,Begin;
   NC_TX_PIPE_SLOT *P;EFI_STATUS S;
@@ -381,7 +381,8 @@ STATIC EFI_STATUS NcTxPipeTryRepair(NC_TX_PIPE *Q,UINT64 Seq,
   ZeroMem(&P->Session,sizeof(P->Session));
   P->Session.SourcePort=NETCLONE_UDP_PORT;
   P->Session.DestinationPort=NETCLONE_UDP_PORT;
-  P->Session.DestinationAddress=NetCloneStreamDestination();
+  /* Destination is slot-owned just like the immutable packet bytes. */
+  P->Session.DestinationAddress=Dst;
   ZeroMem(&P->Data,sizeof(P->Data));
   P->Data.UdpSessionData=&P->Session;P->Data.DataLength=Len;
   P->Data.FragmentCount=1u;P->Data.FragmentTable[0].FragmentBuffer=P->Packet;

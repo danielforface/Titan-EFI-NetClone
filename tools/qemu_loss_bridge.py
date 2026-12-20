@@ -1,6 +1,7 @@
 """Test-only Ethernet bridge for QEMU socket/TCP links.
 Drops a complete real-data suffix until the production sender advertises its
-exclusive sequence head, and drops the first EOF to each receiver.
+exclusive sequence head and drops the first EOF to each receiver, or
+withholds a burst from one receiver until a targeted replay is observed.
 No test fault hooks are compiled into the EFI.
 """
 import socket
@@ -37,9 +38,77 @@ class SilentSuffixFault:
             return False
         return True
 
+class IsolatedRepairFault:
+    """A burst lost only by VM 1. Observe real NCFB and the L2/L3 repair.
+
+    Keep the oldest hole open until a *later* lost record returns directly.
+    This excludes the existing periodic unicast of the oldest sequence.
+    The bridge never synthesizes receiver feedback or acknowledgment.
+    """
+    SERVER = bytes.fromhex("525400123401")
+    CLIENTS = (bytes.fromhex("525400123402"), bytes.fromhex("525400123403"))
+    GROUP = socket.inet_aton("239.0.0.1")
+    GROUP_MAC = bytes.fromhex("01005e000001")
+    FIRST, END = 2048, 2080
+
+    def __init__(self):
+        self.expected = {}
+        self.loss = {}
+        self.dropped = 0
+        self.repair = None
+
+    def allow(self, frame, dest):
+        if self.repair or len(frame) < 42 or frame[12:14] != b"\x08\x00":
+            return True
+        offset = 14 + (frame[14] & 15) * 4
+        if (frame[14] >> 4 != 4 or offset < 34 or len(frame) < offset + 8 or
+                frame[23] != 17 or int.from_bytes(frame[20:22], "big") & 0x3fff):
+            return True
+        src_port, dst_port, length = struct.unpack_from("!HHH", frame, offset)
+        if (src_port not in (9000, 9001) or length < 8 or offset + length > len(frame) or
+                offset + length != 14 + int.from_bytes(frame[16:18], "big")):
+            return True
+        src, dst = frame[6:12], frame[:6]
+        body = frame[offset + 8:offset + length]
+        if dest == 0 and src in self.CLIENTS and dst == self.SERVER and dst_port == 9001:
+            if src_port == 9000 and len(body) == 40 and body[:8] == b"NCFB\x00\x00\x00\x03":
+                self.expected[src] = (frame[26:30], struct.unpack_from("!Q", body, 8)[0])
+            return True
+        if dest != 1 or src != self.SERVER or dst_port != 9000 or len(body) <= 12:
+            return True
+        seq, size = struct.unpack_from("!QI", body)
+        if not (self.FIRST <= seq < self.END and 0 < size <= 1460 and size == len(body)-12):
+            return True
+        target_ip = frame[30:34]
+        if dst == self.GROUP_MAC and target_ip == self.GROUP:
+            self.loss.setdefault(seq, body)
+            self.dropped += 1
+            return False
+        if dst != self.CLIENTS[0]:
+            return True
+        laggard, healthy = (self.expected.get(mac) for mac in self.CLIENTS)
+        if (src_port == 9000 and laggard and healthy and target_ip == laggard[0] != healthy[0] and
+                len(self.loss) == self.END - self.FIRST and seq > self.FIRST and
+                laggard[1] <= self.FIRST and healthy[1] > seq and
+                body == self.loss.get(seq)):
+            self.repair = {
+                "seq": seq, "receiver_ip": socket.inet_ntoa(target_ip),
+                "receiver_expected": laggard[1], "healthy_expected": healthy[1],
+                "healthy_ip": socket.inet_ntoa(healthy[0]),
+            }
+            return True
+        self.dropped += 1
+        return False
+
+    def evidence(self):
+        return {"dropped": self.dropped, "distinct_multicast_lost": len(self.loss),
+                "expected_burst": self.END - self.FIRST,
+                "isolated_unicast": self.repair}
+
+
 class LossBridge:
-    def __init__(self, count):
-        self.fault = SilentSuffixFault()
+    def __init__(self, count, *, isolated=False):
+        self.fault = IsolatedRepairFault() if isolated else SilentSuffixFault()
         self.listeners = []
         self.peers = {}
         self.lock = threading.Lock()
@@ -125,5 +194,7 @@ class LossBridge:
             t.join(timeout=6)
 
     def evidence(self):
+        if isinstance(self.fault, IsolatedRepairFault):
+            return {**self.fault.evidence(), "error": self.error}
         return {"dropped": self.fault.dropped, "head_markers": self.fault.heads,
                 "eof_dropped": len(self.fault.eof_dropped), "error": self.error}

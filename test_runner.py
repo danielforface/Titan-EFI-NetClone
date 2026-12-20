@@ -745,7 +745,10 @@ def main() -> int:
     ap.add_argument("--async-client1", action="store_true", help="Opt client1 into firmware BlockIo2 (when supported)")
     ap.add_argument("--gui-probe", action="store_true", help="Open real GOP server cockpit, screenshot it, then return to CLI before cloning")
     ap.add_argument("--gui-monitor-port", type=int, default=5099)
-    ap.add_argument("--silent-suffix-fault", action="store_true", help="Test-only TCP Ethernet bridge: drop data suffix until recovery head; lose first EOF")
+    fault_modes = ap.add_mutually_exclusive_group()
+    fault_modes.add_argument("--isolated-repair-fault", action="store_true",
+                             help="Drop a RAW burst only on client1 until a targeted repair arrives")
+    fault_modes.add_argument("--silent-suffix-fault", action="store_true", help="Test-only TCP Ethernet bridge: drop data suffix until recovery head; lose first EOF")
     ap.add_argument(
         "--auto-enable-network-stack",
         action="store_true",
@@ -773,6 +776,10 @@ def main() -> int:
         raise FileNotFoundError("Missing disks. Run setup_env.py first.")
     if args.clients == 2 and not dest2_img.is_file():
         raise FileNotFoundError("Missing dest2.img for 2-client run. Re-run setup_env.py.")
+
+    if args.isolated_repair_fault and (args.clients != 2 or args.sparse_image or
+            args.indexed_image or source_img.stat().st_size < 64 * 1024 * 1024):
+        raise ValueError("isolated repair requires two clients and >=64MiB RAW")
 
     if args.sparse_image:
         import struct
@@ -897,11 +904,11 @@ def main() -> int:
         )
 
     loss_bridge = None
-    if args.silent_suffix_fault:
+    if args.silent_suffix_fault or args.isolated_repair_fault:
         if args.clients != 2 or source_img.stat().st_size < 64 * 1024 * 1024 or args.sparse_image:
             raise ValueError("silent suffix test requires two clients and >=64MiB RAW")
         from tools.qemu_loss_bridge import LossBridge
-        loss_bridge = LossBridge(3)
+        loss_bridge = LossBridge(3, isolated=args.isolated_repair_fault)
         for cmd, port in zip((server_cmd, client_cmd, client2_cmd), loss_bridge.ports):
             cmd[cmd.index("-netdev")+1] = f"socket,id=net0,connect=127.0.0.1:{port}"
 
@@ -1465,12 +1472,25 @@ def main() -> int:
         and all(station["flushed"] for station in fleet_ui["clients"].values())
     )
     fault_evidence = loss_bridge.evidence() if loss_bridge is not None else {}
-    fault_ok = loss_bridge is None or (
-        fault_evidence["dropped"] >= 256 and fault_evidence["head_markers"] > 0
-        and fault_evidence["eof_dropped"] == 2 and not fault_evidence["error"]
-        and "REPLAY_WINDOW_HOLD" in server_text
-        and "REPLAY_ACTIVE_RECOVERY" in server_text)
-    if loss_bridge is not None:
+    fault_ok = True
+    if args.isolated_repair_fault:
+        fault_ok = (
+            fault_evidence["distinct_multicast_lost"] == fault_evidence["expected_burst"]
+            and fault_evidence["isolated_unicast"] is not None
+            and not fault_evidence["error"]
+            and all("CLONING COMPLETE." in path.read_text(encoding="utf-8", errors="ignore")
+                    for path in contract_clients)
+            and "NETWORK_READBACK_MATCH_RECEIVED_BYTES" in firmware_client1
+            and "PROVISION_JOB_STAGED name=LAB-01" in firmware_client1
+            and "PROVISION_JOB_STAGED name=LAB-02" in forensic_logs
+        )
+        print("ISOLATED_REPAIR_QEMU_FAULT", fault_evidence, "pass", fault_ok, flush=True)
+    elif loss_bridge is not None:
+        fault_ok = (
+            fault_evidence["dropped"] >= 256 and fault_evidence["head_markers"] > 0
+            and fault_evidence["eof_dropped"] == 2 and not fault_evidence["error"]
+            and "REPLAY_WINDOW_HOLD" in server_text
+            and "REPLAY_ACTIVE_RECOVERY" in server_text)
         print("SILENT_SUFFIX_QEMU_FAULT", fault_evidence, "pass", fault_ok, flush=True)
     success = (
         fault_ok and (run_error is None) and integrity_ok and forensic_full_ok

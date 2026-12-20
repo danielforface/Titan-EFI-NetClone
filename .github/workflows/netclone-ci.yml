@@ -75,6 +75,10 @@ jobs:
           /tmp/netclone-group-repair
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/batch_repair_native.c -o /tmp/netclone-batch-repair
           /tmp/netclone-batch-repair
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/repair_route_native.c -o /tmp/netclone-repair-route
+          /tmp/netclone-repair-route
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/selective_retry_native.c -o /tmp/netclone-selective-retry
+          /tmp/netclone-selective-retry
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/tx_ledger_native.c -o /tmp/netclone-tx-ledger
           /tmp/netclone-tx-ledger
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/tx_pipeline_native.c -o /tmp/netclone-tx-pipeline
@@ -294,6 +298,50 @@ jobs:
         if: failure()
         with:
           name: NetClone-QEMU-Silent-Suffix-PCAP
+          path: /tmp/titan-bounded-pcap/
+          if-no-files-found: ignore
+          retention-days: 1
+
+
+  qemu-isolated-repair:
+    name: QEMU targeted repair to one lagging receiver
+    runs-on: ubuntu-24.04
+    needs: uefi-edk2-build
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetCloneApp-X64-UEFI
+          path: .
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+      - name: Drop a private burst and require direct cached data repair
+        run: |
+          cp NetCloneApp-CI.efi NetCloneApp.efi
+          python setup_env.py --source-mb 64 --dest-mb 64
+          python test_runner.py --no-build --clients 2 --timeout 360 --isolated-repair-fault
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NetClone-QEMU-Isolated-Repair
+          path: |
+            virtual_lab/report.json
+            virtual_lab/logs/*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Bound synthetic QEMU captures on failure
+        if: failure()
+        run: python tools/bounded_pcap.py virtual_lab/logs /tmp/titan-bounded-pcap
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: NetClone-QEMU-Isolated-Repair-PCAP
           path: /tmp/titan-bounded-pcap/
           if-no-files-found: ignore
           retention-days: 1

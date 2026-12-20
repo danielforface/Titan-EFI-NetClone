@@ -31,13 +31,14 @@ static inline UINT32 NcBatchRttUpdate(UINT32 Old,UINT32 Sample) {
 typedef struct {
   UINT64 Seq;
   UINT32 Key,LastMs;
-  UINT8 Pending,Sent,RecoveryAttempts;
+  UINT8 Pending,Sent,RecoveryAttempts,LastTargeted,SharedWaiter;
 } NC_BATCH_ENTRY;
 typedef struct {
   NC_BATCH_ENTRY Entry[NC_BATCH_QUEUE_SLOTS];
   UINT64 Queue[NC_BATCH_QUEUE_SLOTS];
   UINT32 Read,Write,Count,InFlight;
   UINT64 AsyncSent,AsyncFailed,AckedRequests;
+  UINT64 TargetedAttempts,StreamAttempts,TargetedFallbacks;
   UINT64 RecoveryFloor,RecoveryDeferred,RecoveryPruned;
   UINT32 RecoveryActive;
   UINT64 Frames,Queued,Coalesced,Full,Sent,Failed,Stale;
@@ -83,13 +84,32 @@ static inline int NcBatchOffer(NC_BATCH_QUEUE *Q,UINT64 Seq,UINT32 Key,UINT32 No
   NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
   if(!NcBatchRecoveryAllows(Q,Seq)){Q->RecoveryDeferred++;return 0;}
   if(E->Seq==Seq && (E->Pending || (E->Sent && ((UINT32)(Now-E->LastMs)<NcBatchCooldown(Q,E) || (UINT32)(Now-E->LastMs)>0x80000000u)))){
+    if(E->Pending==1u && E->Key!=Key)E->SharedWaiter=1u;
     Q->Coalesced++; return 0;
   }
   if(E->Pending || Q->Count>=NC_BATCH_QUEUE_SLOTS){Q->Full++;return -1;}
-  if(E->Seq!=Seq){E->Sent=0u;E->RecoveryAttempts=0u;}
+  if(E->Seq!=Seq){E->Sent=0u;E->RecoveryAttempts=0u;E->LastTargeted=0u;}
+  E->SharedWaiter=0u;
   E->Seq=Seq;E->Key=Key;E->Pending=1u;
   Q->Queue[Q->Write]=Seq;Q->Write=(Q->Write+1u)&(NC_BATCH_QUEUE_SLOTS-1u);
   Q->Count++;Q->Queued++;return 1;
+}
+/* If a targeted submission failed, or the receiver still asks after a
+ * successful local TX, try the original stream route on its next attempt.
+ * Backpressure (EFI_NOT_READY) never consumes an attempt. */
+static inline int NcBatchForceStream(const NC_BATCH_QUEUE *Q,UINT64 Seq) {
+  const NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
+  return E->Seq!=Seq || E->Pending!=1u || E->SharedWaiter || E->LastTargeted;
+}
+static inline void NcBatchRouteAttempt(NC_BATCH_QUEUE *Q,UINT64 Seq,int Targeted) {
+  NC_BATCH_ENTRY *E=&Q->Entry[(UINT32)Seq&(NC_BATCH_QUEUE_SLOTS-1u)];
+  if(E->Seq!=Seq || E->Pending!=1u)return;
+  if(Targeted)Q->TargetedAttempts++;
+  else {
+    if(E->LastTargeted)Q->TargetedFallbacks++;
+    Q->StreamAttempts++;
+  }
+  E->LastTargeted=(UINT8)(Targeted!=0);
 }
 static inline int NcBatchPop(NC_BATCH_QUEUE *Q,UINT64 *Seq,UINT32 *Key) {
   NC_BATCH_ENTRY *E;

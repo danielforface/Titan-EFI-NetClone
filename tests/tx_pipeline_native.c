@@ -85,6 +85,7 @@ static UINT32 PendingExpected[32];
 static UINT32 Count,PollCount,CancelCount,FailSubmit;
 static UINT8 Expected[128][NETCLONE_HEADER_SIZE+NETCLONE_SEND_CHUNK_BYTES];
 static UINT32 ExpectedLen[128];
+static EFI_IPv4_ADDRESS ExpectedDst[128];
 static UINT32 Accepted, BusyOnce, FailComplete, FailPoll;
 static UINT32 EventCount, EventFailAfter=1000u;
 static BOOLEAN HoldNotify;
@@ -123,6 +124,7 @@ static EFI_STATUS MockTransmit(EFI_UDP4_PROTOCOL *U,EFI_UDP4_COMPLETION_TOKEN *T
   assert(T->Packet.TxData->FragmentTable[0].FragmentLength==Length);
   assert(Length>=12 && Length<=sizeof(Expected[0]));
   memcpy(Expected[Accepted],T->Packet.TxData->FragmentTable[0].FragmentBuffer,Length);
+  ExpectedDst[Accepted]=T->Packet.TxData->UdpSessionData->DestinationAddress;
   ExpectedLen[Accepted]=Length;Accepted++;
   PendingExpected[Count]=Accepted-1;
   Pending[Count++]=T;
@@ -138,6 +140,8 @@ static EFI_STATUS MockPoll(EFI_UDP4_PROTOCOL *U){
   Count--;
   T=Pending[Count];Ev=(MOCK_EVENT *)T->Event;
   assert(T->Packet.TxData->DataLength==ExpectedLen[PendingExpected[Count]]);
+  assert(memcmp(&T->Packet.TxData->UdpSessionData->DestinationAddress,
+                &ExpectedDst[PendingExpected[Count]],sizeof(EFI_IPv4_ADDRESS))==0);
   assert(memcmp(T->Packet.TxData->FragmentTable[0].FragmentBuffer,
                 Expected[PendingExpected[Count]],ExpectedLen[PendingExpected[Count]])==0);
   T->Status=FailComplete?EFI_DEVICE_ERROR:EFI_SUCCESS;
@@ -238,20 +242,24 @@ int main(void){
   Reset();Seq=0;
   assert(NcTxPipeOpen(&U,&Q)==EFI_SUCCESS);
   {
+    EFI_IPv4_ADDRESS dst={{192,168,10,100}};
     UINT8 Wire[1472];UINT64 RSeq=700ull;UINT32 Key;
     memset(Wire,0x7e,sizeof(Wire));
     NetCloneStoreU64Be(Wire,RSeq);NetCloneStoreU32Be(Wire+8,1460u);
     assert(NcBatchOffer(&RepairQueue,RSeq,1u,10u)==1);
     assert(NcBatchPeek(&RepairQueue,&RSeq,&Key));
     BusyOnce=1;
-    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire))==EFI_NOT_READY);
+    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire),dst)==EFI_NOT_READY);
     assert(Q->Ledger.Active==0u&&RepairQueue.Count==1u);
-    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire))==EFI_SUCCESS);
+    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire),dst)==EFI_SUCCESS);
     assert(NcBatchPop(&RepairQueue,&RSeq,&Key));NcBatchFlight(&RepairQueue,RSeq);
+    assert(memcmp(&ExpectedDst[0],&dst,sizeof(dst))==0);
+    dst.Addr[3]=101u;
     memset(Wire,0xcc,sizeof(Wire)); /* firmware owns a private copy */
     assert(NcBatchOffer(&RepairQueue,RSeq,2u,11u)==0);
     assert(NcTxPipeSubmit(Q,&Seq,Payload,16u)==EFI_SUCCESS);
     assert(Seq==1ull&&Q->Submitted==1ull&&Q->RepairSubmitted==1ull);
+    assert(ExpectedDst[1].Addr[0]==239u);
     assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
     assert(Stats.McastBytesSent==16u&&Stats.McastPacketsSent==1u);
     assert(Stats.NackRetxTx==1u&&RepairQueue.InFlight==0u&&RepairQueue.AsyncSent==1u);
@@ -262,7 +270,7 @@ int main(void){
   {
     UINT8 Wire[12]={0};UINT64 RSeq=701ull;UINT32 Key;
     assert(NcBatchOffer(&RepairQueue,RSeq,1u,10u)==1);
-    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire))==EFI_SUCCESS);
+    assert(NcTxPipeTryRepair(Q,RSeq,Wire,sizeof(Wire),NetCloneStreamDestination())==EFI_SUCCESS);
     assert(NcBatchPop(&RepairQueue,&RSeq,&Key));NcBatchFlight(&RepairQueue,RSeq);
     assert(NcTxPipeClose(&Q,TRUE)==EFI_SUCCESS);
     assert(RepairQueue.AsyncFailed==1u&&RepairQueue.InFlight==0u&&Stats.NackRetxFail==1u);
