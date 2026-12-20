@@ -17,6 +17,14 @@ class TestFleetProgress(unittest.TestCase):
         self.assertIn("gNetCloneClientNackRequests, BytesWritten, 0u", C)
         self.assertIn("BytesWritten, NC_PROGRESS_FLUSHED", C)
 
+    def test_final_frontier_does_not_earn_flush_or_scheduled_bytes(self):
+        eof=C[C.index("if (!NcStreamEofHasExactLength("):C.index("End of stream received.")]
+        self.assertLess(eof.index("STREAM_LENGTH_MISMATCH"),eof.index("EFI_STATUS Frontier="))
+        self.assertIn("gNetCloneClientNackRequests,BytesWritten,0u", eof)
+        self.assertNotIn("NC_PROGRESS_FLUSHED", eof)
+        self.assertIn("V.RetxPackets=S->JobDataRepairs", C)
+        self.assertIn("JOB_FLUSH_RESULT", C)
+
     def test_server_validates_and_keeps_v1_compatibility(self):
         self.assertIn("CopyLen == NC_GOV_FEEDBACK_BYTES || CopyLen == NC_PROGRESS_V2_BYTES", C)
         self.assertIn("SwapBytes32(VerBe) == NC_GOV_FEEDBACK_VERSION", C)

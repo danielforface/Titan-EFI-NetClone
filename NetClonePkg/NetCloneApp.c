@@ -409,6 +409,8 @@ typedef struct
   UINT64 NackCacheHit;
   UINT64 NackCacheMiss;
   UINT64 NackRetxTx;
+  UINT64 JobDataRepairs,JobFirstSendUs,JobLastFlushUs;
+  UINT32 JobGoodputKiBps;
   UINT64 NackRetxFail;
   UINT64 NackSuppressed;
   UINT64 FlowFeedbackReports;
@@ -633,15 +635,18 @@ STATIC VOID NetCloneServerDashboardRender(
         S->PreflightActive ? L"HASHING" : (S->McastSending ? L"SENDING" : L"IDLE"),
         S->McastBytesSent >> 20, S->McastZeroBytesElided >> 20,
         S->McastLastDelayUs, S->McastLastBurst);
-  Print(L"FLOW %u kb/s  feedback=%u/%u  worst RAM=%u%%  stale=%u\n",
+  if(!S->McastSending && !S->PreflightActive && S->JobLastFlushUs && !EFI_ERROR(S->McastLastStatus))
+    Print(L"LAST JOB avg=%u KiB/s to flush   data repairs=%lu   requests=%lu\n",
+          S->JobGoodputKiBps,S->JobDataRepairs,S->NackRx);
+  else Print(L"PACER %u kb/s  feedback=%u/%u  worst RAM=%u%%  stale=%u\n",
         S->FlowKbps, S->Governor.ReportingClients,
         S->Governor.ExpectedClients, S->Governor.PeakBufferPct,
         S->Governor.StaleClients);
   if(S->McastSends!=0ull && !S->McastSending && EFI_ERROR(S->McastLastStatus))
     Print(L"STREAM FAILED status=%r; receiver disk writes UNCONFIRMED\n", S->McastLastStatus);
-  Print(L"REPAIR rx=%lu hit=%lu miss=%lu retry=%lu drop=%lu\n",
+  Print(L"REPAIR rx=%lu hit=%lu miss=%lu dataTx=%lu dedup=%lu\n",
         S->NackRx, S->NackCacheHit, S->NackCacheMiss,
-        S->NackRetxTx, S->NackSuppressed);
+        S->JobDataRepairs, S->NackSuppressed);
   if (ImgPath != NULL)
   {
     Print(L"Image: %s\n", ImgPath);
@@ -923,7 +928,7 @@ STATIC EFI_STATUS NcGuiRenderServer(CONST NETCLONE_SERVER_STATS *S)
   V.ZeroSavedBytes=S->McastZeroBytesElided;
   V.NackRequests=S->NackRx;
   V.NackCacheMiss=S->NackCacheMiss;
-  V.RetxPackets=S->NackRetxTx;
+  V.RetxPackets=S->JobDataRepairs;
   V.DhcpOffers=S->DhcpOfferTx;
   V.DhcpRequests=S->DhcpRx;
   V.ProxyRequests=S->ProxyRx;
@@ -1791,6 +1796,8 @@ STATIC VOID NcServerServiceBatch(EFI_UDP4_PROTOCOL *TxUdp4,
     else
     {
       Stats->NackRetxTx++;
+      if(NcBatchDataRecord(Cache->Packets+Slot*(UINTN)NETCLONE_PACKET_MAX))
+        Stats->JobDataRepairs++;
       Accepted++;
       NcRepairPaceAccepted(&Stats->RepairPace,Accepted,gNcBatchRepair->RecoveryActive);
     }
@@ -2216,6 +2223,8 @@ STATIC VOID NetCloneServerServeNacks(
               if (RetxOk)
               {
                 Stats->NackRetxTx++;
+                if(Stats->McastSending && NcBatchDataRecord(Cache->Packets+Slot*(UINTN)NETCLONE_PACKET_MAX))
+                  Stats->JobDataRepairs++;
               }
               else
               {
@@ -4799,7 +4808,12 @@ STATIC VOID NcRecoveryDrive(NC_TX_PIPE_SERVICE_CONTEXT *C,NC_RECOVERY_STATE *R,
        C->Cache->Lens[Slot]<=NETCLONE_PACKET_MAX &&
        !EFI_ERROR(NetCloneUdp4SendBlockingFrom(C->Udp4,NETCLONE_UDP_PORT,Ip,
              NETCLONE_UDP_PORT,C->Cache->Packets+Slot*(UINTN)NETCLONE_PACKET_MAX,
-             C->Cache->Lens[Slot])))R->Unicasts++;
+             C->Cache->Lens[Slot])))
+    {
+      R->Unicasts++;
+      if(NcBatchDataRecord(C->Cache->Packets+Slot*(UINTN)NETCLONE_PACKET_MAX))
+        C->Stats->JobDataRepairs++;
+    }
   }
 }
 STATIC VOID NcReplayAccountHold(NETCLONE_SERVER_STATS *Stats,
@@ -4956,6 +4970,9 @@ STATIC EFI_STATUS NetCloneUdp4SendPacket(
                              PayloadSize == NC_STREAM_ZERO_1M_MARKER);
   if (Udp4 == NULL || TxEvent == NULL || TxCtx == NULL || InOutSeq == NULL)
     return EFI_INVALID_PARAMETER;
+  if(*InOutSeq==0ull && gServerStats!=NULL && gServerStats->McastSending &&
+     !gServerStats->JobFirstSendUs && PayloadSize!=0u)
+    gServerStats->JobFirstSendUs=NetCloneGetTimeUs();
   if(gNcActiveTxPipe!=NULL)
   {
     return NcTxPipeSubmit(gNcActiveTxPipe,InOutSeq,Payload,PayloadSize);
@@ -5653,6 +5670,13 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
       goto EndStreamSend;
     }
     Stats->McastSends++;
+    /* Job meters must not inherit calibration or a preceding deployment. */
+    Stats->JobDataRepairs=Stats->JobFirstSendUs=Stats->JobLastFlushUs=0ull;
+    Stats->JobGoodputKiBps=0u;
+    Stats->NackRx=Stats->NackCacheHit=Stats->NackCacheMiss=0ull;
+    Stats->NackRetxTx=Stats->NackRetxFail=Stats->NackSuppressed=0ull;
+    Stats->McastPacketsSent=Stats->McastBytesSent=Stats->McastZeroBytesElided=0ull;
+    Stats->LastNacksPerSec=Stats->LastRepairsPerSec=Stats->LastCacheMissPerSec=0u;
     Stats->McastSending = TRUE;
     NcGroupRepairInit(&gNcGroupRepair);
     NcPerfReset(&Stats->Perf);
@@ -6140,6 +6164,7 @@ STATIC EFI_STATUS NetCloneSendImageFileMulticast(
         if(EFI_ERROR(EofStatus)){Status=EofStatus;break;}
         if (NetCloneCohortFullyFlushed(Stats))
         {
+          Stats->JobLastFlushUs=NetCloneGetTimeUs();
           Print(L"COHORT_FLUSHED: all %u receivers committed and flushed\n",
                 Stats->AuthorizedCount);
           break;
@@ -6247,6 +6272,15 @@ EndStreamSend:
     }
     Stats->McastSending = FALSE;
     Stats->McastLastStatus = Status;
+    if(!EFI_ERROR(Status) && Stats->JobFirstSendUs &&
+       Stats->JobLastFlushUs>Stats->JobFirstSendUs)
+    {
+      UINT64 Elapsed=Stats->JobLastFlushUs-Stats->JobFirstSendUs;
+      Stats->JobGoodputKiBps=NcFastpathMeasuredKiBps(ExpandedImageBytes,Elapsed);
+      Print(L"JOB_FLUSH_RESULT peers=%u imageBytes=%lu sendToFlushUs=%lu imageKiBs=%u dataRepairTx=%lu nackRequests=%lu\n",
+            Stats->AuthorizedCount,ExpandedImageBytes,Elapsed,Stats->JobGoodputKiBps,
+            Stats->JobDataRepairs,Stats->NackRx);
+    }
     Print(L"SERVER_UI_RESULT cliFrames=%lu cliUs=%lu gopFrames=%lu gopUs=%lu diagSamples=%lu diagUs=%lu\n",
           Stats->HotpathCliFrames,Stats->HotpathCliUs,
           Stats->HotpathGuiFrames,Stats->HotpathGuiUs,
@@ -15400,6 +15434,16 @@ STATIC EFI_STATUS NetCloneRun(IN EFI_HANDLE DiskHandle, IN EFI_BLOCK_IO_PROTOCOL
             Print(L"STREAM_LENGTH_MISMATCH expected=%lu scheduled=%lu pending=%u\n",
                   ExpectedImageBytes, BytesScheduled, (UINT32)DiskOffset);
             goto ExitRun;
+          }
+          /* All data are contiguous, but the last staged bytes may still
+           * be in RAM. Publish only the receive frontier, no durable flag.
+           * An unanswered final disk flush must still fail on the server. */
+          if(RealStreamStarted)
+          {
+            EFI_STATUS Frontier=NetCloneClientSendFeedback(Udp4,ExpectedSeq,0u,
+                gNetCloneClientNackRequests,BytesWritten,0u);
+            if(EFI_ERROR(Frontier))
+              Print(L"CLIENT_FRONTIER_SEND_ERROR=%r\n",Frontier);
           }
           Print(L"\nEnd of stream received.\n");
           Status = EFI_SUCCESS;

@@ -51,6 +51,7 @@ class Switch:
         self.n = n
         self.size = size
         self.first = self.eof = None
+        self.eof_seq = None
         self.flush = {}
         self.counts = Counter()
         self.clients = {mac(i): i for i in range(1, n+1)}
@@ -81,6 +82,7 @@ class Switch:
                 self.counts["data_bytes_including_repeats"] += raw
             if raw == 0 and size == 12 and self.first is not None and self.eof is None:
                 self.eof = time.monotonic()
+                self.eof_seq = seq
         elif port == 9001 and dest == 0 and src in self.clients:
             tag = frame[start:start+4]
             if tag == b"NCFB" and size in (36, 40):
@@ -101,7 +103,11 @@ class Switch:
         last = max(delays.values())
         check(last > 0 and self.counts["data_bytes_including_repeats"] >= self.size,
               "Incomplete stream observations")
+        frames = self.counts["multicast_data"] + self.counts["direct_data"]
+        check(0 < self.eof_seq <= frames, "invalid RAW sequence span")
         return dict(counters=self.counts, first_data_to_first_eof_s=self.eof-self.first,
+                    forward_records=self.eof_seq, repeated_data=frames-self.eof_seq,
+                    repeated_bytes=self.counts["data_bytes_including_repeats"]-self.size,
                     first_data_to_flush_s=delays, first_data_to_last_flush_s=last,
                     source_mib_per_s_to_last_flush=self.size/MIB/last)
 
@@ -182,7 +188,7 @@ def key(guest, marker, value, timeout=90):
     t._send_keys(sock, value)
 
 
-def drive(guests, source, link, timeout):
+def drive(guests, source, link, timeout, output):
     server, *clients = guests
     n = len(clients)
     key(server, "Choice (1-6):", "4")
@@ -221,9 +227,11 @@ def drive(guests, source, link, timeout):
                 t._tail_has(server[1], "TX_PIPE_RESULT") and
                 all(t._tail_has(stats, f"PROVISION_JOB_STAGED name=LAB-{i:02d}")
                     for i, (_, stats) in enumerate(clients, 1))):
-            # Let the final dashboard and serial output drain after staging.
-            time.sleep(1)
-            return time.monotonic()-start
+            # Wait for all named receipts on disk, even with a slow UART.
+            text = (output/"server_log.txt").read_text(errors="replace")
+            ips = set(re.findall(r"READY_REGISTERED (\d+\.\d+\.\d+\.\d+)", text))
+            if len(ips) == n and all(t._fleet_station_progress(text, ip)["flushed"] for ip in ips):
+                return time.monotonic()-start
         time.sleep(0.2)
     raise TimeoutError(f"Did not observe completion in {timeout}s")
 
@@ -299,14 +307,16 @@ def trial(work, output, binary, source, digest, n, timeout):
         stack.callback(link.close)
         guests = [spawn(stack, work, output, fw, link, i, disks[i], boots[i])
                   for i in range(n+1)]
-        wall = drive(guests, source, link, timeout)
+        wall = drive(guests, source, link, timeout, output)
         check(not link.error, f"switch failure {link.error}")
     hashes = [t._sha256(path) for path in disks[1:]]
     check(len(hashes) == n and all(h == digest for h in hashes), f"target mismatch: {hashes}")
     stations = validate(output, n, size, digest)
+    tx = re.search(r"(?m)^TX_PIPE_RESULT submitted=(\d+) ", (output/"server_log.txt").read_text(errors="replace"))
+    check(tx and int(tx[1]) == sw.eof_seq+1, "forward and EOF ledgers disagree")
     case = dict(success=True, clients=n, bytes=size, seed=12345, source_sha256=digest,
                 binary_sha256=t._sha256(binary), destination_sha256=hashes, stations=stations,
-                send_key_to_staged_plus_drain_s=wall, host_switch=sw.result())
+                send_key_to_staged_and_dashboard_s=wall, host_switch=sw.result())
     (output / "case.json").write_text(json.dumps(case, indent=2))
     print("FANOUT_PASS", output.name, json.dumps(case), flush=True)
     return case

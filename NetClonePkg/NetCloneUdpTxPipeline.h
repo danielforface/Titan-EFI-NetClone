@@ -174,7 +174,13 @@ STATIC EFI_STATUS NcTxPipePump(NC_TX_PIPE *Q)
       else {Q->RepairFailed++;if(NcTxPipeRetryable(Done))NcTxWindowNotReady(&Q->Window);}
       if(gNcBatchRepair!=NULL)NcBatchDone(gNcBatchRepair,P->Sequence,(UINT32)(NetCloneGetTimeUs()/1000ull),!EFI_ERROR(Done));
       if(gServerStats && gServerStats->McastSending)
-      {if(EFI_ERROR(Done))gServerStats->NackRetxFail++;else gServerStats->NackRetxTx++;}
+      {
+        if(EFI_ERROR(Done))gServerStats->NackRetxFail++;
+        else {
+          gServerStats->NackRetxTx++;
+          if(NcBatchDataRecord(P->Packet))gServerStats->JobDataRepairs++;
+        }
+      }
       P->InFlight=FALSE;
       continue;
     }

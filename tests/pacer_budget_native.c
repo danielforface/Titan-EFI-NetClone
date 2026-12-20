@@ -132,6 +132,13 @@ static void measured_loss(void) {
   p.NewGaps+=1000ull;
   NcRepairSample(&p,now+2000000ull,head+2000ull);
   assert(p.Cuts==1ull);
+  memset(&p,0,sizeof(p));
+  NcRepairSample(&p,1000ull,0ull);
+  p.NewGaps=32ull;
+  NcRepairSample(&p,50999ull,384ull);
+  assert(!p.Cuts);
+  NcRepairSample(&p,51000ull,384ull);
+  assert(p.Cuts==1ull && p.MinIntervalUs>130u);
   puts("NC_MEASURED_LOSS_SHARED_BUDGET_PASS");
 }
 int main(void) {

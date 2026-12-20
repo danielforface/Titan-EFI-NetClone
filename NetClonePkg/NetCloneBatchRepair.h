@@ -43,6 +43,11 @@ typedef struct {
   UINT32 RecoveryActive;
   UINT64 Frames,Queued,Coalesced,Full,Sent,Failed,Stale;
 } NC_BATCH_QUEUE;
+/* The cached 12-byte wire header stores length or sparse token at +8.
+ * A zero field is a repeated EOF. A sequenced zero-run is image data. */
+static inline int NcBatchDataRecord(const UINT8 *Packet) {
+  return (Packet[8]|Packet[9]|Packet[10]|Packet[11])!=0;
+}
 static inline void NcBatchEncode(UINT8 *M,UINT64 Base) {
   UINT32 I;
   M[0]=0x4e; M[1]=0x43; M[2]=0x42; M[3]=0x4d;

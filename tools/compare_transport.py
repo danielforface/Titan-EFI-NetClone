@@ -36,6 +36,8 @@ def trial(folder, binary, n, mib, results):
     digest = sha(source)
     assert source.stat().st_size == mib * 1048576
     assert digest == sha(lab / 'vmfs/server/source.img')
+    if mib == 300:
+        assert digest == '4a5ee1b1927913fed2e283078aa9efe6d6e41300c598b61a9877f30165a5b9ca'
     print('AB_INPUT', results.name, n, mib, digest, sha(binary), flush=True)
     status = run('test_runner.py', '--no-build', '--clients', n, '--timeout', 600, strict=False)
     for p in [lab / 'report.json', *logs.glob('*.txt')]:
@@ -51,6 +53,8 @@ def trial(folder, binary, n, mib, results):
         '--clients', n, '--bytes', source.stat().st_size)
     if n == 1:
         run('tools/solo_pcap.py', logs, '--output', results / 'solo.json')
+    packets = json.loads((results / 'packets.json').read_bytes())
+    assert packets['status'] == 'TIMED' and packets['capture_complete']
     assert status == 0 and report['success'] and report['integrity']['match_all'], results
     i = report['integrity']
     assert i['source_sha256'] == digest == i['firmware_expanded_source_sha256']
@@ -63,6 +67,9 @@ def trial(folder, binary, n, mib, results):
         assert matches, marker
         counts[marker] = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', matches[-1])}
     assert counts['TX_PIPE_RESULT']['submitted'] == counts['TX_PIPE_RESULT']['completed']
+    assert counts['TX_PIPE_RESULT']['completed'] == packets['server']['eof_sequence'] + 1
+    repair = counts['TX_REPAIR_PIPE_RESULT']
+    assert repair['submitted'] == repair['completed']+repair['failed']
     data = dict(binary_sha256=sha(binary), source_sha256=digest, mib=mib, clients=n,
                 verified=True, counts=counts)
     (results / 'case.json').write_text(json.dumps(data, indent=2))
@@ -77,12 +84,16 @@ def main():
     p.add_argument('--clients', type=int, required=True, choices=[1, 2])
     p.add_argument('--mib', type=int, default=300, choices=[24, 64, 300])
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--order', choices=('AB','BA'), default='AB')
     a = p.parse_args()
     out = a.output.resolve()
     assert sha(a.before) != sha(a.after), 'identical builds'
     digests = []
     failures = []
-    for label, binary in [('before', a.before), ('after', a.after)]:
+    pair = [('before', a.before), ('after', a.after)]
+    if a.order == 'BA':
+        pair.reverse()
+    for label, binary in pair:
         try:
             with tempfile.TemporaryDirectory(prefix='titan-ab-') as work:
                 digests.append(trial(Path(work), binary, a.clients, a.mib, out / label))

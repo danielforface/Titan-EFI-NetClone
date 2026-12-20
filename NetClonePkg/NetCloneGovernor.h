@@ -294,7 +294,10 @@ static inline BOOLEAN NcGovWriteProgress(NC_GOV_STATE *S, UINT32 Key,
   UINT32 Elapsed;
   if (P == 0 || (Flags & ~1u) != 0u)
     return FALSE;
-  if (P->HasWriteProgress && Bytes < P->CommittedBytes)
+  /* A delayed frontier may have the same byte count as a receipt.
+   * Keep durability monotonic within this job, including reordered UDP. */
+  if (P->HasWriteProgress && (Bytes < P->CommittedBytes ||
+      (P->ProgressFlags==1u && Flags!=1u)))
     return FALSE;
   /* Disk commits arrive in large bursts. At 20+ reports/s the last
    * packet delta alone alternates between zero and a fictitious peak.

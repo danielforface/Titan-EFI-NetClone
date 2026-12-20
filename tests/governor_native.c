@@ -140,6 +140,9 @@ static void verify_disk_rate_independent_of_feedback(void) {
     assert(!NcGovWriteProgress(&G,1u,start+2400u,1ull,0));
     assert(NcGovWriteProgress(&G,1u,start+3000u,p->CommittedBytes,1u));
     assert(p->WriteRateKiBps==0u && p->ProgressFlags==1u);
+    assert(!NcGovWriteProgress(&G,1u,start+3010u,p->CommittedBytes,0u));
+    assert(p->ProgressFlags==1u);
+    assert(NcGovWriteProgress(&G,1u,start+3020u,p->CommittedBytes,1u));
   }
 }
 

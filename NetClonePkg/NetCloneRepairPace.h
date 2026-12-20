@@ -25,7 +25,11 @@ static inline void NcRepairSample(NC_REPAIR_PACE *P,UINT64 NowUs,UINT64 Head)
 {
   UINT64 Dt=NowUs-P->WindowStartUs,Data,Frames,Gaps;
   UINT32 Sample,Step;
-  if(P->WindowStartUs && Dt<125000ull)return;
+  /* A dense first burst need not wait 2.5 heartbeats. Retain the
+   * full observation epoch for sparse damage and all upward probes. */
+  if(P->WindowStartUs && Dt<125000ull &&
+     (Dt<50000ull || P->NewGaps-P->WindowGaps<16ull ||
+      (P->NewGaps-P->WindowGaps)*25ull<Head-P->WindowHead))return;
   Data=Head-P->WindowHead;
   Frames=Data+P->Accepted-P->WindowRepairs;
   Gaps=P->NewGaps-P->WindowGaps;

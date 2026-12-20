@@ -200,7 +200,7 @@ jobs:
 
   paired-raw:
     if: github.event.pull_request.number == 1 || github.event_name == 'workflow_dispatch'
-    name: Paired 300 MiB RAW (${{ matrix.clients }} receivers)
+    name: Paired 300 MiB RAW (${{ matrix.clients }} receivers, ${{ matrix.order }})
     runs-on: ubuntu-24.04
     needs: uefi-edk2-build
     timeout-minutes: 26
@@ -208,6 +208,7 @@ jobs:
       fail-fast: false
       matrix:
         clients: [1, 2]
+        order: [AB, BA]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -223,11 +224,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf
       - name: Compare the same 300 MiB source on clean targets on this runner
         run: |
-          python tools/compare_transport.py --before Reference-362.efi --after NetCloneApp-CI.efi --clients ${{ matrix.clients }} --mib 300 --output evidence
+          python tools/compare_transport.py --before Reference-362.efi --after NetCloneApp-CI.efi --clients ${{ matrix.clients }} --order ${{ matrix.order }} --mib 300 --output evidence
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Paired-300MiB-${{ matrix.clients }}
+          name: Paired-300MiB-${{ matrix.order }}-${{ matrix.clients }}
           path: evidence/
           retention-days: 14
           if-no-files-found: error

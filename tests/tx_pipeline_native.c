@@ -73,7 +73,7 @@ typedef struct { void (*Cb)(EFI_EVENT,VOID *);VOID *Ctx; } MOCK_EVENT;
 static MOCK_BS *gBS;
 typedef struct {
   BOOLEAN McastSending;
-  UINT64 McastPacketsSent,McastBytesSent,NackRetxFail,NackRetxTx;
+  UINT64 McastPacketsSent,McastBytesSent,NackRetxFail,NackRetxTx,JobDataRepairs;
   UINT64 HotpathTxCount,HotpathTxWaitUs,HotpathTxPeakUs,HotpathTxNotReady;
   UINT64 TxApiSubmitUs,TxApiSubmitCalls,TxApiSubmitPeakUs,TxApiPollUs,TxApiPollCalls;
 } MOCK_STATS;
@@ -306,6 +306,7 @@ int main(void){
     assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
     assert(Stats.McastBytesSent==16u&&Stats.McastPacketsSent==1u);
     assert(Stats.NackRetxTx==1u&&RepairQueue.InFlight==0u&&RepairQueue.AsyncSent==1u);
+    assert(Stats.JobDataRepairs==1u);
     assert(Expected[0][12]==0x7e);
   }
   Reset();Seq=0;
@@ -360,6 +361,9 @@ int main(void){
     assert(Q->MaxInflight==1u && Q->PeakScans==1u);
     assert(NcTxPipeClose(&Q,FALSE)==EFI_SUCCESS);
     assert(Stats.McastBytesSent==16u && Stats.NackRetxTx==1u && EventCount==0u);
+    assert(!Stats.JobDataRepairs);
+    NetCloneStoreU32Be(Wire+8,NC_STREAM_ZERO_1M_MARKER);
+    assert(NcBatchDataRecord(Wire));
   }
   puts("FORWARD_TX_RETRY_IMMUTABLE_EXACT_ACCOUNTING_AND_ABORT_PASS");
   puts("SHARED_TX_REPAIR_OWNERSHIP_BACKPRESSURE_CANCEL_PASS");
