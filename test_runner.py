@@ -597,6 +597,36 @@ def _send_keys(sock: socket.socket, text: str) -> None:
     sock.sendall(text.encode("utf-8", errors="ignore"))
 
 
+def _leave_gop(sock: socket.socket, stats: dict, timeout_s: float) -> float:
+    """Require a new console transition, never a previous wizard's exit."""
+    # The probes run during preflight, long before the 256 KiB tail fills.
+    # Reject truncated history rather than accepting an old/replayed marker.
+    before = stats.get("tail", b"")
+    _send_keys(sock, "g")
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        tail = stats.get("tail", b"")
+        if not tail.startswith(before):
+            raise RuntimeError("Serial history rolled during GOP transition")
+        new = tail[len(before):]
+        fallback = new.find(b"TITAN / CONSOLE (explicit G fallback)")
+        # NcUiShowRecentLog may replay an earlier GUI_EXIT_CONSOLE.
+        end_log = new.find(b"Choose an option from the last prompt.", max(fallback, 0))
+        if fallback >= 0 and end_log >= 0 and b"GUI_EXIT_CONSOLE" in new[end_log:]:
+            # NcUiToggleGraphics ignores a second G for 350 ms. Measure
+            # from the guest's acknowledgement, not host key injection.
+            return time.monotonic() + 0.350 + 0.150
+        time.sleep(0.05)
+    raise TimeoutError("Missing fresh GOP -> console acknowledgement")
+
+
+def _enter_gop_after_exit(sock: socket.socket, earliest: float) -> None:
+    remaining = earliest - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
+    _send_keys(sock, "g")
+
+
 def _fleet_station_progress(server_text: str, ip: str) -> dict:
     """Accept only named firmware rows matching a registered NCNM identity."""
     names = set(re.findall(
@@ -1040,8 +1070,7 @@ def main() -> int:
                 if pixels_different<10000:
                     raise RuntimeError("Role -> verification produced no distinct graphical screen")
                 print(f"[qemu] GUI CONTINUITY PASS: {pixels_different} changed framebuffer bytes, no CLI handoff",flush=True)
-                _send_keys(client1_sock,"g")
-                _wait_tail(client1_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
+                client_next_g = _leave_gop(client1_sock, client1_stats, timeout_s=15)
                 print("[qemu] PXE GOP -> CONSOLE PASS: G is explicit and consumed",flush=True)
             if args.clients == 2:
                 _wait_tail(client2_stats, "Choice (1-6):", timeout_s=45)
@@ -1095,7 +1124,7 @@ def main() -> int:
             if args.gui_probe:
                 # An unknown physical disk is RED and write-disabled in GOP.
                 # G is required to expose the true UEFI device path first.
-                _send_keys(client1_sock,"g")
+                _enter_gop_after_exit(client1_sock, client_next_g)
                 time.sleep(0.7)
                 erase_gui=LOGS_DIR/"client_gui_erase.ppm"
                 if erase_gui.exists():
@@ -1120,8 +1149,7 @@ def main() -> int:
                 if not (blocked or known):
                     raise RuntimeError("Unsafe/unknown GUI confirmation palette")
                 print("[qemu] TARGET GUI PASS: "+("UNKNOWN-DISK BLOCKED" if blocked else "IDENTIFIED-DISK W") ,flush=True)
-                _send_keys(client1_sock,"g")
-                _wait_tail(client1_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
+                _leave_gop(client1_sock, client1_stats, timeout_s=15)
                 if blocked:
                     _wait_tail(client1_stats,"DISK IDENTITY INCOMPLETE: hardware path",timeout_s=15)
             _send_keys(client1_sock, "W")
@@ -1159,8 +1187,7 @@ def main() -> int:
                 if len(frame) < 100000 or not frame.startswith(b"P6") or b"\x57\xe0\xd9" not in frame:
                     raise RuntimeError("Server preflight wizard is missing cyan role-specific GOP pixels")
                 print("[qemu] UEFI SERVER SOURCE WIZARD PASS: cyan role-specific GOP", flush=True)
-                _send_keys(server_sock,"g")
-                _wait_tail(server_stats,"TITAN / CONSOLE (explicit G fallback)",timeout_s=15)
+                server_next_g = _leave_gop(server_sock, server_stats, timeout_s=15)
             _send_keys(server_sock, "2")
 
             # Server: pick volume.
@@ -1188,7 +1215,8 @@ def main() -> int:
                 # Therefore UI_MODE=GRAPHIC_FIRST_G is NOT observable in
                 # serial output when the transition succeeds. Only verify
                 # actual firmware-rendered graphics, never a print marker.
-                _send_keys(server_sock, "g")
+                _wait_tail(server_stats, "Keys: G=graphics  N=cohort", timeout_s=15)
+                _enter_gop_after_exit(server_sock, server_next_g)
                 screenshot = LOGS_DIR / "server_gui.ppm"
                 image = b""
                 for attempt in range(32):
@@ -1241,8 +1269,7 @@ def main() -> int:
                 if catalog is None or int(catalog.group(1)) < 1:
                     raise RuntimeError("No real .img catalogue discovered from EFI filesystem")
                 print(f"[qemu] GOP IMAGE LIBRARY PASS: {catalog.group(1)} source images, {different} changed screenshot bytes", flush=True)
-                _send_keys(server_sock, "g")
-                _wait_tail(server_stats, "GUI_EXIT_CONSOLE", timeout_s=10)
+                _leave_gop(server_sock, server_stats, timeout_s=10)
 
             # Negative safety proof on real UEFI firmware: even if both clients
             # are already READY, a quorum of nine can never be satisfied by the
